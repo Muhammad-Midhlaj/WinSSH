@@ -1,0 +1,25 @@
+# Rust
+server/target/
+**/*.rs.bk
+
+# Certificates and keys (never commit)
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+*.der
+test/certs/*
+!test/certs/.gitkeep
+
+# Local state
+*.log
+*.jsonl
+test/.state/
+
+# Editors / OS
+.vs/
+.vscode/
+*.swp
+Thumbs.db
+.DS_Store
