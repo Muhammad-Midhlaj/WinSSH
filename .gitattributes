@@ -1,0 +1,20 @@
+# Normalise line endings: LF in the repository; PowerShell and cmd files
+# check out with CRLF because Windows tooling (signing, cmd.exe) expects it.
+* text=auto eol=lf
+*.ps1  text eol=crlf
+*.psm1 text eol=crlf
+*.psd1 text eol=crlf
+*.cmd  text eol=crlf
+*.bat  text eol=crlf
+*.rs   text eol=lf
+*.toml text eol=lf
+*.md   text eol=lf
+*.json text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+
+# Binary certificate and key containers (never committed, but never mangled either)
+*.pfx binary
+*.p12 binary
+*.der binary
+*.vhdx binary

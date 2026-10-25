@@ -1,0 +1,5664 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wrap.dev/schema/wrap-v1.schema.json",
+  "title": "WRAP v1 wire and audit messages",
+  "description": "JSON Schema for WRAP v1 frame envelopes, relay control messages, audit records and the policy file model. See docs/PROTOCOL.md.",
+  "$defs": {
+    "error_object": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "enum": [
+            "bad_request",
+            "unsupported_version",
+            "frame_error",
+            "auth_failed",
+            "auth_clock",
+            "revoked",
+            "policy_denied",
+            "path_denied",
+            "not_found",
+            "exists",
+            "limit_exceeded",
+            "quota_exceeded",
+            "busy",
+            "timeout",
+            "id_conflict",
+            "id_too_old",
+            "id_in_future",
+            "unknown_outcome",
+            "out_of_order",
+            "stale_target",
+            "elevation_required",
+            "elevation_unavailable",
+            "superseded",
+            "cancelled",
+            "shutting_down",
+            "resume_failed",
+            "internal"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "details": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ],
+      "additionalProperties": true
+    },
+    "envelope_base": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "kind": {
+          "enum": [
+            "req",
+            "res",
+            "evt"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "op": {
+          "type": "string"
+        },
+        "sid": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {
+          "type": "integer"
+        },
+        "pay": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1048576
+        },
+        "body": {
+          "type": "object"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "err": {
+          "$ref": "#/$defs/error_object"
+        },
+        "evt": {
+          "enum": [
+            "output",
+            "exit",
+            "chunk",
+            "done",
+            "goodbye"
+          ]
+        }
+      },
+      "required": [
+        "v",
+        "kind",
+        "op",
+        "seq",
+        "ts",
+        "pay",
+        "body"
+      ],
+      "additionalProperties": true
+    },
+    "body_req_hello": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "client": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "resume_sid": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resume_streams": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "properties": {
+              "job_id": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              },
+              "stdout_seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "stderr_seq": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "job_id",
+              "stdout_seq",
+              "stderr_seq"
+            ],
+            "additionalProperties": true
+          }
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "version",
+        "client"
+      ],
+      "additionalProperties": true
+    },
+    "body_res_hello": {
+      "type": "object",
+      "properties": {
+        "sid": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "conn_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "resumed": {
+          "type": "boolean"
+        },
+        "host": {
+          "type": "object",
+          "properties": {
+            "uri": {
+              "type": "string",
+              "pattern": "^wrap://(host|agent|relay)/[A-Za-z0-9._-]+$"
+            },
+            "name": {
+              "type": "string"
+            },
+            "os": {
+              "type": "string"
+            },
+            "wrapd": {
+              "type": "string"
+            },
+            "codepage": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535,
+              "description": "GetOEMCP() of the host: the code page an execute that declares none is given (11.5, 17.7)."
+            }
+          },
+          "required": [
+            "uri",
+            "name",
+            "os",
+            "wrapd",
+            "codepage"
+          ],
+          "additionalProperties": true
+        },
+        "principal": {
+          "type": "object",
+          "properties": {
+            "uri": {
+              "type": "string",
+              "pattern": "^wrap://(host|agent|relay)/[A-Za-z0-9._-]+$"
+            },
+            "fp": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "subject": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "uri",
+            "fp",
+            "subject"
+          ],
+          "additionalProperties": true
+        },
+        "policy": {
+          "$ref": "#/$defs/hello_policy"
+        },
+        "limits": {
+          "$ref": "#/$defs/hello_limits"
+        },
+        "scratch_dir": {
+          "type": "string"
+        },
+        "heartbeat_ms": {
+          "type": "integer"
+        },
+        "grace_ms": {
+          "type": "integer"
+        },
+        "idle_timeout_ms": {
+          "type": "integer"
+        },
+        "ledger_ttl_ms": {
+          "type": "integer"
+        },
+        "policy_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "service_profile": {
+          "enum": [
+            "system",
+            "virtual"
+          ]
+        },
+        "server_ts": {
+          "type": "integer"
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "jobs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hello_job"
+          }
+        }
+      },
+      "required": [
+        "sid",
+        "conn_id",
+        "resumed",
+        "host",
+        "principal",
+        "policy",
+        "limits",
+        "scratch_dir",
+        "heartbeat_ms",
+        "grace_ms",
+        "idle_timeout_ms",
+        "ledger_ttl_ms",
+        "policy_digest",
+        "service_profile",
+        "server_ts",
+        "features"
+      ],
+      "additionalProperties": true
+    },
+    "body_req_execute": {
+      "type": "object",
+      "properties": {
+        "program": {
+          "type": "string"
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "raw_cmdline": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cwd": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "stdin": {
+          "enum": [
+            "none",
+            "inline",
+            "stream"
+          ]
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "run_as": {
+          "type": "string"
+        },
+        "elevated": {
+          "type": "boolean"
+        },
+        "codepage": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "program"
+      ],
+      "additionalProperties": true
+    },
+    "body_exit": {
+      "type": "object",
+      "properties": {
+        "exit_code": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "reason": {
+          "enum": [
+            "exited",
+            "timed_out",
+            "killed",
+            "limit_memory",
+            "limit_cpu_time",
+            "limit_process_count",
+            "session_closed",
+            "service_stop",
+            "unknown"
+          ]
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stdout_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stderr_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stdout_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "stderr_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "last_stdout_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_stderr_seq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "exit_code",
+        "reason",
+        "duration_ms",
+        "stdout_bytes",
+        "stderr_bytes",
+        "stdout_sha256",
+        "stderr_sha256",
+        "truncated",
+        "last_stdout_seq",
+        "last_stderr_seq"
+      ],
+      "additionalProperties": true
+    },
+    "body_res_execute": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "state": {
+          "enum": [
+            "running",
+            "completed"
+          ]
+        },
+        "exit": {
+          "$ref": "#/$defs/body_exit"
+        },
+        "output_evicted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "job_id",
+        "pid",
+        "state",
+        "output_evicted"
+      ],
+      "additionalProperties": true
+    },
+    "body_evt_output": {
+      "type": "object",
+      "properties": {
+        "channel": {
+          "enum": [
+            "stdout",
+            "stderr"
+          ]
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "codepage": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      },
+      "required": [
+        "channel",
+        "seq",
+        "codepage"
+      ],
+      "additionalProperties": true
+    },
+    "body_req_stream_output": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "stdout_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stderr_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "detach": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "job_id"
+      ],
+      "additionalProperties": true
+    },
+    "body_res_stream_output": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "enum": [
+            "running",
+            "completed",
+            "unknown"
+          ]
+        },
+        "available_stdout": {
+          "type": "object",
+          "properties": {
+            "first_seq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "last_seq": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "first_seq",
+            "last_seq"
+          ],
+          "additionalProperties": true
+        },
+        "available_stderr": {
+          "type": "object",
+          "properties": {
+            "first_seq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "last_seq": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "first_seq",
+            "last_seq"
+          ],
+          "additionalProperties": true
+        },
+        "gap": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "state",
+        "available_stdout",
+        "available_stderr",
+        "gap"
+      ],
+      "additionalProperties": true
+    },
+    "body_req_write_stdin": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "close": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "job_id"
+      ],
+      "additionalProperties": true
+    },
+    "body_res_write_stdin": {
+      "type": "object",
+      "properties": {
+        "bytes_written": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "closed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "bytes_written",
+        "closed"
+      ],
+      "additionalProperties": true
+    },
+    "body_req_read_file": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "length": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "chunk_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": true
+    },
+    "body_res_read_file": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mtime_ms": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "path",
+        "size",
+        "mtime_ms",
+        "offset",
+        "length"
+      ],
+      "additionalProperties": true
+    },
+    "body_evt_chunk": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "seq",
+        "offset"
+      ],
+      "additionalProperties": true
+    },
+    "body_evt_done": {
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "last_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/error_object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "bytes",
+        "sha256",
+        "last_seq",
+        "error"
+      ],
+      "additionalProperties": true
+    },
+    "body_req_write_file": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "create_new",
+            "overwrite",
+            "append"
+          ]
+        },
+        "write_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "final": {
+          "type": "boolean"
+        },
+        "total_size": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "mode",
+        "write_id"
+      ],
+      "additionalProperties": true
+    },
+    "body_res_write_file": {
+      "type": "object",
+      "properties": {
+        "bytes_written": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "committed_offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "committed": {
+          "type": "boolean"
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes_written",
+        "committed_offset",
+        "committed",
+        "path",
+        "sha256"
+      ],
+      "additionalProperties": true
+    },
+    "body_req_list_processes": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "enum": [
+            "session",
+            "all"
+          ]
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pid": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "include_cmdline": {
+          "type": "boolean"
+        },
+        "after_pid": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "process_entry": {
+      "type": "object",
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "ppid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "name": {
+          "type": "string"
+        },
+        "exe": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "user": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "start_ft": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cpu_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "working_set_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "in_session": {
+          "type": "boolean"
+        },
+        "job_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cmdline": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "pid",
+        "ppid",
+        "name",
+        "start_ft",
+        "cpu_ms",
+        "working_set_bytes",
+        "in_session",
+        "exe",
+        "user",
+        "job_id",
+        "cmdline"
+      ],
+      "additionalProperties": true
+    },
+    "body_res_list_processes": {
+      "type": "object",
+      "properties": {
+        "processes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/process_entry"
+          }
+        },
+        "next_pid": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "processes",
+        "next_pid"
+      ],
+      "additionalProperties": true
+    },
+    "body_req_kill_process": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "pid": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "job_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "start_ft": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tree": {
+          "type": "boolean"
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "pid",
+            "job_id"
+          ],
+          "properties": {
+            "pid": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "job_id": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "required": [
+            "pid",
+            "job_id"
+          ],
+          "properties": {
+            "pid": {
+              "type": "null"
+            },
+            "job_id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          }
+        }
+      ]
+    },
+    "body_res_kill_process": {
+      "type": "object",
+      "properties": {
+        "killed": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          }
+        },
+        "already_exited": {
+          "type": "boolean"
+        },
+        "not_found": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "killed",
+        "already_exited",
+        "not_found"
+      ],
+      "additionalProperties": true
+    },
+    "body_req_heartbeat": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "body_res_heartbeat": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "uptime_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inflight": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        },
+        "session_deadline_ms": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "ts",
+        "uptime_ms",
+        "inflight",
+        "session_deadline_ms"
+      ],
+      "additionalProperties": true
+    },
+    "body_req_goodbye": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "additionalProperties": true
+    },
+    "body_res_goodbye": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "body_evt_goodbye": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "enum": [
+            "service_stop",
+            "idle",
+            "superseded",
+            "policy",
+            "revoked",
+            "limit"
+          ]
+        },
+        "grace_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "reason",
+        "grace_ms"
+      ],
+      "additionalProperties": true
+    },
+    "relay_body_req_register": {
+      "type": "object",
+      "properties": {
+        "host_id": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "ttl_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "host_id",
+        "ttl_ms"
+      ],
+      "additionalProperties": true
+    },
+    "relay_body_res_register": {
+      "type": "object",
+      "properties": {
+        "relay_id": {
+          "type": "string"
+        },
+        "expires_ms": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "relay_id",
+        "expires_ms"
+      ],
+      "additionalProperties": true
+    },
+    "relay_body_req_connect": {
+      "type": "object",
+      "properties": {
+        "host_id": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        }
+      },
+      "required": [
+        "host_id"
+      ],
+      "additionalProperties": true
+    },
+    "relay_body_res_connect": {
+      "type": "object",
+      "properties": {
+        "pairing_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "expires_ms": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pairing_id",
+        "expires_ms"
+      ],
+      "additionalProperties": true
+    },
+    "relay_body_req_open": {
+      "type": "object",
+      "properties": {
+        "pairing_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "agent_uri": {
+          "type": "string",
+          "pattern": "^wrap://agent/[A-Za-z0-9._-]+$"
+        },
+        "expires_ms": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pairing_id",
+        "agent_uri",
+        "expires_ms"
+      ],
+      "additionalProperties": true
+    },
+    "relay_body_res_open": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "relay_body_req_data": {
+      "type": "object",
+      "properties": {
+        "pairing_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "role": {
+          "enum": [
+            "host",
+            "agent"
+          ]
+        }
+      },
+      "required": [
+        "pairing_id",
+        "role"
+      ],
+      "additionalProperties": true
+    },
+    "relay_body_res_data": {
+      "type": "object",
+      "properties": {
+        "paired": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "paired"
+      ],
+      "additionalProperties": true
+    },
+    "relay_body_req_seal": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cumulative_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "seq",
+        "cumulative_hash"
+      ],
+      "additionalProperties": true
+    },
+    "relay_body_res_seal": {
+      "type": "object",
+      "properties": {
+        "signature": {
+          "type": "string"
+        },
+        "relay_fp": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "relay_ts": {
+          "type": "integer"
+        },
+        "relay_audit_seq": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "signature",
+        "relay_fp",
+        "relay_ts",
+        "relay_audit_seq"
+      ],
+      "additionalProperties": true
+    },
+    "envelope_req_hello": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "hello"
+            },
+            "body": {
+              "$ref": "#/$defs/body_req_hello"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_res_hello": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "hello"
+            },
+            "body": {
+              "$ref": "#/$defs/body_res_hello"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_req_execute": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "execute"
+            },
+            "body": {
+              "$ref": "#/$defs/body_req_execute"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_res_execute": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "execute"
+            },
+            "body": {
+              "$ref": "#/$defs/body_res_execute"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_evt_output": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "evt"
+            },
+            "op": {
+              "const": "execute"
+            },
+            "body": {
+              "$ref": "#/$defs/body_evt_output"
+            },
+            "evt": {
+              "const": "output"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "evt",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_evt_exit": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "evt"
+            },
+            "op": {
+              "const": "execute"
+            },
+            "body": {
+              "$ref": "#/$defs/body_exit"
+            },
+            "evt": {
+              "const": "exit"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "evt",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_req_stream_output": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "stream_output"
+            },
+            "body": {
+              "$ref": "#/$defs/body_req_stream_output"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_res_stream_output": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "stream_output"
+            },
+            "body": {
+              "$ref": "#/$defs/body_res_stream_output"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_req_write_stdin": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "write_stdin"
+            },
+            "body": {
+              "$ref": "#/$defs/body_req_write_stdin"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_res_write_stdin": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "write_stdin"
+            },
+            "body": {
+              "$ref": "#/$defs/body_res_write_stdin"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_req_read_file": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "read_file"
+            },
+            "body": {
+              "$ref": "#/$defs/body_req_read_file"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_res_read_file": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "read_file"
+            },
+            "body": {
+              "$ref": "#/$defs/body_res_read_file"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_evt_chunk": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "evt"
+            },
+            "op": {
+              "const": "read_file"
+            },
+            "body": {
+              "$ref": "#/$defs/body_evt_chunk"
+            },
+            "evt": {
+              "const": "chunk"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "evt",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_evt_done": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "evt"
+            },
+            "op": {
+              "const": "read_file"
+            },
+            "body": {
+              "$ref": "#/$defs/body_evt_done"
+            },
+            "evt": {
+              "const": "done"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "evt",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_req_write_file": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "write_file"
+            },
+            "body": {
+              "$ref": "#/$defs/body_req_write_file"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_res_write_file": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "write_file"
+            },
+            "body": {
+              "$ref": "#/$defs/body_res_write_file"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_req_list_processes": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "list_processes"
+            },
+            "body": {
+              "$ref": "#/$defs/body_req_list_processes"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_res_list_processes": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "list_processes"
+            },
+            "body": {
+              "$ref": "#/$defs/body_res_list_processes"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_req_kill_process": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "kill_process"
+            },
+            "body": {
+              "$ref": "#/$defs/body_req_kill_process"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_res_kill_process": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "kill_process"
+            },
+            "body": {
+              "$ref": "#/$defs/body_res_kill_process"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_req_heartbeat": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "heartbeat"
+            },
+            "body": {
+              "$ref": "#/$defs/body_req_heartbeat"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_res_heartbeat": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "heartbeat"
+            },
+            "body": {
+              "$ref": "#/$defs/body_res_heartbeat"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_req_goodbye": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "goodbye"
+            },
+            "body": {
+              "$ref": "#/$defs/body_req_goodbye"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_res_goodbye": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "goodbye"
+            },
+            "body": {
+              "$ref": "#/$defs/body_res_goodbye"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_evt_goodbye": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "evt"
+            },
+            "op": {
+              "const": "goodbye"
+            },
+            "body": {
+              "$ref": "#/$defs/body_evt_goodbye"
+            },
+            "evt": {
+              "const": "goodbye"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "evt",
+            "sid"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "envelope_res_error": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "ok": {
+              "const": false
+            },
+            "err": {
+              "$ref": "#/$defs/error_object"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "id",
+            "ok",
+            "err",
+            "body"
+          ],
+          "additionalProperties": true
+        }
+      ],
+      "description": "A failed response. `sid` is required only on post-hello session frames: it is absent on a hello error, on a pre-hello frame_error and on relay-plane frames (7.1)."
+    },
+    "relay_req_register": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "relay_register"
+            },
+            "body": {
+              "$ref": "#/$defs/relay_body_req_register"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "relay_res_register": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "relay_register"
+            },
+            "body": {
+              "$ref": "#/$defs/relay_body_res_register"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "relay_req_connect": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "relay_connect"
+            },
+            "body": {
+              "$ref": "#/$defs/relay_body_req_connect"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "relay_res_connect": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "relay_connect"
+            },
+            "body": {
+              "$ref": "#/$defs/relay_body_res_connect"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "relay_req_open": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "relay_open"
+            },
+            "body": {
+              "$ref": "#/$defs/relay_body_req_open"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "relay_res_open": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "relay_open"
+            },
+            "body": {
+              "$ref": "#/$defs/relay_body_res_open"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "relay_req_data": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "relay_data"
+            },
+            "body": {
+              "$ref": "#/$defs/relay_body_req_data"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "relay_res_data": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "relay_data"
+            },
+            "body": {
+              "$ref": "#/$defs/relay_body_res_data"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "relay_req_seal": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "relay_seal"
+            },
+            "body": {
+              "$ref": "#/$defs/relay_body_req_seal"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "relay_res_seal": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "relay_seal"
+            },
+            "body": {
+              "$ref": "#/$defs/relay_body_res_seal"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "relay_req_heartbeat": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "heartbeat"
+            },
+            "body": {
+              "$ref": "#/$defs/body_req_heartbeat"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id"
+          ],
+          "not": {
+            "required": [
+              "sid"
+            ]
+          },
+          "additionalProperties": true
+        }
+      ],
+      "description": "Control-plane heartbeat request (14.3); relay-plane frames carry no sid (14.1)."
+    },
+    "relay_res_heartbeat": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "heartbeat"
+            },
+            "body": {
+              "$ref": "#/$defs/body_res_heartbeat"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id"
+          ],
+          "not": {
+            "required": [
+              "sid"
+            ]
+          },
+          "additionalProperties": true
+        }
+      ],
+      "description": "Control-plane heartbeat response (14.3): from the relay, session_deadline_ms is the ms until the registration expires (9.9); no sid."
+    },
+    "relay_req_goodbye": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req"
+            },
+            "op": {
+              "const": "goodbye"
+            },
+            "body": {
+              "$ref": "#/$defs/body_req_goodbye"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "id"
+          ],
+          "not": {
+            "required": [
+              "sid"
+            ]
+          },
+          "additionalProperties": true
+        }
+      ],
+      "description": "Host or agent goodbye request on the relay control plane (14.3); no sid."
+    },
+    "relay_res_goodbye": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "res"
+            },
+            "op": {
+              "const": "goodbye"
+            },
+            "body": {
+              "$ref": "#/$defs/body_res_goodbye"
+            },
+            "ok": {
+              "const": true
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "body",
+            "ok",
+            "id"
+          ],
+          "not": {
+            "required": [
+              "sid"
+            ]
+          },
+          "additionalProperties": true
+        }
+      ],
+      "description": "Relay response to a control-plane goodbye (14.3); no sid."
+    },
+    "audit_record_service_start": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "service_start"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "host_fp": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "policy_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wrapd": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "service_profile": {
+          "enum": [
+            "system",
+            "virtual"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "listen",
+            "direct_dial",
+            "relay"
+          ]
+        },
+        "genesis": {
+          "type": "boolean"
+        },
+        "prev_shutdown": {
+          "enum": [
+            "none",
+            "clean",
+            "unclean"
+          ]
+        },
+        "privileges": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "host_fp",
+        "policy_digest",
+        "wrapd",
+        "os",
+        "service_profile",
+        "mode",
+        "genesis",
+        "prev_shutdown",
+        "privileges"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_request": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "request"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "sid": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "conn_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "req_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "op": {
+          "enum": [
+            "execute",
+            "write_file",
+            "write_stdin",
+            "kill_process"
+          ]
+        },
+        "principal": {
+          "$ref": "#/$defs/audit_principal"
+        },
+        "peer": {
+          "$ref": "#/$defs/audit_peer"
+        },
+        "label": {
+          "type": "string"
+        },
+        "args": {
+          "$ref": "#/$defs/audit_args"
+        },
+        "policy_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "sid",
+        "conn_id",
+        "req_id",
+        "op",
+        "principal",
+        "peer",
+        "label",
+        "args",
+        "policy_digest"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_result": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "result"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "sid": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "conn_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "req_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "op": {
+          "type": "string"
+        },
+        "principal": {
+          "$ref": "#/$defs/audit_principal"
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            },
+            "code": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "bad_request",
+                    "unsupported_version",
+                    "frame_error",
+                    "auth_failed",
+                    "auth_clock",
+                    "revoked",
+                    "policy_denied",
+                    "path_denied",
+                    "not_found",
+                    "exists",
+                    "limit_exceeded",
+                    "quota_exceeded",
+                    "busy",
+                    "timeout",
+                    "id_conflict",
+                    "id_too_old",
+                    "id_in_future",
+                    "unknown_outcome",
+                    "out_of_order",
+                    "stale_target",
+                    "elevation_required",
+                    "elevation_unavailable",
+                    "superseded",
+                    "cancelled",
+                    "shutting_down",
+                    "resume_failed",
+                    "internal"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "ok",
+            "code"
+          ],
+          "additionalProperties": true
+        },
+        "exit": {
+          "type": "object",
+          "properties": {
+            "exit_code": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "reason": {
+              "enum": [
+                "exited",
+                "timed_out",
+                "killed",
+                "limit_memory",
+                "limit_cpu_time",
+                "limit_process_count",
+                "session_closed",
+                "service_stop",
+                "unknown"
+              ]
+            }
+          },
+          "required": [
+            "exit_code",
+            "reason"
+          ],
+          "additionalProperties": true
+        },
+        "output": {
+          "type": "object",
+          "properties": {
+            "stdout_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "stderr_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "stdout_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "stderr_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "capture_paths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "description": "[stdout path, stderr path] of the audit capture files; present only when the rule has audit.capture_output = true (15.9). The files are not part of the hash chain."
+            }
+          },
+          "required": [
+            "stdout_sha256",
+            "stderr_sha256",
+            "stdout_bytes",
+            "stderr_bytes",
+            "truncated"
+          ],
+          "additionalProperties": true
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "job_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bytes_in": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes_out": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "run_as_sid": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "sid",
+        "conn_id",
+        "req_id",
+        "op",
+        "principal",
+        "result",
+        "bytes_in",
+        "bytes_out",
+        "duration_ms"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_seal": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "seal"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "cumulative_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "first_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_seq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "cumulative_hash",
+        "count",
+        "first_seq",
+        "last_seq"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_countersign": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "countersign"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "seal_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cumulative_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "relay_fp": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "signature": {
+          "type": "string"
+        },
+        "relay_ts": {
+          "type": "integer"
+        },
+        "relay_audit_seq": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "seal_seq",
+        "cumulative_hash",
+        "relay_fp",
+        "signature",
+        "relay_ts",
+        "relay_audit_seq"
+      ],
+      "additionalProperties": true
+    },
+    "policy_file": {
+      "type": "object",
+      "properties": {
+        "defaults": {
+          "type": "object",
+          "properties": {
+            "cpu_percent": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "process_memory_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "job_memory_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_processes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "process_cpu_time_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "job_cpu_time_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "exec_timeout_default_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "exec_timeout_max_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "session_max_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "scratch_quota_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_output_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_inflight": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_sessions": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "scratch_quota_mode": {
+              "enum": [
+                "advisory",
+                "hard"
+              ]
+            },
+            "max_running_jobs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "retention_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "env_allow": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "env_allow_dangerous": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": true
+        },
+        "rule": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "principal": {
+                "type": "string"
+              },
+              "pin": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              },
+              "allowed_verbs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "exec_allowlist": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "read_roots": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "write_roots": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "env_allow": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "run_as_allowed": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "default_run_as": {
+                "type": "string"
+              },
+              "elevation_allowed": {
+                "type": "boolean"
+              },
+              "process_scope_all": {
+                "type": "boolean"
+              },
+              "kill_outside_session": {
+                "type": "boolean"
+              },
+              "cmdline_in_list": {
+                "type": "boolean"
+              },
+              "limits": {
+                "type": "object",
+                "properties": {
+                  "cpu_percent": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "process_memory_bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "job_memory_bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "max_processes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "process_cpu_time_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "job_cpu_time_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "exec_timeout_default_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "exec_timeout_max_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "session_max_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "scratch_quota_bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "max_output_bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "max_inflight": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "max_sessions": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "scratch_quota_mode": {
+                    "enum": [
+                      "advisory",
+                      "hard"
+                    ]
+                  },
+                  "max_running_jobs": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "retention_bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": true
+              },
+              "audit": {
+                "type": "object",
+                "properties": {
+                  "redact_patterns": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "capture_output": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": true
+              },
+              "env_allow_dangerous": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "principal"
+            ],
+            "additionalProperties": true
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "config_file": {
+      "type": "object",
+      "description": "Documentation model of %ProgramData%\\WRAP\\wrapd.toml (16.14), the TOML rendered as JSON. Every key has the default of section 18; an unknown key, a table for another host.mode or a value outside Min / Max is a startup error, hence additionalProperties:false throughout.",
+      "properties": {
+        "host": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "enum": [
+                "listen",
+                "direct_dial",
+                "relay"
+              ]
+            },
+            "data_dir": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "additionalProperties": false
+        },
+        "listen": {
+          "type": "object",
+          "properties": {
+            "bind": {
+              "type": "string"
+            },
+            "preauth_per_ip": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "direct_dial": {
+          "type": "object",
+          "properties": {
+            "endpoints": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "addr": {
+                    "type": "string"
+                  },
+                  "principal": {
+                    "type": "string",
+                    "pattern": "^wrap://agent/[A-Za-z0-9._-]+$"
+                  }
+                },
+                "required": [
+                  "addr",
+                  "principal"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "endpoints"
+          ],
+          "additionalProperties": false
+        },
+        "relay": {
+          "type": "object",
+          "properties": {
+            "addr": {
+              "type": "string"
+            },
+            "uri": {
+              "type": "string",
+              "pattern": "^wrap://relay/[A-Za-z0-9._-]+$"
+            },
+            "pins": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "countersign": {
+              "type": "boolean"
+            },
+            "register_ttl_ms": {
+              "type": "integer",
+              "minimum": 10000,
+              "maximum": 120000
+            }
+          },
+          "required": [
+            "addr",
+            "uri"
+          ],
+          "additionalProperties": false
+        },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "host_cert": {
+              "type": "string"
+            },
+            "host_key": {
+              "type": "string"
+            },
+            "agents_ca": {
+              "type": "string"
+            },
+            "relays_ca": {
+              "type": "string"
+            },
+            "root": {
+              "type": "string"
+            },
+            "agents_crl": {
+              "type": "string"
+            },
+            "min_version": {
+              "enum": [
+                "1.2",
+                "1.3"
+              ]
+            },
+            "agent_max_lifetime_days": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 30
+            },
+            "handshake_timeout_ms": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 60000
+            },
+            "notbefore_tolerance_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "crl_this_update_tolerance_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "crl_max_staleness_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "crl_reload_ms": {
+              "type": "integer",
+              "minimum": 60000
+            }
+          },
+          "required": [
+            "host_cert",
+            "host_key",
+            "agents_ca"
+          ],
+          "additionalProperties": false
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "max_total_sessions": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65536
+            },
+            "max_header": {
+              "type": "integer",
+              "minimum": 4096,
+              "maximum": 65536
+            },
+            "max_payload": {
+              "type": "integer",
+              "minimum": 65536,
+              "maximum": 1048576
+            },
+            "output_chunk_bytes": {
+              "type": "integer",
+              "minimum": 4096,
+              "maximum": 1048576
+            },
+            "ring_buffer_bytes": {
+              "type": "integer",
+              "minimum": 65536,
+              "maximum": 67108864
+            },
+            "output_retention_ms": {
+              "type": "integer",
+              "minimum": 60000
+            },
+            "heartbeat_ms": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 300000
+            },
+            "grace_ms": {
+              "type": "integer",
+              "minimum": 30000,
+              "maximum": 600000
+            },
+            "kill_grace_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 60000
+            },
+            "idle_timeout_ms": {
+              "type": "integer",
+              "minimum": 60000
+            },
+            "write_idle_timeout_ms": {
+              "type": "integer",
+              "minimum": 60000
+            },
+            "write_stall_ms": {
+              "type": "integer",
+              "minimum": 5000
+            },
+            "host_op_timeout_ms": {
+              "type": "integer",
+              "minimum": 1000
+            },
+            "hello_deadline_ms": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 30000
+            },
+            "takeover_cap": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "takeover_window_ms": {
+              "type": "integer",
+              "minimum": 1000
+            },
+            "ledger_ttl_ms": {
+              "type": "integer",
+              "minimum": 3600000
+            },
+            "skew_allowance_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "ledger_gc_ms": {
+              "type": "integer",
+              "minimum": 60000
+            },
+            "quota_walk_ms": {
+              "type": "integer",
+              "minimum": 1000
+            },
+            "backoff_base_ms": {
+              "type": "integer",
+              "minimum": 100
+            },
+            "backoff_cap_ms": {
+              "type": "integer",
+              "minimum": 1000
+            }
+          },
+          "additionalProperties": false
+        },
+        "audit": {
+          "type": "object",
+          "properties": {
+            "seal_interval_ms": {
+              "type": "integer",
+              "minimum": 10000
+            },
+            "rotate_bytes": {
+              "type": "integer",
+              "minimum": 16777216
+            },
+            "retention_days": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "service": {
+          "type": "object",
+          "properties": {
+            "allow_service_run_as": {
+              "type": "boolean"
+            },
+            "drain_budget_ms": {
+              "type": "integer",
+              "minimum": 5000
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "host",
+        "tls"
+      ],
+      "additionalProperties": false
+    },
+    "relay_config_file": {
+      "type": "object",
+      "description": "Documentation model of <relay data dir>/wrap-relay.toml (16.14), the TOML rendered as JSON; same conventions as config_file.",
+      "properties": {
+        "relay": {
+          "type": "object",
+          "properties": {
+            "bind": {
+              "type": "string"
+            },
+            "data_dir": {
+              "type": "string"
+            },
+            "pairing_acl": {
+              "type": "string"
+            },
+            "pairing_ttl_ms": {
+              "type": "integer",
+              "minimum": 5000,
+              "maximum": 120000
+            },
+            "register_drop_ms": {
+              "type": "integer",
+              "minimum": 20000
+            },
+            "relay_idle_ms": {
+              "type": "integer",
+              "minimum": 60000
+            }
+          },
+          "additionalProperties": false
+        },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "cert": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "hosts_ca": {
+              "type": "string"
+            },
+            "agents_ca": {
+              "type": "string"
+            },
+            "hosts_crl": {
+              "type": "string"
+            },
+            "agents_crl": {
+              "type": "string"
+            },
+            "min_version": {
+              "enum": [
+                "1.2",
+                "1.3"
+              ]
+            },
+            "handshake_timeout_ms": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 60000
+            }
+          },
+          "required": [
+            "cert",
+            "key",
+            "hosts_ca",
+            "agents_ca"
+          ],
+          "additionalProperties": false
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "connect_per_agent": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "register_per_host": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "rate_window_ms": {
+              "type": "integer",
+              "minimum": 1000
+            },
+            "pending_per_host": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pending_per_agent": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "spliced_per_host": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_connections": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "first_frame_ms": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 30000
+            }
+          },
+          "additionalProperties": false
+        },
+        "audit": {
+          "type": "object",
+          "properties": {
+            "rotate_bytes": {
+              "type": "integer",
+              "minimum": 16777216
+            },
+            "retention_days": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "tls"
+      ],
+      "additionalProperties": false
+    },
+    "hello_policy": {
+      "type": "object",
+      "properties": {
+        "allowed_verbs": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "hello",
+              "execute",
+              "stream_output",
+              "write_stdin",
+              "read_file",
+              "write_file",
+              "list_processes",
+              "kill_process",
+              "heartbeat",
+              "goodbye"
+            ]
+          }
+        },
+        "exec_allowlist": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "read_roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "write_roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "run_as_allowed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "default_run_as": {
+          "type": "string"
+        },
+        "elevation_allowed": {
+          "type": "boolean"
+        },
+        "process_scope_all": {
+          "type": "boolean"
+        },
+        "kill_outside_session": {
+          "type": "boolean"
+        },
+        "cmdline_in_list": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "allowed_verbs",
+        "exec_allowlist",
+        "read_roots",
+        "write_roots",
+        "run_as_allowed",
+        "default_run_as",
+        "elevation_allowed",
+        "process_scope_all",
+        "kill_outside_session",
+        "cmdline_in_list"
+      ],
+      "additionalProperties": true
+    },
+    "hello_limits": {
+      "type": "object",
+      "properties": {
+        "max_inflight": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_payload": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_header": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cpu_percent": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "process_memory_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "job_memory_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_processes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_running_jobs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "process_cpu_time_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "job_cpu_time_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "exec_timeout_default_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "exec_timeout_max_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "session_max_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scratch_quota_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scratch_quota_enforced": {
+          "enum": [
+            "advisory",
+            "hard"
+          ]
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retention_bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "max_inflight",
+        "max_payload",
+        "max_header",
+        "cpu_percent",
+        "process_memory_bytes",
+        "job_memory_bytes",
+        "max_processes",
+        "max_running_jobs",
+        "process_cpu_time_ms",
+        "job_cpu_time_ms",
+        "exec_timeout_default_ms",
+        "exec_timeout_max_ms",
+        "session_max_ms",
+        "scratch_quota_bytes",
+        "scratch_quota_enforced",
+        "max_output_bytes",
+        "retention_bytes"
+      ],
+      "additionalProperties": true
+    },
+    "hello_job": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "state": {
+          "enum": [
+            "running",
+            "completed",
+            "unknown"
+          ]
+        },
+        "available_stdout": {
+          "type": "object",
+          "properties": {
+            "first_seq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "last_seq": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "first_seq",
+            "last_seq"
+          ],
+          "additionalProperties": true
+        },
+        "available_stderr": {
+          "type": "object",
+          "properties": {
+            "first_seq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "last_seq": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "first_seq",
+            "last_seq"
+          ],
+          "additionalProperties": true
+        },
+        "gap": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "job_id",
+        "state",
+        "available_stdout",
+        "available_stderr",
+        "gap"
+      ],
+      "additionalProperties": true
+    },
+    "relay_body_evt_goodbye": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "enum": [
+            "superseded",
+            "shutting_down"
+          ]
+        },
+        "grace_ms": {
+          "const": 0
+        }
+      },
+      "required": [
+        "reason",
+        "grace_ms"
+      ],
+      "additionalProperties": true
+    },
+    "relay_evt_goodbye": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope_base"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "evt"
+            },
+            "op": {
+              "const": "goodbye"
+            },
+            "evt": {
+              "const": "goodbye"
+            },
+            "body": {
+              "$ref": "#/$defs/relay_body_evt_goodbye"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "evt",
+            "body"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "id"
+                ]
+              },
+              {
+                "required": [
+                  "sid"
+                ]
+              }
+            ]
+          },
+          "additionalProperties": true
+        }
+      ]
+    },
+    "audit_principal": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string",
+          "pattern": "^wrap://(host|agent|relay)/[A-Za-z0-9._-]+$"
+        },
+        "fp": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "subject": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri",
+        "fp",
+        "subject"
+      ],
+      "additionalProperties": true
+    },
+    "audit_peer": {
+      "type": "object",
+      "properties": {
+        "ip": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "relay_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "relay_peer": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "ip",
+        "port",
+        "relay_id",
+        "relay_peer"
+      ],
+      "additionalProperties": true
+    },
+    "audit_args": {
+      "type": "object",
+      "properties": {
+        "program": {
+          "type": "string"
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cwd": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run_as": {
+          "type": "string"
+        },
+        "elevated": {
+          "type": "boolean"
+        },
+        "stdin": {
+          "enum": [
+            "none",
+            "inline",
+            "stream"
+          ]
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "env_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "path": {
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "create_new",
+            "overwrite",
+            "append"
+          ]
+        },
+        "write_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "final": {
+          "type": "boolean"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "length": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "sha256",
+            "length"
+          ],
+          "additionalProperties": true
+        },
+        "job_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "close": {
+          "type": "boolean"
+        },
+        "pid": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "start_ft": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tree": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": true,
+      "description": "Redacted argument summary; which members are present depends on `op` (15.5)."
+    },
+    "audit_record_type": {
+      "enum": [
+        "service_start",
+        "service_stop",
+        "unclean_shutdown",
+        "policy_load",
+        "crl_load",
+        "auth_ok",
+        "auth_fail",
+        "session_open",
+        "session_resume",
+        "session_takeover",
+        "session_close",
+        "request",
+        "result",
+        "seal",
+        "countersign",
+        "rotate",
+        "scratch_tamper"
+      ]
+    },
+    "audit_record_service_stop": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "service_stop"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "reason": {
+          "enum": [
+            "stop",
+            "preshutdown",
+            "shutdown"
+          ]
+        },
+        "sessions_closed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "jobs_terminated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "reason",
+        "sessions_closed",
+        "jobs_terminated",
+        "duration_ms"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_unclean_shutdown": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "unclean_shutdown"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "last_seal_seq": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_record_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reconciled": {
+          "type": "object",
+          "properties": {
+            "running": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "received": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "write_ids": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "running",
+            "received",
+            "write_ids"
+          ],
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "last_seal_seq",
+        "last_record_seq",
+        "reconciled"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_policy_load": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "policy_load"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "trigger": {
+          "enum": [
+            "start",
+            "change",
+            "periodic"
+          ]
+        },
+        "policy_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rules": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "ok",
+        "trigger",
+        "policy_digest",
+        "rules",
+        "error",
+        "warnings"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_crl_load": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "crl_load"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "trigger": {
+          "enum": [
+            "start",
+            "change",
+            "periodic"
+          ]
+        },
+        "class": {
+          "enum": [
+            "agents",
+            "hosts"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "this_update": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next_update": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revoked_count": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "ok",
+        "trigger",
+        "class",
+        "path",
+        "this_update",
+        "next_update",
+        "revoked_count",
+        "error"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_auth_ok": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "auth_ok"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "conn_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "principal": {
+          "$ref": "#/$defs/audit_principal"
+        },
+        "peer": {
+          "$ref": "#/$defs/audit_peer"
+        },
+        "client": {
+          "type": "string"
+        },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "string"
+            },
+            "cipher": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "version",
+            "cipher"
+          ],
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "conn_id",
+        "principal",
+        "peer",
+        "client",
+        "tls"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_auth_fail": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "auth_fail"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "conn_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{1,64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "peer": {
+          "$ref": "#/$defs/audit_peer"
+        },
+        "reason": {
+          "enum": [
+            "chain",
+            "no_san",
+            "pin_mismatch",
+            "cert_time",
+            "lifetime",
+            "crl_stale",
+            "revoked",
+            "skew",
+            "no_rule",
+            "unsupported_version",
+            "hello_timeout",
+            "handshake_timeout",
+            "preauth_limit",
+            "endpoint_principal"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "chain",
+              "no_san",
+              "pin_mismatch",
+              "cert_time",
+              "lifetime",
+              "crl_stale",
+              "revoked",
+              "skew",
+              "no_rule",
+              "unsupported_version",
+              "hello_timeout",
+              "handshake_timeout",
+              "preauth_limit",
+              "endpoint_principal"
+            ]
+          }
+        },
+        "window_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "principal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/audit_principal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "conn_id",
+        "peer",
+        "reason",
+        "count",
+        "reasons",
+        "window_ms",
+        "principal"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_session_open": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "session_open"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "sid": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "conn_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "principal": {
+          "$ref": "#/$defs/audit_principal"
+        },
+        "peer": {
+          "$ref": "#/$defs/audit_peer"
+        },
+        "label": {
+          "type": "string"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "policy_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "scratch_dir": {
+          "type": "string"
+        },
+        "file_identity_sid": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "sid",
+        "conn_id",
+        "principal",
+        "peer",
+        "label",
+        "rule",
+        "policy_digest",
+        "scratch_dir",
+        "file_identity_sid"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_session_resume": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "session_resume"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "sid": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "conn_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "prev_conn_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{1,64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "principal": {
+          "$ref": "#/$defs/audit_principal"
+        },
+        "peer": {
+          "$ref": "#/$defs/audit_peer"
+        },
+        "jobs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "sid",
+        "conn_id",
+        "prev_conn_id",
+        "principal",
+        "peer",
+        "jobs"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_session_takeover": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "session_takeover"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "sid": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "principal": {
+          "$ref": "#/$defs/audit_principal"
+        },
+        "old_conn_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "new_conn_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "old_peer": {
+          "$ref": "#/$defs/audit_peer"
+        },
+        "new_peer": {
+          "$ref": "#/$defs/audit_peer"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "sid",
+        "principal",
+        "old_conn_id",
+        "new_conn_id",
+        "old_peer",
+        "new_peer",
+        "count"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_session_close": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "session_close"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "sid": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "principal": {
+          "$ref": "#/$defs/audit_principal"
+        },
+        "reason": {
+          "enum": [
+            "goodbye",
+            "grace_expired",
+            "session_max",
+            "revoked",
+            "policy",
+            "limit",
+            "job_time",
+            "service_stop",
+            "takeover_limit",
+            "scratch_tamper"
+          ]
+        },
+        "jobs_terminated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes_in": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes_out": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "sid",
+        "principal",
+        "reason",
+        "jobs_terminated",
+        "duration_ms",
+        "bytes_in",
+        "bytes_out"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_rotate": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "rotate"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "reason": {
+          "enum": [
+            "daily",
+            "size",
+            "retention",
+            "stop"
+          ]
+        },
+        "file": {
+          "type": "string"
+        },
+        "next_file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "reason",
+        "file",
+        "next_file"
+      ],
+      "additionalProperties": true
+    },
+    "audit_record_scratch_tamper": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "scratch_tamper"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "sid": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "principal": {
+          "$ref": "#/$defs/audit_principal"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "final_path": {
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "aborted"
+          ]
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "sid",
+        "principal",
+        "entry",
+        "final_path",
+        "action"
+      ],
+      "additionalProperties": true
+    },
+    "relay_audit_record_register": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "register"
+        },
+        "relay_uri": {
+          "type": "string",
+          "pattern": "^wrap://relay/[A-Za-z0-9._-]+$"
+        },
+        "host_id": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "host_fp": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "conn_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "peer": {
+          "type": "object",
+          "properties": {
+            "ip": {
+              "type": "string"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            }
+          },
+          "required": [
+            "ip",
+            "port"
+          ],
+          "additionalProperties": true
+        },
+        "ttl_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "superseded_conn_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{1,64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "relay_uri",
+        "host_id",
+        "host_fp",
+        "conn_id",
+        "peer",
+        "ttl_ms",
+        "superseded_conn_id"
+      ],
+      "additionalProperties": true
+    },
+    "relay_audit_record_connect": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "connect"
+        },
+        "relay_uri": {
+          "type": "string",
+          "pattern": "^wrap://relay/[A-Za-z0-9._-]+$"
+        },
+        "agent_uri": {
+          "type": "string",
+          "pattern": "^wrap://agent/[A-Za-z0-9._-]+$"
+        },
+        "agent_fp": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "host_id": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "peer": {
+          "type": "object",
+          "properties": {
+            "ip": {
+              "type": "string"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            }
+          },
+          "required": [
+            "ip",
+            "port"
+          ],
+          "additionalProperties": true
+        },
+        "pairing_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result": {
+          "enum": [
+            "pending",
+            "not_found",
+            "policy_denied",
+            "limit_exceeded"
+          ]
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "relay_uri",
+        "agent_uri",
+        "agent_fp",
+        "host_id",
+        "peer",
+        "pairing_id",
+        "result"
+      ],
+      "additionalProperties": true
+    },
+    "relay_audit_record_pair": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "pair"
+        },
+        "relay_uri": {
+          "type": "string",
+          "pattern": "^wrap://relay/[A-Za-z0-9._-]+$"
+        },
+        "pairing_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "host_id": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "agent_uri": {
+          "type": "string",
+          "pattern": "^wrap://agent/[A-Za-z0-9._-]+$"
+        },
+        "host_peer": {
+          "type": "object",
+          "properties": {
+            "ip": {
+              "type": "string"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            }
+          },
+          "required": [
+            "ip",
+            "port"
+          ],
+          "additionalProperties": true
+        },
+        "agent_peer": {
+          "type": "object",
+          "properties": {
+            "ip": {
+              "type": "string"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            }
+          },
+          "required": [
+            "ip",
+            "port"
+          ],
+          "additionalProperties": true
+        },
+        "wait_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "relay_uri",
+        "pairing_id",
+        "host_id",
+        "agent_uri",
+        "host_peer",
+        "agent_peer",
+        "wait_ms"
+      ],
+      "additionalProperties": true
+    },
+    "relay_audit_record_close": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "close"
+        },
+        "relay_uri": {
+          "type": "string",
+          "pattern": "^wrap://relay/[A-Za-z0-9._-]+$"
+        },
+        "pairing_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "host_id": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "agent_uri": {
+          "type": "string",
+          "pattern": "^wrap://agent/[A-Za-z0-9._-]+$"
+        },
+        "reason": {
+          "enum": [
+            "host_closed",
+            "agent_closed",
+            "idle",
+            "expired",
+            "relay_stop"
+          ]
+        },
+        "bytes_host_to_agent": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes_agent_to_host": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "relay_uri",
+        "pairing_id",
+        "host_id",
+        "agent_uri",
+        "reason",
+        "bytes_host_to_agent",
+        "bytes_agent_to_host",
+        "duration_ms"
+      ],
+      "additionalProperties": true
+    },
+    "relay_audit_record_countersign": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "countersign"
+        },
+        "relay_uri": {
+          "type": "string",
+          "pattern": "^wrap://relay/[A-Za-z0-9._-]+$"
+        },
+        "host_id": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "seal_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cumulative_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "relay_ts": {
+          "type": "integer"
+        },
+        "refused": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "relay_uri",
+        "host_id",
+        "seal_seq",
+        "cumulative_hash",
+        "relay_ts",
+        "refused"
+      ],
+      "additionalProperties": true
+    }
+  }
+}
