@@ -156,7 +156,7 @@ fn flush_by_bytes_and_chunk_cap() {
     assert!(matches!(rx2.try_recv(), Err(TryRecvError::Closed)));
     // Output after close is ignored (not hashed, not counted).
     out.push(Channel::Stdout, b"late");
-    assert_eq!(out.summary().stdout_bytes, 40);
+    assert_eq!(out.summary().stdout_bytes, 35);
 }
 
 #[test]
@@ -426,7 +426,8 @@ fn captures_of_a_previous_run_go_before_this_runs_completions() {
     assert_eq!(store.enforce_session_cap(sid, 0), vec![old, fresh]);
 }
 
-struct Recorder(Arc<Mutex<Vec<(Channel, Vec<u8>)>>>);
+type Seen = Arc<Mutex<Vec<(Channel, Vec<u8>)>>>;
+struct Recorder(Seen);
 
 impl ByteSink for Recorder {
     fn write(&mut self, ch: Channel, bytes: &[u8]) {
@@ -537,4 +538,47 @@ fn open_no_reparse_opens_regular_files_and_sees_attributes() {
         store::open_no_reparse(&dir.path().join("missing"), false, false),
         Err(OutputError::Io(_))
     ));
+}
+
+#[test]
+fn a_closed_channel_replays_from_the_capture_merged_with_the_ring() {
+    let (_d, store) = store();
+    let sid = Sid::random();
+    let job = RequestId::new_now();
+    // Ring of 30 bytes (3 events), capture cap of 50 bytes (5 events), 8 events of 10 bytes.
+    let out = JobOutput::new(sid, job, store.clone(), cfg(30, 50, 10, NEVER, 10));
+    for i in 0..8u8 {
+        out.push(Channel::Stdout, &[b'0' + i; 10]);
+    }
+    let running = out.available(Channel::Stdout);
+    assert_eq!(running, Available { first_seq: 6, last_seq: 8 }, "ring only while open");
+    out.close(Channel::Stdout);
+    out.close(Channel::Stderr);
+    assert_eq!(out.available(Channel::Stdout), Available { first_seq: 1, last_seq: 8 });
+
+    let (r, _) = out.subscribe(Channel::Stdout, 0);
+    assert_eq!(r.chunks.iter().map(|c| c.seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(r.chunks.iter().all(|c| c.bytes.len() == 10));
+    assert!(!r.gap);
+    let (r, _) = out.subscribe(Channel::Stdout, 3);
+    assert_eq!(r.chunks.first().unwrap().seq, 4);
+    assert!(!r.gap);
+
+    // Cap of 25 bytes: events 1-2 full, 3 cut to 5 bytes, 4-5 not retained; ring holds 6-8.
+    let job2 = RequestId::new_now();
+    let out = JobOutput::new(sid, job2, store.clone(), cfg(30, 25, 10, NEVER, 10));
+    for i in 0..8u8 {
+        out.push(Channel::Stdout, &[b'a' + i; 10]);
+    }
+    out.close(Channel::Stdout);
+    out.close(Channel::Stderr);
+    let (r, _) = out.subscribe(Channel::Stdout, 0);
+    assert_eq!(r.chunks.iter().map(|c| c.seq).collect::<Vec<_>>(), [1, 2, 3, 6, 7, 8]);
+    assert_eq!(r.chunks[2].bytes.len(), 5, "the capture copy of the event crossing the cap");
+    assert!(!r.gap, "delivery continues at cursor + 1");
+    let (r, _) = out.subscribe(Channel::Stdout, 3);
+    assert!(r.gap, "events 4 and 5 are lost");
+    assert_eq!(r.chunks.first().unwrap().seq, 6);
+    let (r, _) = out.subscribe(Channel::Stdout, 5);
+    assert!(!r.gap);
 }

@@ -12,7 +12,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
@@ -73,6 +73,9 @@ impl OutputCfg {
         }
     }
 }
+
+/// A cursor (11.3): the last per-channel `seq` the client has; 0 = from the beginning.
+pub type Cursor = u64;
 
 /// One `output` event (9.2): the body fields plus the payload bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +251,9 @@ struct Files {
     idx: Option<File>,
     sinks: Vec<Box<dyn ByteSink>>,
     closed: [bool; 2],
+    /// The capture files exist and every write so far succeeded: a closed channel can be
+    /// replayed from them (11.7).
+    complete: bool,
 }
 
 impl Files {
@@ -263,6 +269,7 @@ impl Files {
         self.stdout = None;
         self.stderr = None;
         self.idx = None;
+        self.complete = false;
     }
 }
 
@@ -318,6 +325,7 @@ impl JobOutput {
                 idx: Some(idx),
                 sinks: Vec::new(),
                 closed: [false, false],
+                complete: true,
             },
             Err(e) => {
                 tracing::error!(%sid, %job_id, error = %e, "retention capture unavailable for job");
@@ -327,6 +335,7 @@ impl JobOutput {
                     idx: None,
                     sinks: Vec::new(),
                     closed: [false, false],
+                    complete: false,
                 }
             }
         };
@@ -436,9 +445,14 @@ impl JobOutput {
         }
     }
 
-    /// Attaches a consumer from a cursor (11.3): the ring's retained events with
-    /// `seq > after_seq` (with the `gap` flag of 9.3) and a receiver for everything emitted from
-    /// now on. The two are consistent: no event is missed or duplicated between them.
+    /// Attaches a consumer from a cursor (11.3): the retained events with `seq > after_seq`
+    /// (with the `gap` flag of 9.3) and a receiver for everything emitted from now on. The two
+    /// are consistent: no event is missed or duplicated between them.
+    ///
+    /// While the channel is open the events come from the ring buffer (11.4). Once it has
+    /// reached EOF they come from the retention files (11.7: a completed job replays from its
+    /// capture, the first `max_output_bytes`) merged with the ring (the most recent events,
+    /// full-size); for a contiguous retained range the `gap` is exactly the 9.3 formula.
     pub fn subscribe(
         &self,
         ch: Channel,
@@ -453,6 +467,9 @@ impl JobOutput {
                 rx
             }
         };
+        if let Some(from_files) = self.closed_channel_replay(ch, &st, after_seq) {
+            return (from_files, rx);
+        }
         let available = st.available();
         let chunks = st
             .ring
@@ -470,9 +487,68 @@ impl JobOutput {
         )
     }
 
-    /// The retained range of a channel (9.3 `available_*`).
+    /// The retained range of a channel (9.3 `available_*`): the ring while the channel is open;
+    /// after EOF the union of the capture files and the ring.
     pub fn available(&self, ch: Channel) -> Available {
-        self.channels[channel_index(ch)].lock().available()
+        let st = self.channels[channel_index(ch)].lock();
+        let ring = st.available();
+        if st.closed && st.retained > 0 && self.files.lock().complete {
+            // The capture holds seq 1 onwards (every event with retained bytes is in the .idx).
+            return Available {
+                first_seq: 1,
+                last_seq: ring.last_seq,
+            };
+        }
+        ring
+    }
+
+    /// For a channel at EOF whose capture is intact: the file replay (11.7) merged with the
+    /// ring. Ring events win for a `seq` present in both (they carry the full event, the file
+    /// copy of the event that crossed the cap is cut short). `None` when the channel is still
+    /// open or the capture is unusable, so the caller falls back to the ring alone.
+    fn closed_channel_replay(
+        &self,
+        ch: Channel,
+        st: &ChannelState,
+        after_seq: u64,
+    ) -> Option<Replay> {
+        if !st.closed || !self.files.lock().complete {
+            return None;
+        }
+        let files = match self.store.replay(self.sid, self.job_id, ch, after_seq) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(job_id = %self.job_id, ?ch, error = %e, "capture replay failed; using the ring");
+                return None;
+            }
+        };
+        let mut by_seq: BTreeMap<u64, OutputChunk> =
+            files.chunks.into_iter().map(|c| (c.seq, c)).collect();
+        for c in st.ring.iter().filter(|c| c.seq > after_seq) {
+            by_seq.insert(c.seq, c.clone());
+        }
+        let ring = st.available();
+        let first_seq = match (files.available.first_seq, ring.first_seq) {
+            (0, r) => r,
+            (f, 0) => f,
+            (f, r) => f.min(r),
+        };
+        let available = Available {
+            first_seq,
+            last_seq: ring.last_seq,
+        };
+        let chunks: Vec<OutputChunk> = by_seq.into_values().collect();
+        // Generalised 9.3 gap: unseen events exist and the delivery does not continue at
+        // cursor + 1 (equal to the formula when the retained range is contiguous).
+        let gap = available.last_seq > after_seq
+            && chunks
+                .first()
+                .is_none_or(|c| c.seq != after_seq.saturating_add(1));
+        Some(Replay {
+            chunks,
+            gap,
+            available,
+        })
     }
 
     /// Whether the channel has reached EOF.

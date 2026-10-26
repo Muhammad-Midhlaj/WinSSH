@@ -224,6 +224,11 @@ impl RetentionStore {
     pub fn enforce_session_cap(&self, sid: Sid, cap: u64) -> Vec<RequestId>;   // evicts oldest completed first (12.7)
     pub fn summary_from_files(&self, sid: Sid, job_id: RequestId) -> Result<OutputSummary, OutputError>;  // for reconciled jobs (11.7)
 }
+// ADDED by the data owner (no signature above changed):
+pub type Cursor = u64;   pub const EMPTY_SHA256: &str;   pub fn gap(cursor: u64, available: Available) -> bool;   // 9.3 formula
+pub trait ByteSink: Send { fn write(&mut self, ch: Channel, bytes: &[u8]); }   // receives exactly the retained bytes; JobOutput::add_sink(Box<dyn ByteSink>) — the hook for audit::CaptureWriter (15.9)
+// JobOutput::subscribe/available: ring while the channel is open; after EOF the retention files merged with the ring (11.7).
+// RetentionStore::job_paths(sid, job_id) -> JobPaths { stdout, stderr, idx }; RetentionStore::is_running(sid, job_id) -> bool; OutputCfg::defaults(codepage).
 ```
 
 ## `scratch`

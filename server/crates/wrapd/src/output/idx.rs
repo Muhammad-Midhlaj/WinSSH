@@ -115,7 +115,7 @@ pub(super) fn parse(
     })?;
     let body = &bytes[HEADER_LEN..];
     let mut records = Vec::with_capacity(body.len() / RECORD_LEN);
-    for chunk in body.chunks_exact(RECORD_LEN) {
+    for chunk in body.as_chunks::<RECORD_LEN>().0 {
         let rec = IdxRecord::decode(chunk).ok_or_else(|| OutputError::Corrupt {
             path: path.to_path_buf(),
             detail: "bad index record".to_owned(),
