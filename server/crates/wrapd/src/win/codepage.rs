@@ -23,6 +23,6 @@ mod tests {
     fn oem_code_page_is_in_range() {
         let cp = oem();
         // 9.2: `codepage` is 1..65535; the OEM page of any Windows install is a positive id.
-        assert!(cp >= 1 && cp <= 65_535, "unexpected OEM code page {cp}");
+        assert!((1..=65_535).contains(&cp), "unexpected OEM code page {cp}");
     }
 }

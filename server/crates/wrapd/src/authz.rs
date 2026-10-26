@@ -370,7 +370,6 @@ mod tests {
     #[test]
     fn device_names_and_directories_are_rejected() {
         let (d, root, token) = setup("device");
-        let other: Vec<CanonicalRoot> = Vec::new();
         let roots = Roots { read: std::slice::from_ref(&root), write: std::slice::from_ref(&root), scratch: &root };
         let nul = format!(r"{}\sub\NUL", d.display());
         let e = run(canonicalize(&nul, PathUse::ReadFile, roots, Arc::clone(&token))).unwrap_err();

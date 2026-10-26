@@ -167,7 +167,8 @@ pub struct Child {
 
 /// An initialised `PROC_THREAD_ATTRIBUTE_LIST` (freed on drop).
 struct AttributeList {
-    buf: Vec<u64>,
+    /// Backing storage of `list`; only kept alive, never read directly.
+    _buf: Vec<u64>,
     list: LPPROC_THREAD_ATTRIBUTE_LIST,
 }
 
@@ -185,7 +186,7 @@ impl AttributeList {
         // SAFETY: `buf` is at least `size` bytes and pointer-aligned; it lives as long as `self`.
         unsafe { InitializeProcThreadAttributeList(Some(list), count, None, &mut size) }
             .map_err(|e| SpawnError::from_code(win32_code(&e)))?;
-        Ok(AttributeList { buf, list })
+        Ok(AttributeList { _buf: buf, list })
     }
 
     /// `UpdateProcThreadAttribute`; `value` must outlive the `CreateProcess` call.
@@ -892,6 +893,33 @@ mod tests {
         rt.block_on(wait(&child.process));
         assert_eq!(exit_code(child.process.as_win32()).unwrap(), Some(TERMINATE_EXIT_CODE));
         assert!(session.pids().unwrap().is_empty());
+    }
+
+    /// 12.3: with the job list parent first, each execute job nests under the session job, so
+    /// terminating one execute leaves a sibling execute of the same session alive (the order the
+    /// startup self-test of 16.5 also probes).
+    #[cfg(windows)]
+    #[test]
+    fn execute_jobs_nest_under_the_session_job() {
+        use crate::win::job::{JobLimits, JobObject, TERMINATE_EXIT_CODE};
+        let session = JobObject::new_session(&JobLimits::default()).unwrap();
+        let exec_a = JobObject::new_execute(limits::MAX_PROCESSES).unwrap();
+        let exec_b = JobObject::new_execute(limits::MAX_PROCESSES).unwrap();
+        let sleeper = "/c ping -n 30 127.0.0.1 > nul";
+        let a = spawn(spec_for(sleeper, vec![session.raw(), exec_a.raw()])).expect("first execute");
+        let b = spawn(spec_for(sleeper, vec![session.raw(), exec_b.raw()])).expect("second execute joins the same session");
+        assert!(session.contains(a.process.as_win32()).unwrap());
+        assert!(session.contains(b.process.as_win32()).unwrap());
+        assert!(exec_a.contains(a.process.as_win32()).unwrap());
+        assert!(!exec_a.contains(b.process.as_win32()).unwrap());
+        exec_a.terminate(TERMINATE_EXIT_CODE).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(wait(&a.process));
+        assert_eq!(exit_code(a.process.as_win32()).unwrap(), Some(TERMINATE_EXIT_CODE));
+        assert_eq!(exit_code(b.process.as_win32()).unwrap(), None, "the sibling execute is untouched");
+        session.terminate(TERMINATE_EXIT_CODE).unwrap();
+        rt.block_on(wait(&b.process));
+        assert_eq!(exit_code(b.process.as_win32()).unwrap(), Some(TERMINATE_EXIT_CODE));
     }
 
     #[cfg(windows)]

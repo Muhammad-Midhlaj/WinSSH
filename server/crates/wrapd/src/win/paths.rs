@@ -31,9 +31,9 @@ use windows::Win32::Storage::FileSystem::{
     FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileRenameInfo, FileRenameInfoEx, FileStandardInfo,
     FlushFileBuffers, GetDriveTypeW, GetFileAttributesW, GetFileInformationByHandleEx, GetFileType,
     GetFinalPathNameByHandleW, MoveFileExW, SetFileInformationByHandle, DELETE, FILE_ADD_FILE,
-    FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
     FILE_BASIC_INFO, FILE_CREATION_DISPOSITION, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
     FILE_TYPE_DISK, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MOVE_FILE_FLAGS,
@@ -42,7 +42,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
-use crate::win::handle::{from_win32, HandleExt, OwnedHandle};
+use crate::win::handle::{from_win32, OwnedHandle};
 
 /// `FILE_RENAME_FLAG_REPLACE_IF_EXISTS` (winbase.h).
 pub const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
@@ -122,12 +122,12 @@ pub fn open_for_canonicalise_with(path: &str, access: u32) -> io::Result<OwnedHa
 }
 
 /// The authorization open of 13.4 step 2. With `write_parent` the handle is the target's
-/// parent directory opened with `FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY` in addition to read,
+/// parent directory opened with `FILE_ADD_FILE` in addition to read (9.6 creates the temporary file there),
 /// so the OS access check matches the write that follows (9.6); otherwise `GENERIC_READ`
 /// (9.5: the same open serves canonicalisation and the read).
 pub fn open_for_canonicalise(path: &str, write_parent: bool) -> io::Result<OwnedHandle> {
     let access = if write_parent {
-        FILE_GENERIC_READ.0 | FILE_ADD_FILE.0 | FILE_ADD_SUBDIRECTORY.0
+        FILE_GENERIC_READ.0 | FILE_ADD_FILE.0
     } else {
         GENERIC_READ.0
     };
@@ -503,7 +503,9 @@ pub fn flush(h: HANDLE) -> io::Result<()> {
 /// `FileDispositionInfo`). The handle needs `DELETE` access; a reparse point opened without
 /// following is deleted as the link itself (12.5).
 pub fn delete_by_handle(h: HANDLE) -> io::Result<()> {
-    let ex = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0),
+    };
     // SAFETY: `ex` is a valid struct of the declared size for the call.
     let r = unsafe {
         SetFileInformationByHandle(h, FileDispositionInfoEx, (&ex as *const FILE_DISPOSITION_INFO_EX).cast::<c_void>(), size_of::<FILE_DISPOSITION_INFO_EX>() as u32)
@@ -545,6 +547,8 @@ fn to_io(e: windows::core::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::win::handle::HandleExt;
 
     #[test]
     fn drive_letter_form() {
