@@ -283,14 +283,17 @@ pub trait ByteSink: Send { fn write(&mut self, ch: Channel, bytes: &[u8]); }   /
 ## `scratch`
 
 ```rust
-pub struct Scratch { pub root: PathBuf, pub tmp: PathBuf, pub root_handle: OwnedHandle /* for handle-relative traversal */ }
+pub struct Scratch { pub root: PathBuf, pub tmp: PathBuf, pub root_handle: OwnedHandle, pub canonical: CanonicalRoot /* final path of root */, … }
 impl Scratch {
     pub fn create(sessions_dir: &Path, sid: Sid, service_sid: &win::sid::Sid, logon_sid: &win::sid::Sid) -> Result<Scratch, ScratchError>;  // 12.5 ACL
+    pub fn create_hard(sessions_dir, sid, service_sid, logon_sid, quota_bytes: u64) -> Result<Scratch, ScratchError>;  // ADDED: 12.6 VHDX mounted on the scratch dir
+    pub fn display(&self) -> String;                                                    // ADDED: hello.scratch_dir
     pub fn grant(&self, logon_sid: &win::sid::Sid) -> Result<(), ScratchError>;        // user:<name> on first use
     pub async fn measure(&self, identity: Arc<Token>) -> Result<u64, ScratchError>;      // quota walk under the 12.5 traversal rules; Err(Tamper{entry, final_path}) aborts
-    pub async fn delete(self, identity: Arc<Token>) -> Result<(), ScratchError>;
+    pub async fn delete(&self, identity: Arc<Token>) -> Result<(), ScratchError>;        // CHANGED: &self (the session holds Arc<Scratch>; the quota walk may still hold a clone)
     pub async fn gc_orphans(sessions_dir: &Path, identity: Arc<Token>) -> Vec<ScratchError>;  // 16.11
 }
+pub enum ScratchError { Io(io::Error), Tamper { entry: String, final_path: String } }
 ```
 
 ## `win` (all Win32; the only place with `unsafe`)
@@ -358,17 +361,43 @@ pub mod vhdx { pub fn mount_fixed(path: &Path, size: u64, mount_point: &Path) ->
 ## `session`, `verbs`, `transport`, `app` (integration layer; implemented after the modules above)
 
 ```rust
+// app.rs
 pub struct AppContext { pub run: RunContext, pub config: Arc<Config>, pub tls: Arc<TlsState>, pub policy: Arc<PolicyState>, pub ledger: Arc<Ledger>,
     pub audit: Arc<AuditLog>, pub retention: Arc<RetentionStore>, pub sessions: Arc<SessionManager>, pub port: Arc<CompletionPort>,
-    pub host: HostIdentity, pub service_token: Arc<Token>, pub shutdown: CancellationToken }
-pub struct SessionManager; // sid -> Arc<Session>; per-principal counts; takeover windows; grace timers; close sequence (8.6)
-pub struct Session { pub sid: Sid, pub principal: Principal, pub rule: EffectiveRule, pub job: JobObject, pub scratch: Scratch,
-    pub file_identity: Arc<Token>, pub runner: Logon, pub jobs: Mutex<HashMap<RequestId, Arc<Job>>>, pub inflight: InflightTable,
-    pub state: watch::Sender<SessionState>, pub created_at: i64, … }
-pub struct Connection { pub conn_id: String, pub peer: PeerInfo, out: mpsc::Sender<OutFrame>, seq_in: SeqTracker, cursors: Mutex<HashMap<(RequestId, Channel), u64>>, … }
-impl Connection { pub async fn send(&self, env: Envelope, payload: Bytes) -> Result<(), ConnError> }   // the writer task assigns seq/ts under its own lock
-pub async fn serve(ctx: Arc<AppContext>, stream: tokio_rustls::server::TlsStream<impl AsyncRead + AsyncWrite + Unpin>, peer: PeerInfo, endpoint_principal: Option<WrapUri>);
+    pub host: HostIdentity, pub service_token: Arc<Token>, pub shutdown: CancellationToken,
+    // ADDED: eventlog: Arc<dyn EventLogSink> (1504/1601 emitted by session/verbs), ledger_cfg: LedgerCfg, caps: Caps, sessions_dir,
+    //        ids: Identities { service_sid, service_primary, shared_restricted: Option<(Arc<Token>, logon SID)>, computer_name, desktop },
+    //        os_version, codepage, started: Instant, hard_quota_ok }
+impl AppContext { pub fn dev(&self) -> bool; pub fn local_addr(&self) -> Option<SocketAddr> }
+pub enum StopRequest { Stop, Preshutdown, Shutdown }                          // ADDED: From<win::service::Control>
+pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App>;  // ADDED: startup only (tests drive it in-process)
+impl App { pub ctx: Arc<AppContext>; pub async fn stop(&self, req: StopRequest, status: Option<&ServiceHandle>) -> anyhow::Result<()>;  // 16.10
+           pub async fn transport_failed(&self) -> anyhow::Error }
+pub async fn run(config_path: &Path, mode: RunMode) -> anyhow::Result<()>;   // console: start + Ctrl-C + stop
+pub fn run_service(config_path: PathBuf) -> anyhow::Result<()>;              // ADDED: SCM dispatcher body
+
+// session/
+pub struct SessionManager;  // sid -> Arc<Session>; per-principal counts; takeover windows; completion-key routing; live (held-retry) registry
+pub struct Session { pub sid: Sid, pub uri: WrapUri, pub rule: EffectiveRule, pub label: String, pub job: JobObject, pub session_key: u64,
+    pub scratch: Arc<Scratch>, pub scratch_root: CanonicalRoot, pub file_identity: Arc<Token>, pub file_identity_sid: win::sid::Sid,
+    pub runner: Option<Logon> /* None under virtual/--dev */, pub jobs: Mutex<HashMap<RequestId, Arc<Job>>> /* unfinished jobs */,
+    pub inflight: InflightTable, pub state: watch::Sender<SessionState>, pub created_at: i64, pub transfers, pub leaf_der, … }
+impl Session { pub fn principal(&self) -> Principal; pub async fn close(self: &Arc<Self>, ctx, cause: CloseCause);  // 8.6, idempotent
+               pub async fn run_as_token(self: &Arc<Self>, ctx, run_as: &RunAs, elevated: bool) -> Result<RunAsToken, ErrorObject> }  // 16.3
+pub struct CloseCause { pub reason: CloseReason, pub goodbye: Option<GoodbyeReason>, pub exit_reason: ExitReason, pub grace: bool }  // consts GOODBYE, REVOKED, POLICY, …
+pub struct Connection { pub conn_id: String, pub peer: PeerInfo, pub cursors: Mutex<HashMap<(RequestId, Channel), u64>>, pub dead: CancellationToken, … }
+impl Connection { pub async fn send(&self, env: Envelope, payload: Bytes) -> Result<(), ConnError>;   // the writer task assigns seq/ts/pay
+                  pub async fn respond(&self, req: &Envelope, r: Result<Value, ErrorObject>); pub async fn send_goodbye(&self, sid, reason, grace_ms);
+                  pub fn close_graceful(&self); pub fn begin_attachment(&self, job_id) -> (u64, CancellationToken); … }
+pub async fn serve<IO>(ctx: Arc<AppContext>, stream: tokio_rustls::server::TlsStream<IO>, peer: PeerInfo, endpoint_principal: Option<WrapUri>);
+
+// verbs/
 pub async fn dispatch(ctx: &Arc<AppContext>, sess: &Arc<Session>, conn: &Arc<Connection>, env: Envelope, payload: Bytes);   // verbs/mod.rs
-pub struct Job { pub id: RequestId, pub pid: u32, pub job: JobObject, pub output: Arc<JobOutput>, pub stdin: Mutex<Option<PipeWriter>>, pub exit: watch::Sender<Option<ExitInfo>>, pub process: OwnedHandle, pub started_at: i64, pub reason_override: Mutex<Option<ExitReason>> }
-pub async fn run(config_path: &Path, mode: RunMode) -> anyhow::Result<()>;   // app.rs: startup sequence + transports + shutdown (16.10, 16.11)
+pub struct Job { pub id: RequestId, pub sid: Sid, pub pid: u32, pub job: JobObject, pub key: u64, pub output: Arc<JobOutput>, pub stdin_mode: StdinMode,
+    pub exit: watch::Sender<Option<ExitInfo>> /* set after ledger + audit result (10.4 step 8) */, pub started_at: i64, pub codepage: u32, … }
+    // CHANGED: stdin and the process handle are private (`take_stdin`/`close_stdin`; the process handle is closed as soon as the exit code
+    // is read, 12.1); `reason_override` is `set_reason()` (first reason wins).
+
+// transport/
+pub async fn run(ctx: Arc<AppContext>, stop: CancellationToken) -> anyhow::Result<()>;   // listen + direct_dial; relay mode refuses to start (not in this build)
 ```
