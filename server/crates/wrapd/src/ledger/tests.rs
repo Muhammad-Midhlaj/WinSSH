@@ -218,7 +218,7 @@ fn gc_removes_expired_entries_and_reports_output_to_evict() {
         .unwrap();
     let ttl = i64::try_from(limits::LEDGER_TTL_MS).unwrap();
 
-    let r = ledger.gc(NOW + ttl - 1, &cfg()).unwrap();
+    let r = ledger.gc(NOW + 6_000 + i64::try_from(limits::OUTPUT_RETENTION_MS).unwrap() - 1, &cfg()).unwrap();
     assert_eq!(r.entries_removed, 0);
     assert!(r.expired.is_empty(), "output retention of `later` has not lapsed yet");
 
@@ -280,6 +280,7 @@ fn seed_transfer(ledger: &Ledger, write_id: RequestId) -> (RequestId, RequestId,
                 length: 10,
                 sha256: sha256_hex(b"0123456789"),
                 temp_path: Some("C:\\ci\\out\\f.txt.wid.wrap-part".to_owned()),
+                is_final: false,
             },
         )
         .unwrap();
@@ -302,6 +303,7 @@ fn seed_transfer(ledger: &Ledger, write_id: RequestId) -> (RequestId, RequestId,
                 length: 5,
                 sha256: sha256_hex(b"abcde"),
                 temp_path: None,
+                is_final: false,
             },
         )
         .unwrap();
@@ -316,6 +318,7 @@ fn seed_transfer(ledger: &Ledger, write_id: RequestId) -> (RequestId, RequestId,
                 length: 5,
                 sha256: sha256_hex(b"fghij"),
                 temp_path: None,
+                is_final: true,
             },
         )
         .unwrap();
@@ -527,6 +530,7 @@ fn reconcile_discards_inflight_transfers_but_not_committed_ones() {
                 length: 1,
                 sha256: sha256_hex(b"g"),
                 temp_path: Some("C:\\ci\\out\\g.part".to_owned()),
+                is_final: true,
             },
         )
         .unwrap();
@@ -538,7 +542,7 @@ fn reconcile_discards_inflight_transfers_but_not_committed_ones() {
     assert_eq!(report.write_ids, 1);
     assert_eq!(report.temp_paths, vec!["C:\\ci\\out\\f.txt.wid.wrap-part".to_owned()]);
     assert_eq!(report.running, 0);
-    assert_eq!(report.received, 1, "chunk c1 was still received");
+    assert_eq!(report.received, 0, "chunk c1 was received but its transfer was discarded first");
     assert_eq!(ledger.get(&p, c0).unwrap().unwrap().state, State::Failed);
     assert_eq!(ledger.get(&p, c1).unwrap().unwrap().state, State::Failed);
     assert_eq!(ledger.get(&p, fin).unwrap().unwrap().state, State::Completed);
@@ -547,7 +551,7 @@ fn reconcile_discards_inflight_transfers_but_not_committed_ones() {
     // Running it again finds nothing in flight.
     let again = ledger.reconcile_on_start(true, NOW + 200, &store).unwrap();
     assert_eq!(again.write_ids, 0);
-    assert_eq!(again.received, 0, "c1 is now failed");
+    assert_eq!(again.received, 0);
 }
 
 #[test]
@@ -573,6 +577,7 @@ fn entry_round_trips_through_json() {
             length: 2,
             sha256: "s".into(),
             temp_path: None,
+            is_final: false,
         }),
         pid: None,
     };
@@ -580,4 +585,59 @@ fn entry_round_trips_through_json() {
     assert!(text.contains("\"state\":\"failed\""));
     let back: Entry = serde_json::from_str(&text).unwrap();
     assert_eq!(back, entry);
+}
+
+#[test]
+fn chunks_of_transfer_lists_accepted_chunks_until_discard() {
+    let (_d, ledger) = open();
+    let p = principal();
+    let write_id = RequestId::with_time(NOW - 1);
+    ledger
+        .open_transfer(&p, write_id, sid(), r"C:\ci\out\f.txt.wid.wrap-part")
+        .unwrap();
+    seed_transfer(&ledger, write_id);
+    let chunks = ledger.chunks_of_transfer(&p, write_id).unwrap();
+    assert_eq!(
+        chunks.iter().map(|c| (c.offset, c.length)).collect::<Vec<_>>(),
+        [(0, 10), (10, 5), (15, 5)]
+    );
+    assert_eq!(chunks[1].sha256, sha256_hex(b"abcde"));
+    ledger.discard_transfer(&p, write_id).unwrap();
+    assert!(ledger.chunks_of_transfer(&p, write_id).unwrap().is_empty());
+}
+
+#[test]
+fn a_received_final_chunk_survives_a_discard_as_unknown_outcome() {
+    let (dir, ledger) = open();
+    let store = retention(&dir);
+    let p = principal();
+    let write_id = RequestId::with_time(NOW - 1);
+    ledger
+        .open_transfer(&p, write_id, sid(), r"C:\ci\out\f.txt.wid.wrap-part")
+        .unwrap();
+    let fin = RequestId::with_time(NOW);
+    assert_eq!(admit(&ledger, fin, "write_file", "f", NOW), Admission::Fresh);
+    ledger
+        .set_chunk(
+            &p,
+            fin,
+            ChunkInfo {
+                write_id,
+                offset: 0,
+                length: 3,
+                sha256: sha256_hex(b"abc"),
+                temp_path: Some(r"C:\ci\out\f.txt.wid.wrap-part".to_owned()),
+                is_final: true,
+            },
+        )
+        .unwrap();
+    // Crash between the commit rename and the ledger write: the final is still `received`.
+    let report = ledger.reconcile_on_start(false, NOW + 10, &store).unwrap();
+    assert_eq!(report.write_ids, 1);
+    assert_eq!(report.received, 1);
+    assert_eq!(ledger.get(&p, fin).unwrap().unwrap().state, State::Received);
+    match admit(&ledger, fin, "write_file", "f", NOW + 20) {
+        Admission::Retry(e) => assert_eq!(e.state, State::Received),
+        other => panic!("{other:?}"),
+    }
 }

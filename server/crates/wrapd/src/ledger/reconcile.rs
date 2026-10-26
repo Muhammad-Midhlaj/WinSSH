@@ -103,7 +103,7 @@ pub(super) fn discard_in_txn(
     };
     let mut rewritten = 0u32;
     let mut entries = txn.open_table(ENTRIES)?;
-    for id in ids {
+    for &id in &ids {
         let key = entry_key(p, id);
         let Some(bytes) = entries.get(key.as_slice())?.map(|g| g.value().to_vec()) else {
             continue;
@@ -117,6 +117,12 @@ pub(super) fn discard_in_txn(
         if keeps_success(&entry) || entry.state == State::Failed {
             continue;
         }
+        if entry.state == State::Received && entry.chunk.as_ref().is_some_and(|c| c.is_final) {
+            // The commit may have happened before a crash (rename done, ledger not yet
+            // written): the outcome is unknown, so the entry stays `received` and a retry is
+            // answered `unknown_outcome` (10.5, 10.8), never invited to append twice.
+            continue;
+        }
         entry.state = State::Failed;
         entry.result = Some(StoredResult {
             ok: false,
@@ -127,6 +133,13 @@ pub(super) fn discard_in_txn(
         let encoded = encode(&entry)?;
         entries.insert(key.as_slice(), encoded.as_slice())?;
         rewritten += 1;
+    }
+    // The transfer no longer exists: drop its chunk index so a repeated discard is a no-op.
+    {
+        let mut chunks = txn.open_table(CHUNKS)?;
+        for id in &ids {
+            chunks.remove(chunk_key(p, write_id, *id).as_slice())?;
+        }
     }
     Ok(DiscardOutcome {
         temp_paths,
@@ -223,6 +236,31 @@ impl Ledger {
     ) -> Result<ReconcileReport, LedgerError> {
         let mut report = ReconcileReport::default();
         let txn = self.db.begin_write()?;
+        let inflight: Vec<(WrapUri, RequestId)> = {
+            let writes = txn.open_table(WRITES)?;
+            let mut out = Vec::new();
+            for item in writes.iter()? {
+                let (k, v) = item?;
+                let row: WriteRow = serde_json::from_slice(v.value())?;
+                if row.committed {
+                    continue;
+                }
+                if let Some(pair) = parse_pair_key(k.value()) {
+                    out.push(pair);
+                }
+            }
+            out
+        };
+        for (p, write_id) in inflight {
+            let outcome = discard_in_txn(&txn, &p, write_id, now)?;
+            tracing::info!(principal = %p, %write_id, rewritten = outcome.rewritten, "discarded in-flight transfer");
+            for tp in outcome.temp_paths {
+                if !report.temp_paths.contains(&tp) {
+                    report.temp_paths.push(tp);
+                }
+            }
+            report.write_ids += 1;
+        }
         {
             let mut entries = txn.open_table(ENTRIES)?;
             let mut running: Vec<(Vec<u8>, Entry)> = Vec::new();
@@ -278,31 +316,6 @@ impl Ledger {
                 entries.insert(key.as_slice(), encoded.as_slice())?;
                 report.running += 1;
             }
-        }
-        let inflight: Vec<(WrapUri, RequestId)> = {
-            let writes = txn.open_table(WRITES)?;
-            let mut out = Vec::new();
-            for item in writes.iter()? {
-                let (k, v) = item?;
-                let row: WriteRow = serde_json::from_slice(v.value())?;
-                if row.committed {
-                    continue;
-                }
-                if let Some(pair) = parse_pair_key(k.value()) {
-                    out.push(pair);
-                }
-            }
-            out
-        };
-        for (p, write_id) in inflight {
-            let outcome = discard_in_txn(&txn, &p, write_id, now)?;
-            tracing::info!(principal = %p, %write_id, rewritten = outcome.rewritten, "discarded in-flight transfer");
-            for tp in outcome.temp_paths {
-                if !report.temp_paths.contains(&tp) {
-                    report.temp_paths.push(tp);
-                }
-            }
-            report.write_ids += 1;
         }
         txn.commit()?;
         tracing::info!(

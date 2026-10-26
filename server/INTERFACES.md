@@ -141,13 +141,14 @@ pub struct WinRootResolver { pub token: Arc<win::token::Token> }   impl pathrule
 ```rust
 pub struct Ledger { /* redb::Database */ }
 pub enum State { Received, Running, Completed, Failed, Unknown }
-pub struct ChunkInfo { pub write_id: RequestId, pub offset: u64, pub length: u64, pub sha256: String, pub temp_path: Option<String> }
+pub struct ChunkInfo { pub write_id: RequestId, pub offset: u64, pub length: u64, pub sha256: String, pub temp_path: Option<String>,
+    pub is_final: bool /* serde default false; CHANGED (data owner): a `received` final chunk is left `received` by a discard (its commit may have happened), so a retry is unknown_outcome, never a second append */ }
 pub struct Entry { pub principal: WrapUri, pub id: RequestId, pub state: State, pub op: String, pub arg_digest: String,
     pub received_at: i64, pub completed_at: Option<i64>, pub result: Option<StoredResult>, pub sid: Sid, pub conn_id: String,
     pub chunk: Option<ChunkInfo>, pub pid: Option<u32> }
 pub struct StoredResult { pub ok: bool, pub body: serde_json::Value, pub err: Option<ErrorObject> }  // execute: body holds the ExitInfo as "exit"
 pub enum Admission { Fresh, Retry(Entry), Conflict, TooOld, InFuture }
-pub struct LedgerCfg { pub ttl_ms: u64, pub skew_allowance_ms: u64 }
+pub struct LedgerCfg { pub ttl_ms: u64, pub skew_allowance_ms: u64, pub output_retention_ms: u64 }   // CHANGED: + output_retention_ms (11.7 GC horizon); impl Default = table 18
 impl Ledger {
     pub fn open(dir: &Path) -> Result<Ledger, LedgerError>;
     pub fn admit(&self, p: &WrapUri, id: RequestId, op: &str, digest: &str, sid: Sid, conn_id: &str, now: i64, cfg: &LedgerCfg)
@@ -161,9 +162,11 @@ impl Ledger {
     pub fn commit_transfer(&self, p: &WrapUri, write_id: RequestId) -> Result<(), LedgerError>;
     pub fn discard_transfer(&self, p: &WrapUri, write_id: RequestId) -> Result<Vec<String> /* temp paths */, LedgerError>; // 9.6: non-committed chunk entries -> Failed(not_found)
     pub fn transfers_of_session(&self, sid: Sid) -> Result<Vec<(WrapUri, RequestId)>, LedgerError>;
-    pub fn gc(&self, now: i64, cfg: &LedgerCfg) -> Result<GcReport { expired: Vec<(Sid, RequestId)> }, LedgerError>;   // 10.6
-    pub fn reconcile_on_start(&self, clean_stop: bool, now: i64) -> Result<ReconcileReport { running: u32, received: u32, write_ids: u32, temp_paths: Vec<String> }, LedgerError>; // 10.7
+    pub fn gc(&self, now: i64, cfg: &LedgerCfg) -> Result<GcReport { expired: Vec<(Sid, RequestId)>, entries_removed: u64, transfers_removed: u64 }, LedgerError>;   // 10.6; `expired` also lists completed executes past output_retention_ms (evict is idempotent)
+    pub fn reconcile_on_start(&self, clean_stop: bool, now: i64, retention: &RetentionStore) -> Result<ReconcileReport { running: u32, received: u32, write_ids: u32, temp_paths: Vec<String> }, LedgerError>; // 10.7. CHANGED: + `retention`, because 11.7 requires the reconciled exit object's hashes/counts/truncated/last seqs to be recomputed over the retained files (RetentionStore::summary_from_files). Transfers are discarded first, so `received` counts entries left `received` afterwards.
     pub fn set_clean_stop(&self, clean: bool) -> Result<(), LedgerError>;   // meta table; read by reconcile_on_start via AuditLog::open's prev_shutdown as well
+    pub fn chunks_of_transfer(&self, p: &WrapUri, write_id: RequestId) -> Result<Vec<ChunkInfo>, LedgerError>;   // ADDED: accepted chunks by offset, for the 9.6 duplicate-chunk check
+    pub fn clean_stop(&self) -> Result<Option<bool>, LedgerError>;   // ADDED: last value of set_clean_stop
 }
 ```
 

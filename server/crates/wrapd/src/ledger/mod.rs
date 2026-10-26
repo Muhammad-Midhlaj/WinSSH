@@ -17,7 +17,7 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 
-use redb::{Database, ReadableDatabase, ReadableTable};
+use redb::{Database, ReadableTable};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wrap_proto::envelope::{ErrorCode, ErrorObject};
@@ -64,6 +64,12 @@ pub struct ChunkInfo {
     pub sha256: String,
     /// The temporary file, recorded on the first chunk of a `write_id` only (9.6 "Cleanup").
     pub temp_path: Option<String>,
+    /// The request carried `final:true` (9.6). A `final` chunk still `received` at a discard may
+    /// already have committed the target (a crash between the rename and the ledger write), so
+    /// the discard leaves it `received` and a retry answers `unknown_outcome` (10.5, 10.8)
+    /// instead of inviting a second append.
+    #[serde(default)]
+    pub is_final: bool,
 }
 
 /// The terminal `res` of an entry (10.2 `result`): either a success body or an error object.
@@ -112,6 +118,7 @@ pub struct Entry {
 
 /// The outcome of [`Ledger::admit`] (10.5, 7.3).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // `Retry(Entry)` is the INTERFACES.md contract; admissions are short-lived
 pub enum Admission {
     /// No entry existed and the id is inside the time window: `received` has been written durably.
     Fresh,
@@ -155,21 +162,10 @@ pub enum LedgerError {
     /// File system failure (directory creation).
     #[error("ledger I/O: {0}")]
     Io(#[from] std::io::Error),
-    /// The database could not be opened or created.
+    /// A redb failure: opening the database, a transaction, a table, storage or the durable
+    /// commit (boxed: redb's error types are large).
     #[error("ledger database: {0}")]
-    Database(#[from] redb::DatabaseError),
-    /// A transaction could not be started.
-    #[error("ledger transaction: {0}")]
-    Transaction(#[from] redb::TransactionError),
-    /// A table could not be opened.
-    #[error("ledger table: {0}")]
-    Table(#[from] redb::TableError),
-    /// Storage failure during a read or write.
-    #[error("ledger storage: {0}")]
-    Storage(#[from] redb::StorageError),
-    /// The durable commit failed.
-    #[error("ledger commit: {0}")]
-    Commit(#[from] redb::CommitError),
+    Db(Box<redb::Error>),
     /// An entry could not be encoded or decoded.
     #[error("ledger entry encoding: {0}")]
     Json(#[from] serde_json::Error),
@@ -204,6 +200,24 @@ pub enum LedgerError {
         expected: &'static str,
     },
 }
+
+macro_rules! from_redb {
+    ($($t:ty),*) => {$(
+        impl From<$t> for LedgerError {
+            fn from(e: $t) -> Self {
+                LedgerError::Db(Box::new(redb::Error::from(e)))
+            }
+        }
+    )*};
+}
+from_redb!(
+    redb::Error,
+    redb::DatabaseError,
+    redb::TransactionError,
+    redb::TableError,
+    redb::StorageError,
+    redb::CommitError
+);
 
 impl From<LedgerError> for ErrorObject {
     /// Every ledger failure is `internal` at the verb boundary (7.7); the message never carries
@@ -551,6 +565,41 @@ impl Ledger {
                 out.push(pair);
             }
         }
+        Ok(out)
+    }
+
+    /// The chunk bookkeeping of every accepted chunk entry of a live transfer, ordered by
+    /// offset: the per-chunk `(offset, length, sha256)` list against which a duplicate chunk with
+    /// an unknown id is matched without re-reading the file (9.6 "Chunk rules"). Empty once the
+    /// transfer has been discarded.
+    pub fn chunks_of_transfer(
+        &self,
+        p: &WrapUri,
+        write_id: RequestId,
+    ) -> Result<Vec<ChunkInfo>, LedgerError> {
+        let prefix = schema::chunk_prefix(p, write_id);
+        let txn = self.db.begin_read()?;
+        let chunks = txn.open_table(CHUNKS)?;
+        let entries = txn.open_table(ENTRIES)?;
+        let mut out = Vec::new();
+        for item in chunks.range(prefix.as_slice()..)? {
+            let (k, _) = item?;
+            if !k.value().starts_with(&prefix) {
+                break;
+            }
+            let Some(id) = schema::parse_chunk_key(k.value()) else {
+                continue;
+            };
+            let key = entry_key(p, id);
+            let Some(bytes) = entries.get(key.as_slice())?.map(|g| g.value().to_vec()) else {
+                continue;
+            };
+            let entry: Entry = serde_json::from_slice(&bytes)?;
+            if let Some(c) = entry.chunk {
+                out.push(c);
+            }
+        }
+        out.sort_by_key(|c| c.offset);
         Ok(out)
     }
 

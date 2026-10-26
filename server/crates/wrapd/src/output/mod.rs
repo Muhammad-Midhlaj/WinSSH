@@ -412,7 +412,10 @@ impl JobOutput {
             let mut files = self.files.lock();
             files.closed[channel_index(ch)] = true;
             if files.closed == [true, true] {
-                for f in [files.stdout.as_mut(), files.stderr.as_mut(), files.idx.as_mut()]
+                let Files {
+                    stdout, stderr, idx, ..
+                } = &mut *files;
+                for f in [stdout.as_mut(), stderr.as_mut(), idx.as_mut()]
                     .into_iter()
                     .flatten()
                 {
