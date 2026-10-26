@@ -34,10 +34,8 @@ fn main() -> anyhow::Result<()> {
         AuditNote,
     }
 
-    let cli = Cli::parse();
-    match cli.cmd {
-        _ => anyhow::bail!("not implemented yet: see server/ARCHITECTURE.md"),
-    }
+    let _cli = Cli::parse();
+    anyhow::bail!("not implemented yet: see server/ARCHITECTURE.md")
 }
 
 #[cfg(not(windows))]
