@@ -16,16 +16,24 @@
 //! `--out` directory as `<name>.key` (PKCS#8 PEM) and `<name>.crt` (leaf followed by the class
 //! intermediate for hosts and relays; leaf only for agents, which present only the leaf, 5.9).
 //!
-//! PKCS#12 export (`issue-agent --pfx`): rcgen has no PKCS#12 writer and no block cipher is
-//! available to this crate, so the PFX is produced by invoking `openssl pkcs12 -export` (or
-//! `certutil -MergePFX` on Windows) on the PEM files; when neither tool is available the exact
-//! conversion command is printed instead (see [`PfxOutcome`]).
+//! PKCS#12 export (`issue-agent --pfx`, 5.9, 5.10): no crate in the workspace writes PKCS#12
+//! (rcgen has no PKCS#12 writer and no password-based cipher is available), and hand-rolling the
+//! PKCS#12 key bags would mean hand-rolling crypto. `issue-agent` therefore always writes the PEM
+//! pair (`<name>.key` PKCS#8, `<name>.crt` leaf) and, when `--pfx` is given, prints the exact
+//! conversion command instead ([`pfx_instructions`]):
+//!
+//! ```text
+//! openssl pkcs12 -export -inkey <name>.key -in <name>.crt -out <file>.pfx -name <name>
+//! certutil -MergePFX <name>.crt <file>.pfx        (Windows; reads <name>.key next to the .crt)
+//! ```
+//!
+//! The resulting PFX is imported on the agent with `UserKeySet` or `MachineKeySet`, never
+//! `EphemeralKeySet` (5.9).
 
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams,
@@ -51,9 +59,6 @@ pub const HOST_CERT_MIN_HOURS: u32 = 1;
 pub const ROOT_STEM: &str = "root";
 /// Organisation of the recommended leaf subjects (5.2) when `--org` is not given.
 pub const DEFAULT_ORG: &str = "WRAP";
-/// Environment variable `issue-agent --pfx` reads the password from when `--password` is absent;
-/// it is also how the password reaches `openssl` (`-passout env:`), never the command line.
-pub const PFX_PASSWORD_ENV: &str = "WRAP_PFX_PASSWORD";
 
 /// Which class intermediate a command addresses (5.1, 5.10 `--class`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, clap::ValueEnum)]
@@ -164,9 +169,6 @@ pub enum CertError {
     /// The private key in `<stem>.key` does not belong to `<stem>.crt`.
     #[error("{0}: private key does not match the certificate")]
     KeyMismatch(PathBuf),
-    /// The PKCS#12 conversion tool failed.
-    #[error("PKCS#12 export failed: {0}")]
-    Pfx(String),
 }
 
 fn io_err(path: &Path, source: io::Error) -> CertError {
@@ -202,20 +204,6 @@ pub struct Issued {
     pub not_before: i64,
     /// `notAfter`, Unix seconds.
     pub not_after: i64,
-}
-
-/// How `issue-agent --pfx` ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PfxOutcome {
-    /// The PFX was written with the named tool.
-    Written {
-        /// The PFX file.
-        path: PathBuf,
-        /// `openssl` or `certutil`.
-        tool: &'static str,
-    },
-    /// No conversion tool was available: the command the operator should run.
-    Instructions(String),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -508,44 +496,8 @@ pub fn check_lifetime(class: CaClass, hours: u32) -> Result<(), CertError> {
 /// `wrap://<class>/<name>` URI; the name is validated against the 5.3 grammar (an issuing tool
 /// MUST refuse zero or several `wrap://` SANs, 5.2).
 pub fn issue_leaf(ca_dir: &Path, out_dir: &Path, class: CaClass, req: &LeafRequest) -> Result<Issued, CertError> {
-    let uri = WrapUri::new(class.uri_class(), req.name.as_str())
-        .map_err(|e| CertError::Invalid(format!("name {:?}: {e}", req.name)))?;
     check_lifetime(class, req.lifetime_hours)?;
-    let ca = load_ca(ca_dir, class.file_stem())?;
-
-    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-    let mut params = CertificateParams::default();
-    let (not_before, not_after) = validity(Duration::hours(i64::from(req.lifetime_hours)));
-    params.not_before = not_before;
-    params.not_after = not_after;
-    params.serial_number = Some(random_serial());
-    let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, req.name.as_str());
-    dn.push(DnType::OrganizationalUnitName, class.leaf_ou());
-    dn.push(DnType::OrganizationName, req.org.as_str());
-    params.distinguished_name = dn;
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = match class {
-        CaClass::Hosts => vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth],
-        CaClass::Agents => vec![ExtendedKeyUsagePurpose::ClientAuth],
-        CaClass::Relays => vec![ExtendedKeyUsagePurpose::ServerAuth],
-    };
-    let san = Ia5String::try_from(uri.to_string())
-        .map_err(|e| CertError::Invalid(format!("SAN URI: {e}")))?;
-    params.subject_alt_names = vec![SanType::URI(san)];
-    params.use_authority_key_identifier_extension = true;
-
-    let cert = params.signed_by(&key, &ca.cert, &ca.key)?;
-    let chain_pem = match class {
-        CaClass::Hosts | CaClass::Relays => format!("{}{}", cert.pem(), ca.cert_pem),
-        CaClass::Agents => cert.pem(),
-    };
-    let key_path = out_dir.join(format!("{}.key", req.name));
-    let cert_path = out_dir.join(format!("{}.crt", req.name));
-    write_private(&key_path, &key.serialize_pem())?;
-    write_file(&cert_path, &chain_pem)?;
-    Ok(issued_from(&cert, &key, chain_pem, cert_path, key_path, Some(uri)))
+    issue_leaf_unchecked(ca_dir, out_dir, class, &req.name, &req.org, req.lifetime_hours)
 }
 
 /// `wrapd cert issue-host --name <n>` (5.10): host leaf, SAN `wrap://host/<n>`, both EKUs.
@@ -560,107 +512,33 @@ pub fn issue_relay(ca_dir: &Path, out_dir: &Path, req: &LeafRequest) -> Result<I
 }
 
 /// `wrapd cert issue-agent --name <n> --days 7 [--pfx <file>]` (5.10): agent leaf, SAN
-/// `wrap://agent/<n>`, clientAuth, at most 30 days. With `pfx`, the PEM pair is additionally
-/// converted to PKCS#12 with [`export_pfx`].
+/// `wrap://agent/<n>`, clientAuth, at most 30 days, written as PEM. With `pfx`, the returned
+/// string is the PKCS#12 conversion command for the operator (see the module documentation).
 pub fn issue_agent(
     ca_dir: &Path,
     out_dir: &Path,
     req: &LeafRequest,
     pfx: Option<&Path>,
-    password: Option<&str>,
-) -> Result<(Issued, Option<PfxOutcome>), CertError> {
+) -> Result<(Issued, Option<String>), CertError> {
     let issued = issue_leaf(ca_dir, out_dir, CaClass::Agents, req)?;
-    let outcome = match pfx {
-        Some(pfx) => Some(export_pfx(&issued.key_path, &issued.cert_path, pfx, &req.name, password)?),
-        None => None,
-    };
-    Ok((issued, outcome))
+    let instructions = pfx.map(|pfx| pfx_instructions(&issued.key_path, &issued.cert_path, pfx, &req.name));
+    Ok((issued, instructions))
 }
 
-/// Converts a PEM key + certificate to PKCS#12 by running `openssl pkcs12 -export` (every
-/// platform) or `certutil -MergePFX` (Windows, when `openssl` is not on `PATH`). The password
-/// reaches `openssl` through the environment (`-passout env:`), never the command line. When no
-/// tool is available the returned [`PfxOutcome::Instructions`] holds the command to run.
-pub fn export_pfx(
-    key_path: &Path,
-    cert_path: &Path,
-    pfx_path: &Path,
-    friendly_name: &str,
-    password: Option<&str>,
-) -> Result<PfxOutcome, CertError> {
-    const PASS_ENV: &str = PFX_PASSWORD_ENV;
-    let password = password.unwrap_or("");
-
-    let openssl = Command::new("openssl")
-        .args(["pkcs12", "-export", "-inkey"])
-        .arg(key_path)
-        .arg("-in")
-        .arg(cert_path)
-        .arg("-out")
-        .arg(pfx_path)
-        .args(["-name", friendly_name, "-passout", &format!("env:{PASS_ENV}")])
-        .env(PASS_ENV, password)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output();
-    match openssl {
-        Ok(out) if out.status.success() => {
-            return Ok(PfxOutcome::Written {
-                path: pfx_path.to_path_buf(),
-                tool: "openssl",
-            })
-        }
-        Ok(out) => {
-            return Err(CertError::Pfx(format!(
-                "openssl pkcs12 exited with {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(CertError::Pfx(format!("could not run openssl: {e}"))),
-    }
-
-    if cfg!(windows) {
-        // certutil -MergePFX wants the key next to the certificate as <stem>.key, which is how
-        // issue_leaf lays the files out.
-        let certutil = Command::new("certutil")
-            .args(["-p", password, "-MergePFX"])
-            .arg(cert_path)
-            .arg(pfx_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output();
-        match certutil {
-            Ok(out) if out.status.success() => {
-                return Ok(PfxOutcome::Written {
-                    path: pfx_path.to_path_buf(),
-                    tool: "certutil",
-                })
-            }
-            Ok(out) => {
-                return Err(CertError::Pfx(format!(
-                    "certutil -MergePFX exited with {}: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )))
-            }
-            Err(_) => {}
-        }
-    }
-
-    Ok(PfxOutcome::Instructions(format!(
-        "no PKCS#12 tool found; convert with one of:\n  openssl pkcs12 -export -inkey \"{}\" -in \"{}\" -out \"{}\" -name \"{}\"\n  certutil -p <password> -MergePFX \"{}\" \"{}\"   (Windows; the key must be \"{}\")",
-        key_path.display(),
-        cert_path.display(),
-        pfx_path.display(),
-        friendly_name,
-        cert_path.display(),
-        pfx_path.display(),
-        key_path.display(),
-    )))
+/// The commands that convert the PEM pair written by `issue-agent` into the PKCS#12 file the
+/// agent loads (5.9). No PKCS#12 writer exists in the workspace, so the conversion is left to
+/// `openssl` or `certutil`, which prompt for the export password themselves (it never appears on
+/// a command line).
+pub fn pfx_instructions(key_path: &Path, cert_path: &Path, pfx_path: &Path, friendly_name: &str) -> String {
+    format!(
+        "PKCS#12 is not written by wrapd; convert the PEM pair with one of:
+  openssl pkcs12 -export -inkey \"{key}\" -in \"{cert}\" -out \"{pfx}\" -name \"{name}\"
+  certutil -MergePFX \"{cert}\" \"{pfx}\"   (Windows; reads the key from \"{key}\")",
+        key = key_path.display(),
+        cert = cert_path.display(),
+        pfx = pfx_path.display(),
+        name = friendly_name,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -939,6 +817,93 @@ pub fn generate_test_pki_with(dir: &Path, spec: &TestPkiSpec) -> Result<TestPki,
 }
 
 // ---------------------------------------------------------------------------------------------
+// Long-lived fixture material (test suites only; bypasses the 30-day agent cap on purpose)
+// ---------------------------------------------------------------------------------------------
+
+impl TestPki {
+    /// Issues a host leaf without the table-18 lifetime bounds (fixture material).
+    pub fn issue_host_long(&self, name: &str, hours: u32) -> Result<Issued, CertError> {
+        issue_leaf_unchecked(&self.dir, &self.dir, CaClass::Hosts, name, DEFAULT_ORG, hours)
+    }
+
+    /// Issues an agent leaf without the 30-day cap (fixture material; a real verifier with the
+    /// 5.5 cap rejects it, which is what the relay tests rely on the relay *not* doing).
+    pub fn issue_agent_long(&self, name: &str, hours: u32) -> Result<Issued, CertError> {
+        issue_leaf_unchecked(&self.dir, &self.dir, CaClass::Agents, name, DEFAULT_ORG, hours)
+    }
+}
+
+/// [`generate_test_pki_with`] without the lifetime bounds: for committed fixtures that must not
+/// expire between test runs. Never used by the CLI.
+pub fn generate_fixture_pki(dir: &Path, spec: &TestPkiSpec) -> Result<TestPki, CertError> {
+    fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
+    let root = init_root(dir, &spec.deployment, limits::ROOT_CA_YEARS, true)?;
+    let hosts_ca = issue_ca(dir, CaClass::Hosts, limits::INTERMEDIATE_CA_YEARS, true)?;
+    let agents_ca = issue_ca(dir, CaClass::Agents, limits::INTERMEDIATE_CA_YEARS, true)?;
+    let relays_ca = issue_ca(dir, CaClass::Relays, limits::INTERMEDIATE_CA_YEARS, true)?;
+    let host = issue_leaf_unchecked(dir, dir, CaClass::Hosts, &spec.host, &spec.org, spec.host_hours)?;
+    let agent = issue_leaf_unchecked(dir, dir, CaClass::Agents, &spec.agent, &spec.org, spec.agent_hours)?;
+    let relay = issue_leaf_unchecked(dir, dir, CaClass::Relays, &spec.relay, &spec.org, spec.host_hours)?;
+    Ok(TestPki {
+        dir: dir.to_path_buf(),
+        root,
+        hosts_ca,
+        agents_ca,
+        relays_ca,
+        host,
+        agent,
+        relay,
+    })
+}
+
+fn issue_leaf_unchecked(
+    ca_dir: &Path,
+    out_dir: &Path,
+    class: CaClass,
+    name: &str,
+    org: &str,
+    hours: u32,
+) -> Result<Issued, CertError> {
+    // The 5.2 leaf profile; issue_leaf adds the table-18 lifetime bounds in front of it.
+    let uri = WrapUri::new(class.uri_class(), name).map_err(|e| CertError::Invalid(format!("name {name:?}: {e}")))?;
+    if hours == 0 {
+        return Err(CertError::Invalid("lifetime must be at least 1 h".to_owned()));
+    }
+    let ca = load_ca(ca_dir, class.file_stem())?;
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let mut params = CertificateParams::default();
+    let (not_before, not_after) = validity(Duration::hours(i64::from(hours)));
+    params.not_before = not_before;
+    params.not_after = not_after;
+    params.serial_number = Some(random_serial());
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, name);
+    dn.push(DnType::OrganizationalUnitName, class.leaf_ou());
+    dn.push(DnType::OrganizationName, org);
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::NoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = match class {
+        CaClass::Hosts => vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth],
+        CaClass::Agents => vec![ExtendedKeyUsagePurpose::ClientAuth],
+        CaClass::Relays => vec![ExtendedKeyUsagePurpose::ServerAuth],
+    };
+    let san = Ia5String::try_from(uri.to_string()).map_err(|e| CertError::Invalid(format!("SAN URI: {e}")))?;
+    params.subject_alt_names = vec![SanType::URI(san)];
+    params.use_authority_key_identifier_extension = true;
+    let cert = params.signed_by(&key, &ca.cert, &ca.key)?;
+    let chain_pem = match class {
+        CaClass::Hosts | CaClass::Relays => format!("{}{}", cert.pem(), ca.cert_pem),
+        CaClass::Agents => cert.pem(),
+    };
+    let key_path = out_dir.join(format!("{name}.key"));
+    let cert_path = out_dir.join(format!("{name}.crt"));
+    write_private(&key_path, &key.serialize_pem())?;
+    write_file(&cert_path, &chain_pem)?;
+    Ok(issued_from(&cert, &key, chain_pem, cert_path, key_path, Some(uri)))
+}
+
+// ---------------------------------------------------------------------------------------------
 // CLI (5.10) — wired by `main.rs` as `wrapd cert <subcommand>`
 // ---------------------------------------------------------------------------------------------
 
@@ -1004,12 +969,10 @@ pub enum CertCmd {
         /// Lifetime in days, 1..=30.
         #[arg(long, default_value_t = limits::AGENT_CERT_DAYS)]
         days: u32,
-        /// Also write a PKCS#12 file (via openssl or certutil; see the module documentation).
+        /// Target PKCS#12 file: prints the openssl/certutil command that produces it from the
+        /// PEM pair (no PKCS#12 writer is built in; see the module documentation).
         #[arg(long)]
         pfx: Option<PathBuf>,
-        /// PFX password; read from the WRAP_PFX_PASSWORD environment variable when omitted.
-        #[arg(long)]
-        password: Option<String>,
     },
     /// Issue a relay leaf: SAN wrap://relay/<name>, serverAuth, P-256, 90 days.
     IssueRelay {
@@ -1101,20 +1064,16 @@ pub fn run(cmd: CertCmd) -> anyhow::Result<()> {
             org,
             days,
             pfx,
-            password,
         } => {
             let req = LeafRequest {
                 name,
                 org,
                 lifetime_hours: days.saturating_mul(24),
             };
-            let password = password.or_else(|| std::env::var(PFX_PASSWORD_ENV).ok());
-            let (issued, outcome) = issue_agent(&ca_dir, &out, &req, pfx.as_deref(), password.as_deref())?;
+            let (issued, instructions) = issue_agent(&ca_dir, &out, &req, pfx.as_deref())?;
             report("agent", &issued);
-            match outcome {
-                Some(PfxOutcome::Written { path, tool }) => println!("  pfx:    {} (via {tool})", path.display()),
-                Some(PfxOutcome::Instructions(text)) => println!("  pfx:    {text}"),
-                None => {}
+            if let Some(text) = instructions {
+                println!("  pfx:    {text}");
             }
         }
         CertCmd::Crl {
@@ -1340,7 +1299,7 @@ mod tests {
         let pki = generate_test_pki(dir.path()).unwrap();
         let other = pki.issue_agent("ci-10", 24).unwrap();
 
-        let path = pki.revoke(CaClass::Agents, &[pki.agent.serial_hex.clone()]).unwrap();
+        let path = pki.revoke(CaClass::Agents, std::slice::from_ref(&pki.agent.serial_hex)).unwrap();
         assert_eq!(path, dir.path().join("agents.crl"));
         let entries = read_crl_entries(&path).unwrap();
         assert_eq!(entries.len(), 1);
@@ -1399,25 +1358,20 @@ mod tests {
     }
 
     #[test]
-    fn pfx_export_uses_openssl_when_available_or_prints_instructions() {
+    fn pfx_is_left_to_a_documented_conversion_command() {
         let dir = tempfile::tempdir().unwrap();
-        let pki = generate_test_pki(dir.path()).unwrap();
-        let pfx = dir.path().join("ci-07.pfx");
-        let outcome = export_pfx(&pki.agent.key_path, &pki.agent.cert_path, &pfx, "ci-07", Some("secret"));
-        match outcome {
-            Ok(PfxOutcome::Written { path, tool }) => {
-                assert_eq!(path, pfx);
-                let bytes = fs::read(&pfx).unwrap();
-                assert_eq!(bytes.first(), Some(&0x30), "PFX is a DER SEQUENCE");
-                assert!(bytes.len() > 500);
-                println!("pfx written via {tool}");
-            }
-            Ok(PfxOutcome::Instructions(text)) => {
-                assert!(text.contains("openssl pkcs12 -export"));
-                assert!(text.contains("certutil"));
-            }
-            Err(e) => panic!("{e}"),
-        }
+        generate_test_pki(dir.path()).unwrap();
+        let pfx = dir.path().join("ci-11.pfx");
+        let req = LeafRequest::new(CaClass::Agents, "ci-11");
+        let (issued, text) = issue_agent(dir.path(), dir.path(), &req, Some(&pfx)).unwrap();
+        let text = text.unwrap();
+        assert!(text.contains("openssl pkcs12 -export"));
+        assert!(text.contains("certutil -MergePFX"));
+        assert!(text.contains(&issued.key_path.display().to_string()));
+        assert!(text.contains(&pfx.display().to_string()));
+        assert!(!pfx.exists(), "no PFX is hand-rolled");
+        let (_, none) = issue_agent(dir.path(), dir.path(), &LeafRequest::new(CaClass::Agents, "ci-12"), None).unwrap();
+        assert!(none.is_none());
     }
 
     #[test]
@@ -1501,7 +1455,6 @@ mod tests {
             org: "Corp".to_owned(),
             days: 7,
             pfx: None,
-            password: None,
         })
         .unwrap();
         assert!(run(CertCmd::IssueAgent {
@@ -1511,7 +1464,6 @@ mod tests {
             org: "Corp".to_owned(),
             days: 31,
             pfx: None,
-            password: None,
         })
         .is_err());
         let host = fs::read_to_string(ca_dir.join("build-07.crt")).unwrap();
@@ -1555,91 +1507,4 @@ mod tests {
         pki.issue_agent_long("ci-08", spec.agent_hours).unwrap();
         println!("fixture PKI written to {}", out.display());
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Long-lived fixture material (test suites only; bypasses the 30-day agent cap on purpose)
-// ---------------------------------------------------------------------------------------------
-
-impl TestPki {
-    /// Issues a host leaf without the table-18 lifetime bounds (fixture material).
-    pub fn issue_host_long(&self, name: &str, hours: u32) -> Result<Issued, CertError> {
-        issue_leaf_unchecked(&self.dir, &self.dir, CaClass::Hosts, name, DEFAULT_ORG, hours)
-    }
-
-    /// Issues an agent leaf without the 30-day cap (fixture material; a real verifier with the
-    /// 5.5 cap rejects it, which is what the relay tests rely on the relay *not* doing).
-    pub fn issue_agent_long(&self, name: &str, hours: u32) -> Result<Issued, CertError> {
-        issue_leaf_unchecked(&self.dir, &self.dir, CaClass::Agents, name, DEFAULT_ORG, hours)
-    }
-}
-
-/// [`generate_test_pki_with`] without the lifetime bounds: for committed fixtures that must not
-/// expire between test runs. Never used by the CLI.
-pub fn generate_fixture_pki(dir: &Path, spec: &TestPkiSpec) -> Result<TestPki, CertError> {
-    fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
-    let root = init_root(dir, &spec.deployment, limits::ROOT_CA_YEARS, true)?;
-    let hosts_ca = issue_ca(dir, CaClass::Hosts, limits::INTERMEDIATE_CA_YEARS, true)?;
-    let agents_ca = issue_ca(dir, CaClass::Agents, limits::INTERMEDIATE_CA_YEARS, true)?;
-    let relays_ca = issue_ca(dir, CaClass::Relays, limits::INTERMEDIATE_CA_YEARS, true)?;
-    let host = issue_leaf_unchecked(dir, dir, CaClass::Hosts, &spec.host, &spec.org, spec.host_hours)?;
-    let agent = issue_leaf_unchecked(dir, dir, CaClass::Agents, &spec.agent, &spec.org, spec.agent_hours)?;
-    let relay = issue_leaf_unchecked(dir, dir, CaClass::Relays, &spec.relay, &spec.org, spec.host_hours)?;
-    Ok(TestPki {
-        dir: dir.to_path_buf(),
-        root,
-        hosts_ca,
-        agents_ca,
-        relays_ca,
-        host,
-        agent,
-        relay,
-    })
-}
-
-fn issue_leaf_unchecked(
-    ca_dir: &Path,
-    out_dir: &Path,
-    class: CaClass,
-    name: &str,
-    org: &str,
-    hours: u32,
-) -> Result<Issued, CertError> {
-    // Same profile as issue_leaf; only the lifetime bound is skipped.
-    let uri = WrapUri::new(class.uri_class(), name).map_err(|e| CertError::Invalid(format!("name {name:?}: {e}")))?;
-    if hours == 0 {
-        return Err(CertError::Invalid("lifetime must be at least 1 h".to_owned()));
-    }
-    let ca = load_ca(ca_dir, class.file_stem())?;
-    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-    let mut params = CertificateParams::default();
-    let (not_before, not_after) = validity(Duration::hours(i64::from(hours)));
-    params.not_before = not_before;
-    params.not_after = not_after;
-    params.serial_number = Some(random_serial());
-    let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, name);
-    dn.push(DnType::OrganizationalUnitName, class.leaf_ou());
-    dn.push(DnType::OrganizationName, org);
-    params.distinguished_name = dn;
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = match class {
-        CaClass::Hosts => vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth],
-        CaClass::Agents => vec![ExtendedKeyUsagePurpose::ClientAuth],
-        CaClass::Relays => vec![ExtendedKeyUsagePurpose::ServerAuth],
-    };
-    let san = Ia5String::try_from(uri.to_string()).map_err(|e| CertError::Invalid(format!("SAN URI: {e}")))?;
-    params.subject_alt_names = vec![SanType::URI(san)];
-    params.use_authority_key_identifier_extension = true;
-    let cert = params.signed_by(&key, &ca.cert, &ca.key)?;
-    let chain_pem = match class {
-        CaClass::Hosts | CaClass::Relays => format!("{}{}", cert.pem(), ca.cert_pem),
-        CaClass::Agents => cert.pem(),
-    };
-    let key_path = out_dir.join(format!("{name}.key"));
-    let cert_path = out_dir.join(format!("{name}.crt"));
-    write_private(&key_path, &key.serialize_pem())?;
-    write_file(&cert_path, &chain_pem)?;
-    Ok(issued_from(&cert, &key, chain_pem, cert_path, key_path, Some(uri)))
 }
