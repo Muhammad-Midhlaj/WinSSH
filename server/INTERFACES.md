@@ -54,7 +54,9 @@ pub struct ServiceCfg { pub allow_service_run_as: bool, pub drain_budget_ms: u64
 impl Config {
     pub fn load(path: &Path) -> Result<Config, ConfigError>;   // deny_unknown_fields; mode/table consistency; table-18 ranges; relative paths resolved against data_dir
     pub fn example(mode: Mode) -> String;                      // the 16.14 template, used by the test harness
+    pub fn parse(text: &str) -> Result<Config, ConfigError>;   // body of load (tests, harness)
 }
+pub fn resolve_path(data_dir: &Path, p: &Path) -> PathBuf;  pub fn is_fingerprint(fp: &str) -> bool;
 ```
 
 ## `tls`
@@ -63,7 +65,7 @@ impl Config {
 pub struct TlsState { /* ArcSwap<ServerConfig>, ArcSwap<ClientConfig> (relay), CRL state, host identity, deferred-time map */ }
 pub struct PeerIdentity { pub principal: Principal, pub cert_time_invalid: bool, pub tls_version: String, pub cipher: String }
 impl TlsState {
-    pub fn new(cfg: &TlsCfg, audit: Arc<AuditLog>) -> Result<Arc<TlsState>, TlsError>;
+    pub fn new(cfg: &TlsCfg, audit: Arc<dyn CrlAuditSink>) -> Result<Arc<TlsState>, TlsError>;   // CHANGED: was Arc<AuditLog> (see "audit hooks" below)
     pub fn acceptor(&self) -> tokio_rustls::TlsAcceptor;                       // inner WRAP TLS (5.5), swapped on reload
     pub fn relay_connector(&self, relay: &RelayCfg) -> Result<tokio_rustls::TlsConnector, TlsError>; // outer TLS to the relay (14.1): host cert as client cert; verifier = Relays-CA + Root chain, SAN URI == relay.uri, pin set
     pub fn host_identity(&self) -> HostIdentity;
@@ -72,6 +74,14 @@ impl TlsState {
     pub fn start_watchers(self: &Arc<Self>, shutdown: CancellationToken);     // host.crt/host.key/agents.crl: reload + crl_load audit (5.7, 5.10)
     pub fn subscribe_crl(&self) -> tokio::sync::broadcast::Receiver<CrlEvent>; // CrlEvent::Loaded { revoked_fps: Vec<String> }
 }
+// Added by the owner:
+//   impl TlsState { pub fn reload_crl(&self, trigger: LoadTrigger) -> bool; pub fn reload_host(&self) -> Result<(), TlsError>;
+//                   pub fn server_config(&self) -> Arc<ServerConfig>; }
+//   pub fn auth_fail_reason(err: &rustls::Error) -> &'static str;   // handshake failure -> auth_fail reason: crl_stale|revoked|cert_time|lifetime|chain
+//   pub fn relay_server_name(addr: &str) -> ServerName<'static>;      // ServerName for relay_connector().connect (never verified; SNI off)
+//   PeerIdentity errors carry details {"reason": "no_san"}; CrlEvent::Loaded.revoked_fps lists revoked fps among leaves
+//   recently seen by peer_identity -- the session layer must still call is_revoked(leaf) per live session (authoritative).
+//   peer_identity does not check pins/policy/revocation (5.5 steps 7-9 are the caller's).
 // WrapClientVerifier (5.5): wraps WebPkiClientVerifier; adds CRL staleness, notBefore tolerance, cert_time deferral
 // (records the leaf fp in a short-lived set that peer_identity consults), agent lifetime cap. Lives in tls/verifier.rs.
 ```
@@ -95,7 +105,9 @@ pub struct EffectiveRule { pub rule: Arc<Rule>, pub policy_digest: String, pub r
     pub elevation_allowed: bool, pub default_run_as: RunAs }   // intersected with the profile (13.3, 16.2)
 pub struct PolicyState { /* ArcSwap<Option<Arc<Policy>>>, broadcast */ }
 impl PolicyState {
-    pub fn load(path: &Path, profile: ServiceProfile, allow_service_run_as: bool, resolver: Arc<dyn pathrules::RootResolver>, audit: Arc<AuditLog>) -> Arc<PolicyState>; // never-valid => None
+    pub fn load(path: &Path, profile: ServiceProfile, allow_service_run_as: bool, resolver: Arc<dyn pathrules::RootResolver>, audit: Arc<dyn PolicyAuditSink>) -> Arc<PolicyState>; // never-valid => None; CHANGED: audit was Arc<AuditLog>; scratch root of the 13.5 refusal = <dir of path>\sessions
+    pub fn reload(&self, trigger: LoadTrigger) -> ReloadOutcome;                     // added: Loaded{digest} | Unchanged | Failed{error}
+    pub fn still_valid(&self, p: &Principal, admitted: &EffectiveRule) -> bool;     // added: 13.8 live-session re-match after PolicyEvent::Reloaded
     pub fn current(&self) -> Option<Arc<Policy>>;
     pub fn match_principal(&self, p: &Principal, profile: ServiceProfile) -> Result<EffectiveRule, ErrorObject>;  // policy_denied(no rule), auth_failed(pin)
     pub fn subscribe(&self) -> broadcast::Receiver<PolicyEvent>;   // PolicyEvent::Reloaded { digest: String }
@@ -106,6 +118,24 @@ pub fn resolve_program(rule: &Rule, program: &str) -> Result<ProgramRef, ErrorOb
 pub fn program_allowed(rule: &Rule, canonical_display: &str) -> bool;
 pub fn hello_policy(eff: &EffectiveRule) -> wrap_proto::messages::HelloPolicy;
 pub fn hello_limits(eff: &EffectiveRule, cfg: &LimitsCfg, quota_enforced: QuotaEnforcement) -> wrap_proto::messages::HelloLimits;
+// match_principal errors carry details {"reason": "no_rule"} (policy_denied) or {"reason": "pin_mismatch"} (auth_failed).
+// resolve_program: an absolute program must already match the allowlist lexically (else policy_denied, nothing opened).
+// Rule also carries: principal_glob, env_allow_patterns, index, content_digest (13.8 re-match).
+```
+
+### Audit hooks of `policy` and `tls` (the `audit` module is not a dependency of either)
+
+```rust
+pub enum LoadTrigger { Start, Change, Periodic }                                      // policy::LoadTrigger, used by tls too
+pub struct PolicyLoadRecord { pub ok: bool, pub trigger: LoadTrigger, pub policy_digest: Option<String>, pub rules: Option<u64>,
+    pub error: Option<String>, pub warnings: Vec<String> }                            // policy_load fields of 15.5
+pub trait PolicyAuditSink: Send + Sync { fn policy_load(&self, rec: &PolicyLoadRecord); }   // policy::
+pub struct CrlLoadRecord { pub ok: bool, pub trigger: LoadTrigger, pub class: &'static str /* "agents" */, pub path: String,
+    pub this_update: Option<i64>, pub next_update: Option<i64>, pub revoked_count: Option<u64>, pub error: Option<String> }
+pub trait CrlAuditSink: Send + Sync { fn crl_load(&self, rec: &CrlLoadRecord); }            // tls::
+// Both are implemented for every Fn(&Record) + Send + Sync closure. The integration implements them over AuditLog:
+// append Record::PolicyLoad / Record::CrlLoad (fsync'd) and mirror Event Log 1303 (ok) / 1301 (failed) / 1302 (one per
+// warning) and 1401 respectively.
 ```
 
 ## `pathrules` (platform-independent path logic, `src/pathrules.rs`)
@@ -122,7 +152,11 @@ pub fn split_target(normalised: &str) -> Result<(String /* parent */, String /* 
 pub fn to_verbatim(display: &str) -> PathBuf;   pub fn strip_verbatim(s: &str) -> String;
 /// Resolves a root string to its canonical form at policy load. Injected so that `policy` has no Win32 dependency:
 /// on Windows the app supplies an implementation over `win::paths` (13.4 steps 2-3 on the root itself); tests supply a passthrough.
-pub trait RootResolver: Send + Sync { fn resolve(&self, root: &str) -> Result<CanonicalRoot, String>; }
+pub trait RootResolver: Send + Sync { fn resolve(&self, root: &str) -> Result<CanonicalRoot, String>;
+    // added, optional (default: no warning); the Windows implementation should provide them:
+    fn writable_by(&self, _dir: &str, _run_as: &[RunAs]) -> Vec<RunAs> { vec![] }   // 13.5 warning: allowlisted dir writable by a run-as identity
+    fn lacks_batch_logon_right(&self, _user: &str) -> bool { false }                // 16.3 warning: user:<name> without SeBatchLogonRight
+}
 pub struct LexicalResolver;   // passthrough for tests and for policy validation on non-Windows hosts
 ```
 
