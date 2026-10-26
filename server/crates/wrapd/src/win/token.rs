@@ -23,7 +23,7 @@ use windows::Win32::Security::{
     AllocateLocallyUniqueId, CheckTokenMembership, CreateRestrictedToken, DISABLE_MAX_PRIVILEGE,
     DuplicateTokenEx, GetTokenInformation, LUA_TOKEN, LogonUserW, LOGON32_LOGON_BATCH,
     LOGON32_PROVIDER_DEFAULT, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
-    TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS,
     TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_GROUPS,
     TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_SOURCE,
     TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenElevationType, TokenElevationTypeFull,
@@ -31,6 +31,7 @@ use windows::Win32::Security::{
     TokenLinkedToken, TokenPrimary, TokenUser, QUOTA_LIMITS,
 };
 use windows::Win32::Security::ACL;
+use windows::Win32::System::SystemInformation::{ComputerNameNetBIOS, GetComputerNameExW};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::handle::{HandleExt, OwnedHandle, from_win32};
@@ -112,6 +113,34 @@ pub struct RestrictOpts {
     pub restrict: Vec<Sid>,
     /// Integrity level to set after restriction (Medium for the de-elevation layouts).
     pub integrity: Option<IntegrityLevel>,
+}
+
+impl RestrictOpts {
+    /// The de-elevation layout of PROTOCOL.md 16.3: `DISABLE_MAX_PRIVILEGE | LUA_TOKEN`,
+    /// `SidsToDisable = [BUILTIN\Administrators]`, Medium integrity, no restricting SIDs. Used for
+    /// `restricted` under `system` (from the runner token) and for the limited token of an
+    /// administrator's `user:<name>` logon (step 3).
+    #[must_use]
+    pub fn de_elevate() -> RestrictOpts {
+        RestrictOpts {
+            lua: true,
+            disable_max_privilege: true,
+            disable: vec![Sid::administrators()],
+            restrict: vec![],
+            integrity: Some(IntegrityLevel::Medium),
+        }
+    }
+
+    /// The `virtual`-profile `restricted` layout of PROTOCOL.md 16.3: [`RestrictOpts::de_elevate`]
+    /// plus the restricting SIDs `Everyone`, `BUILTIN\Users` and the service's logon SID, so every
+    /// access check must also pass against that list.
+    #[must_use]
+    pub fn virtual_restricted(service_logon_sid: &Sid) -> RestrictOpts {
+        RestrictOpts {
+            restrict: vec![Sid::everyone(), Sid::users(), service_logon_sid.clone()],
+            ..RestrictOpts::de_elevate()
+        }
+    }
 }
 
 /// The two tokens derived for a `user:<name>` logon (PROTOCOL.md 16.3).
@@ -257,10 +286,10 @@ impl Token {
     pub fn restricted(&self, opts: &RestrictOpts) -> io::Result<Token> {
         let mut flags = windows::Win32::Security::CREATE_RESTRICTED_TOKEN_FLAGS(0);
         if opts.disable_max_privilege {
-            flags = flags | DISABLE_MAX_PRIVILEGE;
+            flags |= DISABLE_MAX_PRIVILEGE;
         }
         if opts.lua {
-            flags = flags | LUA_TOKEN;
+            flags |= LUA_TOKEN;
         }
         let disable = sid_attrs(&opts.disable);
         let restrict = sid_attrs(&opts.restrict);
@@ -314,10 +343,13 @@ impl Token {
         let buf = query_info(self.raw(), TokenElevationType)?;
         // SAFETY: the aligned buffer holds a TOKEN_ELEVATION_TYPE (i32).
         let raw = unsafe { *(buf.as_ptr() as *const i32) };
-        Ok(match TOKEN_ELEVATION_TYPE(raw) {
-            TokenElevationTypeFull => ElevationType::Full,
-            TokenElevationTypeLimited => ElevationType::Limited,
-            _ => ElevationType::Default,
+        let ty = TOKEN_ELEVATION_TYPE(raw);
+        Ok(if ty == TokenElevationTypeFull {
+            ElevationType::Full
+        } else if ty == TokenElevationTypeLimited {
+            ElevationType::Limited
+        } else {
+            ElevationType::Default
         })
     }
 
@@ -456,6 +488,28 @@ impl Token {
         Ok(())
     }
 
+    /// The pre-spawn invariant of PROTOCOL.md 16.3 for every non-`service`, non-`elevated` token:
+    /// `TokenUser` is not `S-1-5-18` and `TokenElevation` is 0. The caller maps an error to
+    /// `internal`.
+    ///
+    /// # Errors
+    /// Returns `PermissionDenied` when the invariant does not hold, or the query error.
+    pub fn check_unprivileged(&self) -> io::Result<()> {
+        if self.user_sid()? == Sid::system() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "run-as token user is SYSTEM",
+            ));
+        }
+        if self.is_elevated()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "run-as token is elevated",
+            ));
+        }
+        Ok(())
+    }
+
     /// The token user's `DOMAIN\name`.
     ///
     /// # Errors
@@ -509,13 +563,38 @@ pub fn derive_user_tokens(logon: &Logon) -> io::Result<UserTokens> {
 
 /// The restriction options that de-elevate an administrator's full token (PROTOCOL.md 16.3 step 3).
 fn medium_restrict() -> RestrictOpts {
-    RestrictOpts {
-        lua: true,
-        disable_max_privilege: true,
-        disable: vec![Sid::administrators()],
-        restrict: vec![],
-        integrity: Some(IntegrityLevel::Medium),
+    RestrictOpts::de_elevate()
+}
+
+/// The default DACL every run-as token gets before its first spawn (PROTOCOL.md 16.3):
+/// `{logon SID: GENERIC_ALL, service SID: GENERIC_ALL, SYSTEM: GENERIC_ALL, OWNER RIGHTS: 0}`.
+/// The empty-mask `OWNER RIGHTS` ACE removes the owner's implicit `READ_CONTROL | WRITE_DAC`.
+#[must_use]
+pub fn default_dacl_aces(logon_sid: &Sid, service_sid: &Sid) -> Vec<acl::Ace> {
+    vec![
+        acl::Ace::allow(logon_sid.clone(), acl::GENERIC_ALL, 0),
+        acl::Ace::allow(service_sid.clone(), acl::GENERIC_ALL, 0),
+        acl::Ace::allow(Sid::system(), acl::GENERIC_ALL, 0),
+        acl::Ace::allow(Sid::owner_rights(), 0, 0),
+    ]
+}
+
+/// The NetBIOS computer name: the `DomainName` of a local-account S4U logon (PROTOCOL.md 16.3).
+///
+/// # Errors
+/// Returns an error if `GetComputerNameExW` fails.
+pub fn computer_name() -> io::Result<String> {
+    let mut len = 0u32;
+    // SAFETY: sizing probe with a null buffer; `len` receives the required size.
+    let _ = unsafe { GetComputerNameExW(ComputerNameNetBIOS, None, &mut len) };
+    if len == 0 {
+        return Err(io::Error::last_os_error());
     }
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: `buf` holds `len` UTF-16 units; `len` is updated to the length written.
+    unsafe { GetComputerNameExW(ComputerNameNetBIOS, Some(PWSTR(buf.as_mut_ptr())), &mut len) }
+        .map_err(io::Error::other)?;
+    Ok(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 /// An 8-byte-aligned scratch buffer for `GetTokenInformation` results, so the structs read out of

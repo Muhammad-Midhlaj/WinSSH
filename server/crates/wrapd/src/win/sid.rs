@@ -250,6 +250,13 @@ impl FromStr for Sid {
     }
 }
 
+/// The service SID of `NT SERVICE\<name>` (INTERFACES.md free-function form of
+/// [`Sid::service_sid`]; PROTOCOL.md 16.1).
+#[must_use]
+pub fn service_sid(name: &str) -> Sid {
+    Sid::service_sid(name)
+}
+
 /// Looks up the SID of an account name via `LookupAccountNameW` (PROTOCOL.md 16.1).
 ///
 /// The INTERFACES.md sketch gave this an infallible `-> Sid`, which is impossible for an arbitrary
@@ -373,8 +380,8 @@ fn service_sid_from_name(name: &str) -> Sid {
     let hash = sha1(&utf16le);
     let mut subs = Vec::with_capacity(6);
     subs.push(80u32);
-    for chunk in hash.chunks_exact(4) {
-        subs.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for chunk in hash.as_chunks::<4>().0 {
+        subs.push(u32::from_le_bytes(*chunk));
     }
     Sid::from_components(1, 5, &subs)
 }
@@ -387,7 +394,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 /// Minimal pure SHA-1 (FIPS 180-4), used only for the service-SID derivation of PROTOCOL.md 16.1
 /// so that `win::sid` needs no extra crate. Not constant-time; it hashes only a public service
 /// name, never a secret.
-fn sha1(message: &[u8]) -> [u8; 20] {
+pub(crate) fn sha1(message: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
     let ml = (message.len() as u64) * 8;
 
@@ -398,10 +405,10 @@ fn sha1(message: &[u8]) -> [u8; 20] {
     }
     padded.extend_from_slice(&ml.to_be_bytes());
 
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);

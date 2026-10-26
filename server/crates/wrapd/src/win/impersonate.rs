@@ -11,8 +11,11 @@ use std::io;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use windows::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf, TOKEN_QUERY};
+use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
+use super::handle::from_win32;
 use super::token::Token;
 
 /// RAII impersonation on the current OS thread; reverts on drop (PROTOCOL.md 16.4).
@@ -22,6 +25,9 @@ use super::token::Token;
 pub struct Guard {
     _not_send: PhantomData<*const ()>,
 }
+
+/// The name ARCHITECTURE.md uses for [`Guard`].
+pub type ImpersonationGuard = Guard;
 
 /// Begins impersonating `token` on the calling thread (PROTOCOL.md 16.4).
 ///
@@ -43,10 +49,33 @@ impl Drop for Guard {
     fn drop(&mut self) {
         // SAFETY: plain FFI; reverts the impersonation begun on this thread.
         let reverted = unsafe { RevertToSelf() };
+        if reverted.is_err() {
+            // A thread that cannot revert would carry one session's token into whatever the
+            // blocking pool runs next (16.4). There is no safe way to continue.
+            tracing::error!("RevertToSelf failed; aborting to avoid leaking an impersonation token");
+            std::process::abort();
+        }
         debug_assert!(
-            reverted.is_ok(),
-            "RevertToSelf failed while dropping the impersonation guard"
+            !thread_is_impersonating(),
+            "thread still impersonating after RevertToSelf"
         );
+    }
+}
+
+/// Whether the calling thread currently has an impersonation token (16.4 debug assertion).
+#[must_use]
+pub fn thread_is_impersonating() -> bool {
+    let mut handle = HANDLE::default();
+    // SAFETY: `GetCurrentThread` is a pseudo-handle; `handle` is a valid out-pointer. Opened as
+    // self so the check works whatever the impersonated token may access.
+    match unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut handle) } {
+        Ok(()) => {
+            // SAFETY: `handle` is a token handle we now own; dropping closes it.
+            drop(unsafe { from_win32(handle) });
+            true
+        }
+        // ERROR_NO_TOKEN (1008): not impersonating. Any other failure is treated likewise.
+        Err(_) => false,
     }
 }
 
@@ -62,10 +91,14 @@ where
     E: Send + 'static + From<io::Error>,
 {
     let joined = tokio::task::spawn_blocking(move || {
-        let _guard = begin(&token).map_err(E::from)?;
-        // `f` runs under impersonation; `_guard` drops (RevertToSelf) at the end of this scope,
-        // before the thread returns the value.
-        f()
+        let result = {
+            let _guard = begin(&token).map_err(E::from)?;
+            // `f` runs under impersonation; `_guard` drops (RevertToSelf) at the end of this
+            // block — also on unwind — before the thread returns the value.
+            f()
+        };
+        debug_assert!(!thread_is_impersonating(), "impersonation leaked past the guard");
+        result
     })
     .await;
 
