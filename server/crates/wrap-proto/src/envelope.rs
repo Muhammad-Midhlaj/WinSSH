@@ -8,13 +8,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::ids::{RequestId, Sid};
+use crate::limits;
 
 /// The protocol version carried in `v` (7.1): always `1` in this specification.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Maximum nesting depth of an envelope, the envelope object itself counting as depth 1
 /// (7.5 rule 2, table 18 "frame envelope max depth"). Deeper frames are framing errors (6.5).
-pub const MAX_DEPTH: usize = 8;
+pub const MAX_DEPTH: usize = limits::FRAME_ENVELOPE_MAX_DEPTH;
 
 /// Frame kind (7.1 `kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,6 +30,10 @@ pub enum Kind {
 }
 
 /// Event name (7.1 `evt`).
+///
+/// `evt` is an open-ended position (section 19): a name this crate does not know deserialises
+/// to [`Evt::Unknown`] instead of failing the frame, and the receiver ignores and logs the event
+/// (7.5 rule 6). `kind`, `op`, error `code` and the body enums stay closed for v1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Evt {
@@ -42,6 +47,11 @@ pub enum Evt {
     Done,
     /// Connection-scoped host event without `id` (9.10).
     Goodbye,
+    /// An event name of a later minor version (7.5 rule 6, 19): decoded so the frame is not a
+    /// framing error, to be ignored and logged by the receiver. It is never sent: serialising it
+    /// fails and [`crate::frame::encode_frame`] refuses it.
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
 
 /// The closed set of error codes (7.7), serialised in `snake_case`.
@@ -203,11 +213,23 @@ pub struct ErrorObject {
 }
 
 impl ErrorObject {
-    /// Builds an error object with `retryable` taken from the 7.7 table and no `details`.
+    /// Builds an error object with `retryable` taken from the 7.7 table and no `details`. The
+    /// message is cut to `limits::MAX_ERR_MESSAGE_LEN` characters (7.6, table 18) so that an
+    /// error response always fits the frame; callers keep secrets out of it (7.6) and can run
+    /// text that quotes foreign input through [`redact_literals`] first.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        let mut message: String = message.into();
+        if message.chars().count() > limits::MAX_ERR_MESSAGE_LEN {
+            let cut = message
+                .char_indices()
+                .nth(limits::MAX_ERR_MESSAGE_LEN - 1)
+                .map_or(message.len(), |(i, _)| i);
+            message.truncate(cut);
+            message.push('…');
+        }
         ErrorObject {
             code,
-            message: message.into(),
+            message,
             retryable: code.retryable(),
             details: None,
         }
@@ -227,6 +249,60 @@ impl fmt::Display for ErrorObject {
 }
 
 impl std::error::Error for ErrorObject {}
+
+/// Longest run of backtick-quoted text [`redact_literals`] keeps; serde puts numbers, booleans
+/// and enum variant names there, field names too, so a short prefix stays informative.
+const MAX_BACKTICK_LITERAL: usize = 64;
+
+/// Removes foreign values from a parser message before it goes into an error object (7.6:
+/// a `message` MUST NOT contain secrets). serde quotes string values in `"…"` (whose contents
+/// become `…`) and numbers, booleans and variant names in `` `…` `` (whose contents are cut to
+/// 64 characters). `missing field `program`` therefore keeps its field name while
+/// `invalid type: string "hunter2", expected u64` loses the value.
+pub fn redact_literals(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut chars = msg.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                // Rust `{:?}` escaping: a backslash escapes the next character.
+                let mut escaped = false;
+                for c in chars.by_ref() {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == '"' {
+                        break;
+                    }
+                }
+                out.push_str("\"…\"");
+            }
+            '`' => {
+                out.push('`');
+                let mut kept = 0;
+                let mut cut = false;
+                for c in chars.by_ref() {
+                    if c == '`' {
+                        break;
+                    }
+                    if kept < MAX_BACKTICK_LITERAL {
+                        out.push(c);
+                        kept += 1;
+                    } else {
+                        cut = true;
+                    }
+                }
+                if cut {
+                    out.push('…');
+                }
+                out.push('`');
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
 
 /// The envelope (7.1). Optional fields are omitted when `None`; unknown fields are ignored on
 /// input at every level (7.1, 7.5 rule 6).
@@ -268,8 +344,12 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// A request (7.1). `seq` is left at 0 for the connection writer to assign (6.4) and `ts`
-    /// is set to the current clock; the writer may refresh it.
+    /// A request (7.1).
+    ///
+    /// Every constructor leaves `seq` at 0 and `pay` at 0 and sets `ts` to the current clock:
+    /// the connection writer assigns `seq` (6.4), may refresh `ts`, and MUST set `pay` to the
+    /// payload length before encoding (6.1); [`crate::frame::encode_frame`] refuses `seq` 0 and
+    /// a `pay` that differs from the payload.
     pub fn req(op: &str, id: RequestId, sid: Option<Sid>, body: Value) -> Self {
         Envelope {
             v: PROTOCOL_VERSION,
@@ -288,6 +368,10 @@ impl Envelope {
     }
 
     /// A successful response to `req` (7.1): echoes its `id`, `op` and `sid`, sets `ok:true`.
+    ///
+    /// The first `hello` request carries no `sid`, while its successful response must (7.1):
+    /// the session layer sets `sid` on that response explicitly. `seq` and `pay` are left for
+    /// the writer, as for [`Envelope::req`].
     pub fn res_ok(req: &Envelope, body: Value) -> Self {
         Envelope {
             v: PROTOCOL_VERSION,
@@ -305,7 +389,8 @@ impl Envelope {
         }
     }
 
-    /// A failed response (7.1, 7.6): `ok:false`, the error object, and an empty body.
+    /// A failed response (7.1, 7.6): `ok:false`, the error object, and an empty body. `seq` and
+    /// `pay` are left for the writer, as for [`Envelope::req`].
     pub fn res_err(req_id: RequestId, op: &str, sid: Option<Sid>, err: ErrorObject) -> Self {
         Envelope {
             v: PROTOCOL_VERSION,
@@ -323,7 +408,8 @@ impl Envelope {
         }
     }
 
-    /// An event (7.1): `id` is the request it belongs to, `None` only for `goodbye`.
+    /// An event (7.1): `id` is the request it belongs to, `None` only for `goodbye`. `seq` and
+    /// `pay` are left for the writer, as for [`Envelope::req`].
     pub fn evt(op: &str, id: Option<RequestId>, sid: Option<Sid>, evt: Evt, body: Value) -> Self {
         Envelope {
             v: PROTOCOL_VERSION,
@@ -342,12 +428,17 @@ impl Envelope {
     }
 
     /// Decodes `body` into a typed message (section 9, 14.3). A body that does not fit is a
-    /// `bad_request` error object (7.7), never a framing error (6.5).
+    /// `bad_request` error object (7.7), never a framing error (6.5). The message names the
+    /// field and the type class but never echoes the offending value (7.6, [`redact_literals`]).
     pub fn body_as<T: DeserializeOwned>(&self) -> Result<T, ErrorObject> {
         T::deserialize(&self.body).map_err(|e| {
             ErrorObject::new(
                 ErrorCode::BadRequest,
-                format!("invalid {} body: {e}", self.op),
+                format!(
+                    "invalid {} body: {}",
+                    self.op,
+                    redact_literals(&e.to_string())
+                ),
             )
         })
     }
@@ -355,6 +446,33 @@ impl Envelope {
     /// Whether this is a response reporting success (`kind == res` and `ok == Some(true)`).
     pub fn is_ok(&self) -> bool {
         self.kind == Kind::Res && self.ok == Some(true)
+    }
+
+    /// The kind-conditional common field of 7.1 this envelope lacks, if any: `id` on a `req`, a
+    /// `res` and every known `evt` but `goodbye`; `ok` on a `res`; `err` on a `res` whose `ok`
+    /// is `false`; `evt` on an `evt`. A missing one is a framing error (6.5), which the frame
+    /// layer raises on both decode and encode. An [`Evt::Unknown`] event is exempt from the
+    /// `id` rule because the receiver ignores it anyway (7.5 rule 6).
+    pub fn missing_field(&self) -> Option<&'static str> {
+        match self.kind {
+            Kind::Req => self.id.is_none().then_some("id"),
+            Kind::Res => {
+                if self.id.is_none() {
+                    Some("id")
+                } else if self.ok.is_none() {
+                    Some("ok")
+                } else if self.ok == Some(false) && self.err.is_none() {
+                    Some("err")
+                } else {
+                    None
+                }
+            }
+            Kind::Evt => match self.evt {
+                None => Some("evt"),
+                Some(Evt::Goodbye | Evt::Unknown) => None,
+                Some(_) => self.id.is_none().then_some("id"),
+            },
+        }
     }
 }
 

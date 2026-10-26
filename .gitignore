@@ -24,3 +24,7 @@ test/.state/
 *.swp
 Thumbs.db
 .DS_Store
+
+# Agent worktrees and generated client test PKI
+.claude/
+client/tests/certs/

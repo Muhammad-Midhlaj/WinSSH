@@ -250,11 +250,23 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, caps: &Caps) -> Result<
     })
 }
 
+/// Nesting depth the envelope will have once serialised (7.5 rule 2): one for the envelope
+/// object itself plus the deeper of `body` and `err` (whose `details` may nest); every other
+/// member is a scalar.
+fn envelope_depth(env: &Envelope) -> usize {
+    let err_depth = env
+        .err
+        .as_ref()
+        .map_or(0, |e| 1 + e.details.as_ref().map_or(0, json_depth));
+    1 + json_depth(&env.body).max(err_depth)
+}
+
 /// Encodes one complete frame (header, compact envelope JSON, payload) into a buffer (6.1, 6.3).
 ///
 /// Refuses, with the matching [`FrameError`], a payload over `caps.max_payload`, an envelope
-/// whose `pay` differs from `payload.len()`, a body that is not an object or nests the envelope
-/// deeper than [`MAX_DEPTH`], and an envelope over `caps.max_header`.
+/// whose `pay` differs from `payload.len()`, a body that is not an object, an envelope that
+/// would nest deeper than [`MAX_DEPTH`] (through `body` or `err.details`), and an envelope over
+/// `caps.max_header`.
 pub fn encode_frame(env: &Envelope, payload: &[u8], caps: &Caps) -> Result<Vec<u8>, FrameError> {
     let pay_len = u32::try_from(payload.len()).map_err(|_| FrameError::PayloadLen(u32::MAX))?;
     if pay_len > caps.max_payload {
@@ -269,7 +281,7 @@ pub fn encode_frame(env: &Envelope, payload: &[u8], caps: &Caps) -> Result<Vec<u
     if !env.body.is_object() {
         return Err(FrameError::Json("body must be a JSON object".to_owned()));
     }
-    if json_depth(&env.body) + 1 > MAX_DEPTH {
+    if envelope_depth(env) > MAX_DEPTH {
         return Err(FrameError::Depth);
     }
     let json = serde_json::to_vec(env).map_err(|e| FrameError::Json(e.to_string()))?;
@@ -647,6 +659,28 @@ mod tests {
         env.body = serde_json::from_str(body8).unwrap();
         assert!(encode_frame(&env, b"", &Caps::default()).is_ok());
         env.body = serde_json::from_str(body9).unwrap();
+        assert!(matches!(
+            encode_frame(&env, b"", &Caps::default()),
+            Err(FrameError::Depth)
+        ));
+
+        // The depth rule also covers `err.details` (7.6): the error object is one level below
+        // the envelope, so details of depth 6 give an envelope of depth 8 and depth 7 gives 9.
+        use crate::envelope::{ErrorCode, ErrorObject};
+        let id: RequestId = "01a173ca9ffc0f0e0d0c0b0a09080706".parse().unwrap();
+        let details6: Value =
+            serde_json::from_str(r#"{"a":{"b":{"c":{"d":{"e":{"f":1}}}}}}"#).unwrap();
+        assert_eq!(json_depth(&details6), 6);
+        let err = ErrorObject::new(ErrorCode::BadRequest, "x").with_details(details6);
+        let mut env = Envelope::res_err(id, "execute", None, err);
+        env.seq = 1;
+        let bytes = encode_frame(&env, b"", &Caps::default()).unwrap();
+        let back = read(&bytes).await.unwrap();
+        assert_eq!(back.envelope, env);
+        let details7: Value =
+            serde_json::from_str(r#"{"a":{"b":{"c":{"d":{"e":{"f":{"g":1}}}}}}}"#).unwrap();
+        assert_eq!(json_depth(&details7), 7);
+        env.err = Some(ErrorObject::new(ErrorCode::BadRequest, "x").with_details(details7));
         assert!(matches!(
             encode_frame(&env, b"", &Caps::default()),
             Err(FrameError::Depth)
