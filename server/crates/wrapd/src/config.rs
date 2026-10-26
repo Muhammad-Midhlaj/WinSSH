@@ -41,7 +41,9 @@ pub enum ConfigError {
         mode: Mode,
     },
     /// A table of another mode is present.
-    #[error("wrapd.toml: [{table}] belongs to host.mode = \"{expected}\" but host.mode = \"{mode}\"")]
+    #[error(
+        "wrapd.toml: [{table}] belongs to host.mode = \"{expected}\" but host.mode = \"{mode}\""
+    )]
     WrongModeTable {
         /// The offending table.
         table: &'static str,
@@ -536,7 +538,12 @@ const DRAIN_BUDGET_MS_MIN: u64 = 5_000;
 /// Table 18 drain budget maximum: the preshutdown timeout the installer registers.
 const DRAIN_BUDGET_MS_MAX: u64 = limits::PRESHUTDOWN_TIMEOUT_MS;
 
-fn out_of_range<T: fmt::Display>(key: &'static str, value: T, min: T, max: Option<T>) -> ConfigError {
+fn out_of_range<T: fmt::Display>(
+    key: &'static str,
+    value: T,
+    min: T,
+    max: Option<T>,
+) -> ConfigError {
     ConfigError::OutOfRange {
         key,
         value: value.to_string(),
@@ -612,7 +619,8 @@ impl Config {
 
     /// Parses and validates the text of a `wrapd.toml` (the body of [`Config::load`]).
     pub fn parse(text: &str) -> Result<Config, ConfigError> {
-        let mut cfg: Config = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let mut cfg: Config =
+            toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -739,9 +747,24 @@ impl Config {
 
     fn validate_limits(&self) -> Result<(), ConfigError> {
         let l = &self.limits;
-        check_range("limits.max_total_sessions", l.max_total_sessions, 1, Some(MAX_TOTAL_SESSIONS_MAX))?;
-        check_range("limits.max_header", l.max_header, limits::MAX_HEADER_MIN, Some(limits::MAX_HEADER))?;
-        check_range("limits.max_payload", l.max_payload, limits::MAX_PAYLOAD_MIN, Some(limits::MAX_PAYLOAD))?;
+        check_range(
+            "limits.max_total_sessions",
+            l.max_total_sessions,
+            1,
+            Some(MAX_TOTAL_SESSIONS_MAX),
+        )?;
+        check_range(
+            "limits.max_header",
+            l.max_header,
+            limits::MAX_HEADER_MIN,
+            Some(limits::MAX_HEADER),
+        )?;
+        check_range(
+            "limits.max_payload",
+            l.max_payload,
+            limits::MAX_PAYLOAD_MIN,
+            Some(limits::MAX_PAYLOAD),
+        )?;
         check_range(
             "limits.output_chunk_bytes",
             l.output_chunk_bytes,
@@ -754,20 +777,60 @@ impl Config {
             RING_BUFFER_BYTES_MIN,
             Some(RING_BUFFER_BYTES_MAX),
         )?;
-        check_range("limits.ledger_ttl_ms", l.ledger_ttl_ms, LEDGER_TTL_MS_MIN, None)?;
+        check_range(
+            "limits.ledger_ttl_ms",
+            l.ledger_ttl_ms,
+            LEDGER_TTL_MS_MIN,
+            None,
+        )?;
         check_range(
             "limits.output_retention_ms",
             l.output_retention_ms,
             OUTPUT_RETENTION_MS_MIN,
             Some(l.ledger_ttl_ms),
         )?;
-        check_range("limits.heartbeat_ms", l.heartbeat_ms, HEARTBEAT_MS_MIN, Some(HEARTBEAT_MS_MAX))?;
-        check_range("limits.grace_ms", l.grace_ms, l.backoff_cap_ms, Some(GRACE_MS_MAX))?;
-        check_range("limits.kill_grace_ms", l.kill_grace_ms, 0, Some(KILL_GRACE_MS_MAX))?;
-        check_range("limits.idle_timeout_ms", l.idle_timeout_ms, IDLE_TIMEOUT_MS_MIN, None)?;
-        check_range("limits.write_idle_timeout_ms", l.write_idle_timeout_ms, IDLE_TIMEOUT_MS_MIN, None)?;
-        check_range("limits.write_stall_ms", l.write_stall_ms, WRITE_STALL_MS_MIN, None)?;
-        check_range("limits.host_op_timeout_ms", l.host_op_timeout_ms, HOST_OP_TIMEOUT_MS_MIN, None)?;
+        check_range(
+            "limits.heartbeat_ms",
+            l.heartbeat_ms,
+            HEARTBEAT_MS_MIN,
+            Some(HEARTBEAT_MS_MAX),
+        )?;
+        check_range(
+            "limits.grace_ms",
+            l.grace_ms,
+            l.backoff_cap_ms,
+            Some(GRACE_MS_MAX),
+        )?;
+        check_range(
+            "limits.kill_grace_ms",
+            l.kill_grace_ms,
+            0,
+            Some(KILL_GRACE_MS_MAX),
+        )?;
+        check_range(
+            "limits.idle_timeout_ms",
+            l.idle_timeout_ms,
+            IDLE_TIMEOUT_MS_MIN,
+            None,
+        )?;
+        check_range(
+            "limits.write_idle_timeout_ms",
+            l.write_idle_timeout_ms,
+            IDLE_TIMEOUT_MS_MIN,
+            None,
+        )?;
+        check_range(
+            "limits.write_stall_ms",
+            l.write_stall_ms,
+            WRITE_STALL_MS_MIN,
+            None,
+        )?;
+        check_range(
+            "limits.host_op_timeout_ms",
+            l.host_op_timeout_ms,
+            HOST_OP_TIMEOUT_MS_MIN,
+            None,
+        )?;
         check_range(
             "limits.hello_deadline_ms",
             l.hello_deadline_ms,
@@ -776,10 +839,30 @@ impl Config {
         )?;
         check_range("limits.takeover_cap", l.takeover_cap, 1, None)?;
         check_range("limits.takeover_window_ms", l.takeover_window_ms, 1, None)?;
-        check_range("limits.skew_allowance_ms", l.skew_allowance_ms, 0, Some(l.ledger_ttl_ms))?;
-        check_range("limits.ledger_gc_ms", l.ledger_gc_ms, LEDGER_GC_MS_MIN, None)?;
-        check_range("limits.quota_walk_ms", l.quota_walk_ms, QUOTA_WALK_MS_MIN, None)?;
-        check_range("limits.backoff_base_ms", l.backoff_base_ms, 1, Some(l.backoff_cap_ms))?;
+        check_range(
+            "limits.skew_allowance_ms",
+            l.skew_allowance_ms,
+            0,
+            Some(l.ledger_ttl_ms),
+        )?;
+        check_range(
+            "limits.ledger_gc_ms",
+            l.ledger_gc_ms,
+            LEDGER_GC_MS_MIN,
+            None,
+        )?;
+        check_range(
+            "limits.quota_walk_ms",
+            l.quota_walk_ms,
+            QUOTA_WALK_MS_MIN,
+            None,
+        )?;
+        check_range(
+            "limits.backoff_base_ms",
+            l.backoff_base_ms,
+            1,
+            Some(l.backoff_cap_ms),
+        )?;
         Ok(())
     }
 
@@ -812,15 +895,30 @@ impl Config {
             0,
             Some(self.limits.skew_allowance_ms),
         )?;
-        check_range("tls.crl_reload_ms", t.crl_reload_ms, CRL_RELOAD_MS_MIN, None)?;
+        check_range(
+            "tls.crl_reload_ms",
+            t.crl_reload_ms,
+            CRL_RELOAD_MS_MIN,
+            None,
+        )?;
         // crl_this_update_tolerance_ms and crl_max_staleness_ms: 0 / — (any u64).
         Ok(())
     }
 
     fn validate_audit_service(&self) -> Result<(), ConfigError> {
         let a = &self.audit;
-        check_range("audit.seal_interval_ms", a.seal_interval_ms, SEAL_INTERVAL_MS_MIN, None)?;
-        check_range("audit.rotate_bytes", a.rotate_bytes, AUDIT_ROTATE_BYTES_MIN, None)?;
+        check_range(
+            "audit.seal_interval_ms",
+            a.seal_interval_ms,
+            SEAL_INTERVAL_MS_MIN,
+            None,
+        )?;
+        check_range(
+            "audit.rotate_bytes",
+            a.rotate_bytes,
+            AUDIT_ROTATE_BYTES_MIN,
+            None,
+        )?;
         check_range("audit.retention_days", a.retention_days, 1, None)?;
         check_range(
             "service.drain_budget_ms",
@@ -838,10 +936,14 @@ impl Config {
         t.host_key = resolve_path(&data_dir, &t.host_key);
         t.agents_ca = resolve_path(&data_dir, &t.agents_ca);
         if self.host.mode == Mode::Relay {
-            t.relays_ca.get_or_insert_with(|| PathBuf::from(DEFAULT_RELAYS_CA));
+            t.relays_ca
+                .get_or_insert_with(|| PathBuf::from(DEFAULT_RELAYS_CA));
             t.root.get_or_insert_with(|| PathBuf::from(DEFAULT_ROOT));
         }
-        for p in [&mut t.relays_ca, &mut t.root, &mut t.agents_crl].into_iter().flatten() {
+        for p in [&mut t.relays_ca, &mut t.root, &mut t.agents_crl]
+            .into_iter()
+            .flatten()
+        {
             *p = resolve_path(&data_dir, p);
         }
     }
@@ -972,27 +1074,45 @@ mod tests {
     #[test]
     fn example_parses_to_defaults_in_every_mode() {
         for mode in [Mode::Listen, Mode::DirectDial, Mode::Relay] {
-            let cfg = Config::parse(&Config::example(mode)).unwrap_or_else(|e| panic!("{mode}: {e}"));
+            let cfg =
+                Config::parse(&Config::example(mode)).unwrap_or_else(|e| panic!("{mode}: {e}"));
             assert_eq!(cfg.host.mode, mode);
             assert_eq!(cfg.limits, LimitsCfg::default());
             assert_eq!(cfg.audit, AuditCfg::default());
             assert_eq!(cfg.service, ServiceCfg::default());
-            let mut expected_tls = TlsCfg::default();
-            expected_tls.relays_ca = Some(PathBuf::from(DEFAULT_RELAYS_CA));
-            expected_tls.root = Some(PathBuf::from(DEFAULT_ROOT));
+            let expected_tls = TlsCfg {
+                relays_ca: Some(PathBuf::from(DEFAULT_RELAYS_CA)),
+                root: Some(PathBuf::from(DEFAULT_ROOT)),
+                ..TlsCfg::default()
+            };
             let data_dir = PathBuf::from(limits::DEFAULT_DATA_DIR);
             let resolved = |p: &PathBuf| resolve_path(&data_dir, p);
             assert_eq!(cfg.tls.host_cert, resolved(&expected_tls.host_cert));
             assert_eq!(cfg.tls.host_key, resolved(&expected_tls.host_key));
             assert_eq!(cfg.tls.agents_ca, resolved(&expected_tls.agents_ca));
-            assert_eq!(cfg.tls.relays_ca, expected_tls.relays_ca.as_ref().map(resolved));
+            assert_eq!(
+                cfg.tls.relays_ca,
+                expected_tls.relays_ca.as_ref().map(resolved)
+            );
             assert_eq!(cfg.tls.root, expected_tls.root.as_ref().map(resolved));
             assert_eq!(cfg.tls.agents_crl, None);
             assert_eq!(cfg.tls.min_version, TlsVersion::V1_2);
-            assert_eq!(cfg.tls.agent_max_lifetime_days, limits::AGENT_MAX_LIFETIME_DAYS);
-            assert_eq!(cfg.tls.handshake_timeout_ms, limits::TLS_HANDSHAKE_TIMEOUT_MS);
-            assert_eq!(cfg.tls.notbefore_tolerance_ms, limits::NOTBEFORE_TOLERANCE_MS);
-            assert_eq!(cfg.tls.crl_this_update_tolerance_ms, limits::CRL_THIS_UPDATE_TOLERANCE_MS);
+            assert_eq!(
+                cfg.tls.agent_max_lifetime_days,
+                limits::AGENT_MAX_LIFETIME_DAYS
+            );
+            assert_eq!(
+                cfg.tls.handshake_timeout_ms,
+                limits::TLS_HANDSHAKE_TIMEOUT_MS
+            );
+            assert_eq!(
+                cfg.tls.notbefore_tolerance_ms,
+                limits::NOTBEFORE_TOLERANCE_MS
+            );
+            assert_eq!(
+                cfg.tls.crl_this_update_tolerance_ms,
+                limits::CRL_THIS_UPDATE_TOLERANCE_MS
+            );
             assert_eq!(cfg.tls.crl_max_staleness_ms, limits::CRL_MAX_STALENESS_MS);
             assert_eq!(cfg.tls.crl_reload_ms, limits::CRL_RELOAD_MS);
             match mode {
@@ -1051,22 +1171,37 @@ mod tests {
             "[host]\nmode = \"listen\"\n[listen]\n[extra]\n",
         ];
         for text in bad {
-            assert!(matches!(Config::parse(text), Err(ConfigError::Parse(_))), "{text}");
+            assert!(
+                matches!(Config::parse(text), Err(ConfigError::Parse(_))),
+                "{text}"
+            );
         }
         // A missing required key (host.mode) is a parse error too.
-        assert!(matches!(Config::parse("[host]\n[listen]\n"), Err(ConfigError::Parse(_))));
-        assert!(matches!(Config::parse("[listen]\n"), Err(ConfigError::Parse(_))));
+        assert!(matches!(
+            Config::parse("[host]\n[listen]\n"),
+            Err(ConfigError::Parse(_))
+        ));
+        assert!(matches!(
+            Config::parse("[listen]\n"),
+            Err(ConfigError::Parse(_))
+        ));
     }
 
     #[test]
     fn mode_and_table_consistency() {
         assert!(matches!(
             Config::parse("[host]\nmode = \"listen\"\n"),
-            Err(ConfigError::MissingTable { table: "listen", .. })
+            Err(ConfigError::MissingTable {
+                table: "listen",
+                ..
+            })
         ));
         assert!(matches!(
             Config::parse("[host]\nmode = \"direct_dial\"\n"),
-            Err(ConfigError::MissingTable { table: "direct_dial", .. })
+            Err(ConfigError::MissingTable {
+                table: "direct_dial",
+                ..
+            })
         ));
         assert!(matches!(
             Config::parse("[host]\nmode = \"relay\"\n"),
@@ -1086,15 +1221,23 @@ mod tests {
         ));
         assert!(matches!(
             Config::parse("[host]\nmode = \"direct_dial\"\n[direct_dial]\n"),
-            Err(ConfigError::Invalid { key: "direct_dial.endpoints", .. })
+            Err(ConfigError::Invalid {
+                key: "direct_dial.endpoints",
+                ..
+            })
         ));
         assert!(matches!(
             Config::parse("[host]\nmode = \"direct_dial\"\n[[direct_dial.endpoints]]\naddr=\"a:1\"\nprincipal=\"wrap://host/x\"\n"),
             Err(ConfigError::Invalid { key: "direct_dial.endpoints.principal", .. })
         ));
         assert!(matches!(
-            Config::parse("[host]\nmode = \"relay\"\n[relay]\naddr=\"a:1\"\nuri=\"wrap://agent/x\"\n"),
-            Err(ConfigError::Invalid { key: "relay.uri", .. })
+            Config::parse(
+                "[host]\nmode = \"relay\"\n[relay]\naddr=\"a:1\"\nuri=\"wrap://agent/x\"\n"
+            ),
+            Err(ConfigError::Invalid {
+                key: "relay.uri",
+                ..
+            })
         ));
         assert!(matches!(
             Config::parse("[host]\nmode = \"relay\"\n[relay]\naddr=\"a:1\"\nuri=\"wrap://relay/x\"\npins=[\"ABC\"]\n"),
@@ -1113,50 +1256,168 @@ mod tests {
         let cases: &[(&str, &str)] = &[
             ("[listen]\nbind = \"0.0.0.0:0\"", "listen.bind port"),
             ("[listen]\npreauth_per_ip = 0", "listen.preauth_per_ip"),
-            ("[listen]\n[limits]\nmax_total_sessions = 0", "limits.max_total_sessions"),
-            ("[listen]\n[limits]\nmax_total_sessions = 65537", "limits.max_total_sessions"),
+            (
+                "[listen]\n[limits]\nmax_total_sessions = 0",
+                "limits.max_total_sessions",
+            ),
+            (
+                "[listen]\n[limits]\nmax_total_sessions = 65537",
+                "limits.max_total_sessions",
+            ),
             ("[listen]\n[limits]\nmax_header = 4095", "limits.max_header"),
-            ("[listen]\n[limits]\nmax_header = 65537", "limits.max_header"),
-            ("[listen]\n[limits]\nmax_payload = 65535", "limits.max_payload"),
-            ("[listen]\n[limits]\nmax_payload = 1048577", "limits.max_payload"),
-            ("[listen]\n[limits]\noutput_chunk_bytes = 4095", "limits.output_chunk_bytes"),
-            ("[listen]\n[limits]\nring_buffer_bytes = 65535", "limits.ring_buffer_bytes"),
-            ("[listen]\n[limits]\nring_buffer_bytes = 67108865", "limits.ring_buffer_bytes"),
-            ("[listen]\n[limits]\noutput_retention_ms = 59999", "limits.output_retention_ms"),
-            ("[listen]\n[limits]\noutput_retention_ms = 86400001", "limits.output_retention_ms"),
-            ("[listen]\n[limits]\nheartbeat_ms = 999", "limits.heartbeat_ms"),
-            ("[listen]\n[limits]\nheartbeat_ms = 300001", "limits.heartbeat_ms"),
+            (
+                "[listen]\n[limits]\nmax_header = 65537",
+                "limits.max_header",
+            ),
+            (
+                "[listen]\n[limits]\nmax_payload = 65535",
+                "limits.max_payload",
+            ),
+            (
+                "[listen]\n[limits]\nmax_payload = 1048577",
+                "limits.max_payload",
+            ),
+            (
+                "[listen]\n[limits]\noutput_chunk_bytes = 4095",
+                "limits.output_chunk_bytes",
+            ),
+            (
+                "[listen]\n[limits]\nring_buffer_bytes = 65535",
+                "limits.ring_buffer_bytes",
+            ),
+            (
+                "[listen]\n[limits]\nring_buffer_bytes = 67108865",
+                "limits.ring_buffer_bytes",
+            ),
+            (
+                "[listen]\n[limits]\noutput_retention_ms = 59999",
+                "limits.output_retention_ms",
+            ),
+            (
+                "[listen]\n[limits]\noutput_retention_ms = 86400001",
+                "limits.output_retention_ms",
+            ),
+            (
+                "[listen]\n[limits]\nheartbeat_ms = 999",
+                "limits.heartbeat_ms",
+            ),
+            (
+                "[listen]\n[limits]\nheartbeat_ms = 300001",
+                "limits.heartbeat_ms",
+            ),
             ("[listen]\n[limits]\ngrace_ms = 29999", "limits.grace_ms"),
             ("[listen]\n[limits]\ngrace_ms = 600001", "limits.grace_ms"),
-            ("[listen]\n[limits]\nkill_grace_ms = 60001", "limits.kill_grace_ms"),
-            ("[listen]\n[limits]\nidle_timeout_ms = 59999", "limits.idle_timeout_ms"),
-            ("[listen]\n[limits]\nwrite_idle_timeout_ms = 59999", "limits.write_idle_timeout_ms"),
-            ("[listen]\n[limits]\nwrite_stall_ms = 4999", "limits.write_stall_ms"),
-            ("[listen]\n[limits]\nhost_op_timeout_ms = 999", "limits.host_op_timeout_ms"),
-            ("[listen]\n[limits]\nhello_deadline_ms = 999", "limits.hello_deadline_ms"),
-            ("[listen]\n[limits]\nhello_deadline_ms = 30001", "limits.hello_deadline_ms"),
-            ("[listen]\n[limits]\ntakeover_cap = 0", "limits.takeover_cap"),
-            ("[listen]\n[limits]\nledger_ttl_ms = 3599999", "limits.ledger_ttl_ms"),
-            ("[listen]\n[limits]\nskew_allowance_ms = 86400001", "limits.skew_allowance_ms"),
-            ("[listen]\n[limits]\nledger_gc_ms = 59999", "limits.ledger_gc_ms"),
-            ("[listen]\n[limits]\nquota_walk_ms = 999", "limits.quota_walk_ms"),
-            ("[listen]\n[limits]\nbackoff_base_ms = 30001", "limits.backoff_base_ms"),
-            ("[listen]\n[tls]\nagent_max_lifetime_days = 0", "tls.agent_max_lifetime_days"),
-            ("[listen]\n[tls]\nagent_max_lifetime_days = 31", "tls.agent_max_lifetime_days"),
-            ("[listen]\n[tls]\nhandshake_timeout_ms = 999", "tls.handshake_timeout_ms"),
-            ("[listen]\n[tls]\nhandshake_timeout_ms = 60001", "tls.handshake_timeout_ms"),
-            ("[listen]\n[tls]\nnotbefore_tolerance_ms = 3600001", "tls.notbefore_tolerance_ms"),
-            ("[listen]\n[tls]\ncrl_reload_ms = 59999", "tls.crl_reload_ms"),
-            ("[listen]\n[audit]\nseal_interval_ms = 9999", "audit.seal_interval_ms"),
-            ("[listen]\n[audit]\nrotate_bytes = 16777215", "audit.rotate_bytes"),
-            ("[listen]\n[audit]\nretention_days = 0", "audit.retention_days"),
-            ("[listen]\n[service]\ndrain_budget_ms = 4999", "service.drain_budget_ms"),
-            ("[listen]\n[service]\ndrain_budget_ms = 30001", "service.drain_budget_ms"),
-            ("[relay]\naddr=\"a:1\"\nuri=\"wrap://relay/x\"\nregister_ttl_ms = 9999", "relay.register_ttl_ms"),
-            ("[relay]\naddr=\"a:1\"\nuri=\"wrap://relay/x\"\nregister_ttl_ms = 120001", "relay.register_ttl_ms"),
+            (
+                "[listen]\n[limits]\nkill_grace_ms = 60001",
+                "limits.kill_grace_ms",
+            ),
+            (
+                "[listen]\n[limits]\nidle_timeout_ms = 59999",
+                "limits.idle_timeout_ms",
+            ),
+            (
+                "[listen]\n[limits]\nwrite_idle_timeout_ms = 59999",
+                "limits.write_idle_timeout_ms",
+            ),
+            (
+                "[listen]\n[limits]\nwrite_stall_ms = 4999",
+                "limits.write_stall_ms",
+            ),
+            (
+                "[listen]\n[limits]\nhost_op_timeout_ms = 999",
+                "limits.host_op_timeout_ms",
+            ),
+            (
+                "[listen]\n[limits]\nhello_deadline_ms = 999",
+                "limits.hello_deadline_ms",
+            ),
+            (
+                "[listen]\n[limits]\nhello_deadline_ms = 30001",
+                "limits.hello_deadline_ms",
+            ),
+            (
+                "[listen]\n[limits]\ntakeover_cap = 0",
+                "limits.takeover_cap",
+            ),
+            (
+                "[listen]\n[limits]\nledger_ttl_ms = 3599999",
+                "limits.ledger_ttl_ms",
+            ),
+            (
+                "[listen]\n[limits]\nskew_allowance_ms = 86400001",
+                "limits.skew_allowance_ms",
+            ),
+            (
+                "[listen]\n[limits]\nledger_gc_ms = 59999",
+                "limits.ledger_gc_ms",
+            ),
+            (
+                "[listen]\n[limits]\nquota_walk_ms = 999",
+                "limits.quota_walk_ms",
+            ),
+            (
+                "[listen]\n[limits]\nbackoff_base_ms = 30001",
+                "limits.backoff_base_ms",
+            ),
+            (
+                "[listen]\n[tls]\nagent_max_lifetime_days = 0",
+                "tls.agent_max_lifetime_days",
+            ),
+            (
+                "[listen]\n[tls]\nagent_max_lifetime_days = 31",
+                "tls.agent_max_lifetime_days",
+            ),
+            (
+                "[listen]\n[tls]\nhandshake_timeout_ms = 999",
+                "tls.handshake_timeout_ms",
+            ),
+            (
+                "[listen]\n[tls]\nhandshake_timeout_ms = 60001",
+                "tls.handshake_timeout_ms",
+            ),
+            (
+                "[listen]\n[tls]\nnotbefore_tolerance_ms = 3600001",
+                "tls.notbefore_tolerance_ms",
+            ),
+            (
+                "[listen]\n[tls]\ncrl_reload_ms = 59999",
+                "tls.crl_reload_ms",
+            ),
+            (
+                "[listen]\n[audit]\nseal_interval_ms = 9999",
+                "audit.seal_interval_ms",
+            ),
+            (
+                "[listen]\n[audit]\nrotate_bytes = 16777215",
+                "audit.rotate_bytes",
+            ),
+            (
+                "[listen]\n[audit]\nretention_days = 0",
+                "audit.retention_days",
+            ),
+            (
+                "[listen]\n[service]\ndrain_budget_ms = 4999",
+                "service.drain_budget_ms",
+            ),
+            (
+                "[listen]\n[service]\ndrain_budget_ms = 30001",
+                "service.drain_budget_ms",
+            ),
+            (
+                "[relay]\naddr=\"a:1\"\nuri=\"wrap://relay/x\"\nregister_ttl_ms = 9999",
+                "relay.register_ttl_ms",
+            ),
+            (
+                "[relay]\naddr=\"a:1\"\nuri=\"wrap://relay/x\"\nregister_ttl_ms = 120001",
+                "relay.register_ttl_ms",
+            ),
         ];
         for (table, key) in cases {
-            let mode = if table.starts_with("[relay]") { "relay" } else { "listen" };
+            let mode = if table.starts_with("[relay]") {
+                "relay"
+            } else {
+                "listen"
+            };
             let text = minimal(mode, table);
             match Config::parse(&text) {
                 Err(ConfigError::OutOfRange { key: k, .. }) => assert_eq!(&k, key, "{text}"),
@@ -1195,10 +1456,19 @@ mod tests {
         let text = "[host]\nmode = \"listen\"\ndata_dir = 'D:\\wrap'\n[listen]\n[tls]\nhost_cert = 'certs\\h.crt'\nhost_key = 'D:\\keys\\h.key'\nagents_crl = 'pki\\agents.crl'\n";
         let cfg = Config::parse(text).unwrap();
         let data_dir = PathBuf::from(r"D:\wrap");
-        assert_eq!(cfg.tls.host_cert, resolve_path(&data_dir, Path::new(r"certs\h.crt")));
+        assert_eq!(
+            cfg.tls.host_cert,
+            resolve_path(&data_dir, Path::new(r"certs\h.crt"))
+        );
         assert_eq!(cfg.tls.host_key, PathBuf::from(r"D:\keys\h.key"));
-        assert_eq!(cfg.tls.agents_crl, Some(resolve_path(&data_dir, Path::new(r"pki\agents.crl"))));
-        assert_eq!(cfg.tls.agents_ca, resolve_path(&data_dir, Path::new(DEFAULT_AGENTS_CA)));
+        assert_eq!(
+            cfg.tls.agents_crl,
+            Some(resolve_path(&data_dir, Path::new(r"pki\agents.crl")))
+        );
+        assert_eq!(
+            cfg.tls.agents_ca,
+            resolve_path(&data_dir, Path::new(DEFAULT_AGENTS_CA))
+        );
         #[cfg(not(windows))]
         assert_eq!(cfg.tls.host_cert, PathBuf::from(r"D:\wrap/certs/h.crt"));
         #[cfg(windows)]
@@ -1208,7 +1478,10 @@ mod tests {
         assert_eq!(posix.tls.host_cert, PathBuf::from("/etc/h.crt"));
         assert!(matches!(
             Config::parse("[host]\nmode = \"listen\"\ndata_dir = 'relative'\n[listen]\n"),
-            Err(ConfigError::Invalid { key: "host.data_dir", .. })
+            Err(ConfigError::Invalid {
+                key: "host.data_dir",
+                ..
+            })
         ));
     }
 

@@ -288,10 +288,16 @@ fn slashed(s: &str) -> String {
 
 /// The final component of a display path (after the last separator).
 pub fn file_name_of(display: &str) -> &str {
-    display
-        .rsplit(|c| c == '\\' || c == '/')
-        .next()
-        .unwrap_or(display)
+    display.rsplit(['\\', '/']).next().unwrap_or(display)
+}
+
+/// The parent directory of a display path (`C:\x\y.exe` -> `C:\x`, `C:\y.exe` -> `C:\`).
+pub fn parent_dir(display: &str) -> String {
+    match display.rfind(['\\', '/']) {
+        Some(2) if display.as_bytes().get(1) == Some(&b':') => display[..3].to_owned(),
+        Some(i) => display[..i].to_owned(),
+        None => display.to_owned(),
+    }
 }
 
 fn is_glob(s: &str) -> bool {
@@ -310,7 +316,8 @@ pub(crate) struct BuildCtx<'a> {
 /// Parses and resolves the bytes of a `policy.toml` (13.1–13.5, 13.9).
 pub(crate) fn build_policy(bytes: &[u8], ctx: &BuildCtx<'_>) -> Result<Policy, PolicyError> {
     let digest = sha256_hex(bytes);
-    let text = std::str::from_utf8(bytes).map_err(|e| PolicyError::Parse(format!("not UTF-8: {e}")))?;
+    let text =
+        std::str::from_utf8(bytes).map_err(|e| PolicyError::Parse(format!("not UTF-8: {e}")))?;
     let file: PolicyFile = toml::from_str(text).map_err(|e| PolicyError::Parse(e.to_string()))?;
     let mut warnings = Vec::new();
     validate_defaults(&file)?;
@@ -411,9 +418,8 @@ fn allow_glob(pattern: &str) -> Result<AllowEntry, String> {
             "exec_allowlist glob {pattern:?}: recursive globs (**) are not allowed (13.5)"
         ));
     }
-    let display = pathrules::syntactic_check(pattern).map_err(|e| {
-        format!("exec_allowlist glob {pattern:?}: {}", e.message)
-    })?;
+    let display = pathrules::syntactic_check(pattern)
+        .map_err(|e| format!("exec_allowlist glob {pattern:?}: {}", e.message))?;
     let matcher = GlobBuilder::new(&slashed(&display))
         .literal_separator(true)
         .case_insensitive(true)
@@ -462,7 +468,9 @@ fn build_rule(
     for p in &raw.pin {
         let lower = p.to_lowercase();
         if !crate::config::is_fingerprint(&lower) {
-            return Err(fail(format!("pin {p:?} is not a 64-character hex fingerprint")));
+            return Err(fail(format!(
+                "pin {p:?} is not a 64-character hex fingerprint"
+            )));
         }
         if !pin.contains(&lower) {
             pin.push(lower);
@@ -472,18 +480,22 @@ fn build_rule(
     let mut allowed_verbs = HashSet::new();
     for v in &raw.allowed_verbs {
         if !VERBS.contains(&v.as_str()) {
-            warnings.push(format!("{rule_tag}: allowed_verbs names unknown verb {v:?}"));
+            warnings.push(format!(
+                "{rule_tag}: allowed_verbs names unknown verb {v:?}"
+            ));
         }
         allowed_verbs.insert(v.clone());
     }
 
     let mut read_roots = Vec::new();
     for r in &raw.read_roots {
-        read_roots.push(resolve_root("read_roots entry", r, ctx, warnings, &rule_tag).map_err(fail)?);
+        read_roots
+            .push(resolve_root("read_roots entry", r, ctx, warnings, &rule_tag).map_err(fail)?);
     }
     let mut write_roots = Vec::new();
     for r in &raw.write_roots {
-        write_roots.push(resolve_root("write_roots entry", r, ctx, warnings, &rule_tag).map_err(fail)?);
+        write_roots
+            .push(resolve_root("write_roots entry", r, ctx, warnings, &rule_tag).map_err(fail)?);
     }
 
     let mut exec_allowlist = Vec::with_capacity(raw.exec_allowlist.len());
@@ -554,9 +566,9 @@ fn build_rule(
     match &raw.run_as_allowed {
         Some(list) => {
             for s in list {
-                let r: RunAs = s
-                    .parse()
-                    .map_err(|_| fail(format!("run_as_allowed entry {s:?} is not a run_as value")))?;
+                let r: RunAs = s.parse().map_err(|_| {
+                    fail(format!("run_as_allowed entry {s:?} is not a run_as value"))
+                })?;
                 if !run_as_allowed.contains(&r) {
                     run_as_allowed.push(r);
                 }
@@ -570,30 +582,62 @@ fn build_rule(
             "{rule_tag}: run_as \"service\" dropped because service.allow_service_run_as is false (13.3, 16.2)"
         ));
     }
+    let first_or_profile_default = |warnings: &mut Vec<String>| match run_as_allowed.first() {
+        Some(r) => r.clone(),
+        None => {
+            warnings.push(format!(
+                "{rule_tag}: run_as_allowed is empty; execute is impossible for this rule"
+            ));
+            default_run_as_set[0].clone()
+        }
+    };
     let default_run_as = match &raw.default_run_as {
         Some(s) => {
             let r: RunAs = s
                 .parse()
                 .map_err(|_| fail(format!("default_run_as {s:?} is not a run_as value")))?;
-            if !run_as_allowed.contains(&r) {
+            if r == RunAs::Service && !ctx.allow_service_run_as {
+                // Dropped above with its own warning; fall back like an omitted default.
+                first_or_profile_default(warnings)
+            } else if !run_as_allowed.contains(&r) {
                 return Err(fail(format!(
                     "default_run_as {s:?} is not in the effective run_as_allowed"
                 )));
+            } else {
+                r
             }
-            r
         }
-        None => match run_as_allowed.first() {
-            Some(r) => r.clone(),
-            None => {
-                warnings.push(format!(
-                    "{rule_tag}: run_as_allowed is empty; execute is impossible for this rule"
-                ));
-                default_run_as_set[0].clone()
-            }
-        },
+        None => first_or_profile_default(warnings),
     };
 
-    let limits = resolve_limits(&file.defaults.limits(), raw.limits.as_ref(), warnings, &rule_tag);
+    // 13.5 / 16.3 warnings that need Win32 knowledge, through the resolver's optional hooks.
+    for entry in &exec_allowlist {
+        let dir = match entry {
+            AllowEntry::Literal(s) => parent_dir(s),
+            AllowEntry::Glob(_, s) => glob_base_dir(s),
+        };
+        for who in ctx.resolver.writable_by(&dir, &run_as_allowed) {
+            warnings.push(format!(
+                "{rule_tag}: allowlisted directory {dir:?} is writable by run_as {who} (13.5)"
+            ));
+        }
+    }
+    for r in &run_as_allowed {
+        if let RunAs::User(name) = r {
+            if ctx.resolver.lacks_batch_logon_right(name) {
+                warnings.push(format!(
+                    "{rule_tag}: run_as user:{name} lacks SeBatchLogonRight; its logons will fail (16.3)"
+                ));
+            }
+        }
+    }
+
+    let limits = resolve_limits(
+        &file.defaults.limits(),
+        raw.limits.as_ref(),
+        warnings,
+        &rule_tag,
+    );
 
     let (redact, capture_output) = match &raw.audit {
         Some(a) => {
@@ -731,12 +775,16 @@ fn clamp<T: PartialOrd + Copy + std::fmt::Display>(
     rule_tag: &str,
 ) -> T {
     if value < min {
-        warnings.push(format!("{rule_tag}: limits.{key} = {value} raised to the minimum {min}"));
+        warnings.push(format!(
+            "{rule_tag}: limits.{key} = {value} raised to the minimum {min}"
+        ));
         return min;
     }
     if let Some(m) = max {
         if value > m {
-            warnings.push(format!("{rule_tag}: limits.{key} = {value} clamped to the maximum {m}"));
+            warnings.push(format!(
+                "{rule_tag}: limits.{key} = {value} clamped to the maximum {m}"
+            ));
             return m;
         }
     }
@@ -768,7 +816,14 @@ fn resolve_limits(
         rule_tag,
     );
     Limits {
-        cpu_percent: clamp("cpu_percent", pick!(cpu_percent), 1, Some(CPU_PERCENT_MAX), warnings, rule_tag),
+        cpu_percent: clamp(
+            "cpu_percent",
+            pick!(cpu_percent),
+            1,
+            Some(CPU_PERCENT_MAX),
+            warnings,
+            rule_tag,
+        ),
         process_memory_bytes: clamp(
             "process_memory_bytes",
             pick!(process_memory_bytes),
@@ -785,7 +840,14 @@ fn resolve_limits(
             warnings,
             rule_tag,
         ),
-        max_processes: clamp("max_processes", pick!(max_processes), 1, Some(MAX_PROCESSES_MAX), warnings, rule_tag),
+        max_processes: clamp(
+            "max_processes",
+            pick!(max_processes),
+            1,
+            Some(MAX_PROCESSES_MAX),
+            warnings,
+            rule_tag,
+        ),
         max_running_jobs: clamp(
             "max_running_jobs",
             pick!(max_running_jobs),
@@ -802,7 +864,14 @@ fn resolve_limits(
             warnings,
             rule_tag,
         ),
-        job_cpu_time_ms: clamp("job_cpu_time_ms", pick!(job_cpu_time_ms), CPU_TIME_MS_MIN, None, warnings, rule_tag),
+        job_cpu_time_ms: clamp(
+            "job_cpu_time_ms",
+            pick!(job_cpu_time_ms),
+            CPU_TIME_MS_MIN,
+            None,
+            warnings,
+            rule_tag,
+        ),
         exec_timeout_default_ms: clamp(
             "exec_timeout_default_ms",
             pick!(exec_timeout_default_ms),
@@ -812,7 +881,14 @@ fn resolve_limits(
             rule_tag,
         ),
         exec_timeout_max_ms,
-        session_max_ms: clamp("session_max_ms", pick!(session_max_ms), SESSION_MAX_MS_MIN, None, warnings, rule_tag),
+        session_max_ms: clamp(
+            "session_max_ms",
+            pick!(session_max_ms),
+            SESSION_MAX_MS_MIN,
+            None,
+            warnings,
+            rule_tag,
+        ),
         scratch_quota_bytes: pick!(scratch_quota_bytes),
         scratch_quota_mode: pick!(scratch_quota_mode),
         max_output_bytes: clamp(
@@ -824,14 +900,32 @@ fn resolve_limits(
             rule_tag,
         ),
         retention_bytes: pick!(retention_bytes),
-        max_inflight: clamp("max_inflight", pick!(max_inflight), 1, Some(MAX_INFLIGHT_MAX), warnings, rule_tag),
-        max_sessions: clamp("max_sessions", pick!(max_sessions), 1, Some(MAX_SESSIONS_MAX), warnings, rule_tag),
+        max_inflight: clamp(
+            "max_inflight",
+            pick!(max_inflight),
+            1,
+            Some(MAX_INFLIGHT_MAX),
+            warnings,
+            rule_tag,
+        ),
+        max_sessions: clamp(
+            "max_sessions",
+            pick!(max_sessions),
+            1,
+            Some(MAX_SESSIONS_MAX),
+            warnings,
+            rule_tag,
+        ),
     }
 }
 
 /// Intersects a rule with what the service profile can provide (13.3, 16.2): under `virtual`
 /// only `restricted` and `service` remain and elevation is never available.
-pub fn effective_rule(rule: &Arc<Rule>, policy_digest: &str, profile: ServiceProfile) -> EffectiveRule {
+pub fn effective_rule(
+    rule: &Arc<Rule>,
+    policy_digest: &str,
+    profile: ServiceProfile,
+) -> EffectiveRule {
     let run_as_allowed: Vec<RunAs> = match profile {
         ServiceProfile::System => rule.run_as_allowed.clone(),
         ServiceProfile::Virtual => rule
@@ -841,7 +935,10 @@ pub fn effective_rule(rule: &Arc<Rule>, policy_digest: &str, profile: ServicePro
             .cloned()
             .collect(),
     };
-    let elevation_allowed = rule.elevation_allowed && profile == ServiceProfile::System;
+    // 13.7: elevation needs the `system` profile and a `user:<name>` run-as to elevate.
+    let elevation_allowed = rule.elevation_allowed
+        && profile == ServiceProfile::System
+        && run_as_allowed.iter().any(|r| matches!(r, RunAs::User(_)));
     let default_run_as = if run_as_allowed.contains(&rule.default_run_as) {
         rule.default_run_as.clone()
     } else {

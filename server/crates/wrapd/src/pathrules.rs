@@ -14,6 +14,7 @@
 use std::path::PathBuf;
 
 use wrap_proto::envelope::{ErrorCode, ErrorObject};
+use wrap_proto::messages::RunAs;
 
 /// The `\\?\` prefix that disables Win32 path normalisation (13.4 step 7).
 pub const VERBATIM_PREFIX: &str = r"\\?\";
@@ -25,8 +26,8 @@ pub const VERBATIM_UNC_PREFIX: &str = r"\\?\UNC\";
 /// because Win32 treats `COM¹`–`COM³` and `LPT¹`–`LPT³` as devices too.
 pub const RESERVED_DEVICE_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
-    "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³", "CONIN$", "CONOUT$",
+    "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    "LPT9", "LPT¹", "LPT²", "LPT³", "CONIN$", "CONOUT$",
 ];
 
 /// A policy root in canonical form (13.4 step 5): `display` is the comparison form (no prefix,
@@ -185,7 +186,9 @@ pub fn validate_final_component(name: &str) -> Result<(), ErrorObject> {
         .chars()
         .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
     {
-        return Err(bad_request("file name contains a character Win32 does not allow"));
+        return Err(bad_request(
+            "file name contains a character Win32 does not allow",
+        ));
     }
     if is_reserved_device_name(name) {
         return Err(bad_request("file name is a reserved device name"));
@@ -242,9 +245,25 @@ pub fn strip_verbatim(s: &str) -> String {
 /// canonicalised the same way at policy load"). Injected so that `policy` has no Win32
 /// dependency: on Windows the app supplies an implementation over `win::paths` (13.4 steps 2–3
 /// on the root itself); tests and non-Windows hosts supply the [`LexicalResolver`].
+///
+/// The two provided methods are optional load-time warning hooks (13.5, 16.3) that need Win32
+/// (ACL evaluation, LSA account rights); the defaults know nothing and produce no warning, so a
+/// passthrough implementation only has to provide [`RootResolver::resolve`].
 pub trait RootResolver: Send + Sync {
     /// Canonicalises `root`; the error string is reported in the `policy_load` record.
     fn resolve(&self, root: &str) -> Result<CanonicalRoot, String>;
+
+    /// 13.5 warning hook: the members of `run_as` that can write into the allowlisted directory
+    /// `dir` (canonical display form). Each one returned becomes a `policy_load` warning.
+    fn writable_by(&self, _dir: &str, _run_as: &[RunAs]) -> Vec<RunAs> {
+        Vec::new()
+    }
+
+    /// 16.3 warning hook: `true` when the local account `user` (the `<name>` of a
+    /// `user:<name>` run-as) is known to lack `SeBatchLogonRight`.
+    fn lacks_batch_logon_right(&self, _user: &str) -> bool {
+        false
+    }
 }
 
 /// Passthrough resolver: the lexical normalisation of 13.4 step 1 only (no kernel final path).
@@ -346,14 +365,51 @@ mod tests {
 
     #[test]
     fn final_component_rules() {
-        for ok in ["x.txt", "build.log", "a b", "nul_x", "com10", "console.txt", "lpt0", ".hidden"] {
+        for ok in [
+            "x.txt",
+            "build.log",
+            "a b",
+            "nul_x",
+            "com10",
+            "console.txt",
+            "lpt0",
+            ".hidden",
+        ] {
             assert!(validate_final_component(ok).is_ok(), "{ok:?}");
         }
         for bad in [
-            "", ".", "..", "a\\b", "a/b", "a:b", "x.", "x ", "x. ", "CON", "con", "NUL.txt",
-            "nul.tar.gz", "COM1", "com9.log", "LPT1", "lpt9.x", "CONIN$", "conout$", "AUX",
-            "prn", "NUL .txt", "COM¹", "con.sole.txt", "a<b", "a>b", "a\"b", "a|b", "a?b",
-            "a*b", "a\tb", "a\0b",
+            "",
+            ".",
+            "..",
+            "a\\b",
+            "a/b",
+            "a:b",
+            "x.",
+            "x ",
+            "x. ",
+            "CON",
+            "con",
+            "NUL.txt",
+            "nul.tar.gz",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt9.x",
+            "CONIN$",
+            "conout$",
+            "AUX",
+            "prn",
+            "NUL .txt",
+            "COM¹",
+            "con.sole.txt",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "a\tb",
+            "a\0b",
         ] {
             let err = validate_final_component(bad).unwrap_err();
             assert_eq!(err.code, ErrorCode::BadRequest, "{bad:?}");
@@ -372,17 +428,32 @@ mod tests {
             split_target(r"C:\x.txt").unwrap(),
             (r"C:\".to_owned(), "x.txt".to_owned())
         );
-        assert_eq!(split_target(r"C:\").unwrap_err().code, ErrorCode::BadRequest);
-        assert_eq!(split_target(r"C:\ci\NUL").unwrap_err().code, ErrorCode::BadRequest);
-        assert_eq!(split_target(r"C:\ci\x.").unwrap_err().code, ErrorCode::BadRequest);
-        assert_eq!(split_target("no-separator").unwrap_err().code, ErrorCode::BadRequest);
+        assert_eq!(
+            split_target(r"C:\").unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            split_target(r"C:\ci\NUL").unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            split_target(r"C:\ci\x.").unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            split_target("no-separator").unwrap_err().code,
+            ErrorCode::BadRequest
+        );
     }
 
     #[test]
     fn verbatim_round_trip() {
         assert_eq!(to_verbatim(r"C:\ci"), PathBuf::from(r"\\?\C:\ci"));
         assert_eq!(to_verbatim(r"\\?\C:\ci"), PathBuf::from(r"\\?\C:\ci"));
-        assert_eq!(to_verbatim(r"\\srv\share\x"), PathBuf::from(r"\\?\UNC\srv\share\x"));
+        assert_eq!(
+            to_verbatim(r"\\srv\share\x"),
+            PathBuf::from(r"\\?\UNC\srv\share\x")
+        );
         assert_eq!(strip_verbatim(r"\\?\C:\ci"), r"C:\ci");
         assert_eq!(strip_verbatim(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
         assert_eq!(strip_verbatim(r"C:\ci"), r"C:\ci");
