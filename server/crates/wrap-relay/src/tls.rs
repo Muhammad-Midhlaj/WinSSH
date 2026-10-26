@@ -400,9 +400,11 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 /// The protocol versions for a `min_version` (5.11).
 pub fn protocol_versions(min: TlsVersion) -> &'static [&'static rustls::SupportedProtocolVersion] {
+    static TLS12_UP: [&rustls::SupportedProtocolVersion; 2] = [&rustls::version::TLS13, &rustls::version::TLS12];
+    static TLS13_ONLY: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
     match min {
-        TlsVersion::V1_2 => &[&rustls::version::TLS13, &rustls::version::TLS12],
-        TlsVersion::V1_3 => &[&rustls::version::TLS13],
+        TlsVersion::V1_2 => &TLS12_UP,
+        TlsVersion::V1_3 => &TLS13_ONLY,
     }
 }
 
@@ -607,11 +609,9 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join("pki")
-            .join(name)
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pki");
+        assert!(dir.join("root.crt").exists(), "the relay fixture PKI is missing (it is git-ignored: *.crt/*.key); generate it with `cargo test -p wrapd -- --ignored regenerate_relay_fixture_pki`");
+        dir.join(name)
     }
 
     fn section() -> TlsSection {
