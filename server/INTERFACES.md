@@ -194,6 +194,21 @@ pub enum Record { ServiceStart(ServiceStart), ServiceStop(ServiceStop), UncleanS
 pub fn redact_args(patterns: &[regex::Regex], args: &[String]) -> Vec<String>;         // "[redacted:sha256:<hex>]"
 pub fn verify(dir: &Path) -> Result<VerifyReport, AuditError>;                       // 15.9, used by `wrapd verify-audit`
 pub struct CaptureWriter;  // audit\capture files for capture_output (15.9); AuditLog::capture_writer(day, req_id) -> CaptureWriter
+// CHANGES / ADDITIONS by the data owner:
+// - `AuditCfg { seal_interval_ms, rotate_bytes, retention_days }` is defined in `audit` (impl Default from table 18) because
+//   `config` is still a stub; `config::AuditCfg` should be `pub use crate::audit::AuditCfg` (or carry the same fields).
+// - `Record` has an extra variant `Seal(Seal)` (to_map of all 17 types); `AuditLog::append(Record::Seal(_))` is refused
+//   (`AuditError::SealViaAppend`): seals come only from `seal()`. `append` returns 0 for a buffered `AuthFail`.
+// - `pub enum Level { Information, Warning, Error }`, `pub mod event_ids` (16.12 ids), `pub fn day_of(ts_ms) -> String` (YYYYMMDD UTC),
+//   `RECORD_TYPES`, field enums (HostMode, StopReason, LoadTrigger, CrlClass, AuthFailReason, CloseReason, RotateReason, TamperAction)
+//   and sub-objects (TlsInfo, Reconciled, PayloadSummary, RequestArgs, ResultStatus, ExitSummary, OutputDigest). `ResultRec.peer`
+//   and the execute-only members are omitted when `None` (the 15.6 `result` example has no `peer`).
+// - `AuditLog::{append_at, seal_at, flush_at}(…, ts)`, `tick(now)` (auth_fail flush; driven by `start_sealer`, which also
+//   flushes auth_fail every AUTH_FAIL_FLUSH_MS), `dir()`, `host_uri()`.
+// - `AuditLog::capture_writer(day: &str, req_id: RequestId, max_output_bytes: u64) -> Result<CaptureWriter, AuditError>`
+//   (extra cap argument); `CaptureWriter` implements `output::ByteSink` (plug into `JobOutput::add_sink`) and has `capture_paths()`.
+// - `VerifyReport { files, records, first_seq, last_seq, last_hash, seals, last_seal_seq, unclean_starts, ends_clean, bad_lines }`.
+//   Event Log / relay countersign cross-checks need external inputs and are left to the `verify-audit` caller.
 ```
 
 ## `output`
