@@ -1,0 +1,12 @@
+# Linux build image for the WRAP workspace: native Linux builds of wrap-proto and wrap-relay, and
+# cross builds / type-checks of wrapd for x86_64-pc-windows-gnu (MinGW). Used by scripts/cargo-linux.sh
+# when WRAP_RUST_IMAGE=wrap-xbuild. The MSVC build of the shipped wrapd.exe still happens on Windows.
+FROM rust:1-bookworm
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 cmake nasm ninja-build \
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup target add x86_64-pc-windows-gnu
+ENV CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+    CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
+    CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++ \
+    AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar

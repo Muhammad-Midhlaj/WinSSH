@@ -1,5 +1,6 @@
 # Rust
 server/target/
+server/target-linux/
 **/*.rs.bk
 
 # Certificates and keys (never commit)

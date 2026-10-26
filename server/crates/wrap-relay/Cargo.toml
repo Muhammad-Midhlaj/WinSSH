@@ -1,0 +1,45 @@
+[package]
+name = "wrap-relay"
+description = "WRAP relay: pairs outbound host and agent connections and splices them (PROTOCOL.md section 14)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wrap-relay"
+path = "src/main.rs"
+
+[dependencies]
+wrap-proto.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-pemfile.workspace = true
+rustls-webpki.workspace = true
+x509-parser.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+rand.workspace = true
+bytes.workspace = true
+arc-swap.workspace = true
+parking_lot.workspace = true
+globset.workspace = true
+notify.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+time.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3"

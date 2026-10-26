@@ -1,0 +1,22 @@
+[package]
+name = "wrap-proto"
+description = "WRAP v1 protocol library: framing, envelope, ids, canonical JSON, argument digest, audit hash chain, typed messages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+bytes.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+
+[lints]
+workspace = true
