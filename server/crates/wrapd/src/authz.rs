@@ -396,11 +396,16 @@ mod tests {
         assert_eq!(r.path.final_component.as_deref(), Some("new.txt"));
         assert!(r.path.display.ends_with(r"\sub\new.txt"));
         assert!(r.handle.is_some(), "the parent directory handle");
-        for bad in ["con", "x.", "x ", "COM1.txt", "a:b"] {
+        for bad in ["con", "x.", "x ", "COM1.txt"] {
             let req = format!(r"{}\sub\{bad}", d.display());
             let e = run(canonicalize(&req, PathUse::WriteFileTarget, roots, Arc::clone(&token))).unwrap_err();
             assert_eq!(e.code, ErrorCode::BadRequest, "{bad}");
         }
+        // A colon after the drive letter is an alternate-data-stream marker: 13.4 step 1 rejects
+        // the whole request string with path_denied before any final-component rule runs.
+        let req = format!(r"{}\sub\a:b", d.display());
+        let e = run(canonicalize(&req, PathUse::WriteFileTarget, roots, Arc::clone(&token))).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PathDenied, "a:b");
         let req = format!(r"{}\nosuchdir\new.txt", d.display());
         let e = run(canonicalize(&req, PathUse::WriteFileTarget, roots, Arc::clone(&token))).unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);

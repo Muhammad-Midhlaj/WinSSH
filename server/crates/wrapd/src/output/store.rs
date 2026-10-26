@@ -329,7 +329,9 @@ impl RetentionStore {
                 continue;
             }
             let Ok(id) = stem.parse::<RequestId>() else { continue };
-            let Ok(meta) = entry.metadata() else { continue };
+            // Query the file itself: on Windows `DirEntry::metadata` returns the size cached in the
+            // directory entry, which NTFS updates lazily while a running job's capture is open.
+            let Ok(meta) = std::fs::metadata(entry.path()) else { continue };
             let job = by_id.entry(id).or_insert(JobOnDisk {
                 id,
                 bytes: 0,

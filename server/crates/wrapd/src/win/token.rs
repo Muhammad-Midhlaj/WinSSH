@@ -23,7 +23,7 @@ use windows::Win32::Security::{
     AllocateLocallyUniqueId, CheckTokenMembership, CreateRestrictedToken, DISABLE_MAX_PRIVILEGE,
     DuplicateTokenEx, GetTokenInformation, LUA_TOKEN, LogonUserW, LOGON32_LOGON_BATCH,
     LOGON32_PROVIDER_DEFAULT, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_GROUPS,
     TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_SOURCE,
     TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenElevationType, TokenElevationTypeFull,
@@ -166,8 +166,12 @@ impl Token {
     /// Returns an error if `OpenProcessToken` fails.
     pub fn current_process() -> io::Result<Token> {
         let mut handle = HANDLE::default();
+        // TOKEN_ASSIGN_PRIMARY: `CreateProcessAsUserW` requires QUERY, DUPLICATE and ASSIGN_PRIMARY
+        // on its token, and the service's own token is passed to it for `run_as:"service"` and as
+        // the source of the `virtual` profile's restricted token (16.2, 16.3).
         let access = TOKEN_QUERY
             | TOKEN_DUPLICATE
+            | TOKEN_ASSIGN_PRIMARY
             | TOKEN_ADJUST_PRIVILEGES
             | TOKEN_ADJUST_DEFAULT;
         // SAFETY: `GetCurrentProcess` is a pseudo-handle; `handle` is a valid out-pointer.

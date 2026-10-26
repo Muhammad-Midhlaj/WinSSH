@@ -631,7 +631,9 @@ mod tests {
 
         let f = create_file(
             &d.join("sub\\f.bin"),
-            GENERIC_READ.0 | DELETE.0,
+            // GENERIC_WRITE: FlushFileBuffers below needs write access (the real commit path,
+            // 9.6, holds its temporary file open read/write/delete).
+            GENERIC_READ.0 | windows::Win32::Foundation::GENERIC_WRITE.0 | DELETE.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS,

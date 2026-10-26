@@ -88,7 +88,10 @@ const MAX_HANDLE_VALUE: usize = 1 << 24;
 pub fn run(ctx: &RunContext) -> Vec<Result> {
     let dev = ctx.mode == RunMode::Dev;
     vec![
-        Result::new("handle_inheritance", check_handle_inheritance(), true),
+        // Not fatal in --dev: a developer or test process inherits handles from its parent, and
+        // concurrent tests create inheritable child pipe ends while the walk runs (16.5 applies
+        // to the service, which starts from the SCM with nothing inherited).
+        Result::new("handle_inheritance", check_handle_inheritance(), !dev),
         Result::new("service_sid", check_service_sid(ctx), !dev),
         Result::new("audit_flush", check_append_flush(&probe_dir(&ctx.data_dir)), true),
         Result::new("job_nesting", check_job_nesting(), false),

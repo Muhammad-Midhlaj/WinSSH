@@ -54,9 +54,19 @@ async fn hello_execute_retry_write_read_goodbye() {
     let again = c.response(id).await;
     assert_eq!(again.body["state"], json!("completed"));
     assert_eq!(again.body["exit"], exit);
+    // This connection's cursor for the job is already at stdout seq 1, so the retry is attached
+    // after it (11.3, 9.2, Appendix B phase 5): no output is replayed, only `exit` is re-emitted.
     let (out2, _, exit2) = c.collect_job(id).await;
-    assert_eq!(out2, b"hello\r\n");
+    assert!(out2.is_empty(), "no replay on the same connection: {out2:?}");
     assert_eq!(exit2, exit);
+    // From the beginning on request: stream_output with cursor 0 replays the retained output.
+    let sid = c.request("stream_output", json!({"job_id": id, "stdout_seq": 0, "stderr_seq": 0}), &[]).await;
+    let so = c.response(sid).await;
+    assert_eq!(so.body["state"], json!("completed"));
+    assert_eq!(so.body["gap"], json!(false));
+    let (out3, _, exit3) = c.collect_job(id).await;
+    assert_eq!(out3, b"hello\r\n");
+    assert_eq!(exit3, exit);
 
     // Test 5: same id, different body.
     c.request_with_id(

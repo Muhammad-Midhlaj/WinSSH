@@ -538,13 +538,15 @@ agents_ca = "pki/agents-ca.crt"
 
     #[test]
     fn tls_1_3_floor_and_crls_round_trip() {
+        // An absolute path on the platform the test runs on (a Unix-style path is relative on Windows).
+        let abs = if cfg!(windows) { r"C:\abs\agents.crl" } else { "/abs/agents.crl" };
         let cfg = parse(&format!(
-            "{MINIMAL}\nhosts_crl = \"pki/hosts.crl\"\nagents_crl = \"/abs/agents.crl\"\nmin_version = \"1.3\"\n[relay]\npairing_acl = \"acl.toml\"\n"
+            "{MINIMAL}\nhosts_crl = \"pki/hosts.crl\"\nagents_crl = '{abs}'\nmin_version = \"1.3\"\n[relay]\npairing_acl = \"acl.toml\"\n"
         ))
         .unwrap();
         assert_eq!(cfg.tls.min_version, TlsVersion::V1_3);
         assert_eq!(cfg.tls.hosts_crl, Some(default_data_dir().join("pki/hosts.crl")));
-        assert_eq!(cfg.tls.agents_crl, Some(PathBuf::from("/abs/agents.crl")));
+        assert_eq!(cfg.tls.agents_crl, Some(PathBuf::from(abs)));
         assert_eq!(cfg.relay.pairing_acl, Some(default_data_dir().join("acl.toml")));
         // Serialising and re-parsing yields the same config.
         let text = toml::to_string(&cfg).unwrap();

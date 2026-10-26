@@ -44,7 +44,7 @@ use windows::Win32::System::Threading::{
     RegisterWaitForSingleObject, ResumeThread, TerminateProcess, UnregisterWaitEx, UpdateProcThreadAttribute,
     WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_ACCESS_RIGHTS,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     PROCESS_TERMINATE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
     PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, STARTF_USESTDHANDLES, STARTUPINFOEXW, WT_EXECUTEONLYONCE,
 };
@@ -622,7 +622,9 @@ pub fn user_of(process: HANDLE) -> io::Result<String> {
 /// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION [| PROCESS_TERMINATE])`, non-inheritable
 /// (9.7 enumeration, 9.8 the single handle used for guard check and kill).
 pub fn open_limited(pid: u32, terminate: bool) -> io::Result<OwnedHandle> {
-    let mut access: PROCESS_ACCESS_RIGHTS = PROCESS_QUERY_LIMITED_INFORMATION;
+    // SYNCHRONIZE: `exit_code` confirms STILL_ACTIVE with a zero-timeout wait (kill_process
+    // reports `already_exited` from it, 9.8).
+    let mut access: PROCESS_ACCESS_RIGHTS = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
     if terminate {
         access |= PROCESS_TERMINATE;
     }
@@ -876,7 +878,10 @@ mod tests {
         rt.block_on(wait(&child.process));
         assert_eq!(exit_code(child.process.as_win32()).unwrap(), Some(7));
         assert!(creation_time(child.process.as_win32()).unwrap() > 0);
-        assert!(image_path(child.process.as_win32()).unwrap().to_ascii_lowercase().ends_with("cmd.exe"));
+        // QueryFullProcessImageNameW fails with ERROR_GEN_FAILURE (31) once a process has exited,
+        // so the image path is checked on a live process: this test's own.
+        let me = open_limited(std::process::id(), false).unwrap();
+        assert!(image_path(me.as_win32()).unwrap().to_ascii_lowercase().ends_with(".exe"));
         assert!(user_of(child.process.as_win32()).unwrap().contains('\\'));
     }
 
