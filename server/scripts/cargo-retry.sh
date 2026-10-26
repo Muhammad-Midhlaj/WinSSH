@@ -22,7 +22,7 @@ for ((i = 1; i <= max; i++)); do
                        grep -oE 'could not execute process `[^`]+`' <<<"$out" | sed -E 's/could not execute process `([^`]+)`.*/\1/' | sort -u)
   if [ ${#paths[@]} -eq 0 ]; then printf '%s\n' "$out"; echo "[cargo-retry] blocked but no artifact path found"; exit $rc; fi
   for p in "${paths[@]}"; do
-    q=$(sed -E 's#\#/#g' <<<"$p")
+    q="${p//\\//}"
     for f in "$q" "$q.exe"; do
       if [ -f "$f" ]; then rm -f "$f"; echo "[cargo-retry $i] re-linking $(basename "$(dirname "$f")")/$(basename "$f")"; fi
     done
