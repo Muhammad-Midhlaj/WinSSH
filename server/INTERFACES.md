@@ -141,13 +141,14 @@ pub struct WinRootResolver { pub token: Arc<win::token::Token> }   impl pathrule
 ```rust
 pub struct Ledger { /* redb::Database */ }
 pub enum State { Received, Running, Completed, Failed, Unknown }
-pub struct ChunkInfo { pub write_id: RequestId, pub offset: u64, pub length: u64, pub sha256: String, pub temp_path: Option<String> }
+pub struct ChunkInfo { pub write_id: RequestId, pub offset: u64, pub length: u64, pub sha256: String, pub temp_path: Option<String>,
+    pub is_final: bool /* serde default false; CHANGED (data owner): a `received` final chunk is left `received` by a discard (its commit may have happened), so a retry is unknown_outcome, never a second append */ }
 pub struct Entry { pub principal: WrapUri, pub id: RequestId, pub state: State, pub op: String, pub arg_digest: String,
     pub received_at: i64, pub completed_at: Option<i64>, pub result: Option<StoredResult>, pub sid: Sid, pub conn_id: String,
     pub chunk: Option<ChunkInfo>, pub pid: Option<u32> }
 pub struct StoredResult { pub ok: bool, pub body: serde_json::Value, pub err: Option<ErrorObject> }  // execute: body holds the ExitInfo as "exit"
 pub enum Admission { Fresh, Retry(Entry), Conflict, TooOld, InFuture }
-pub struct LedgerCfg { pub ttl_ms: u64, pub skew_allowance_ms: u64 }
+pub struct LedgerCfg { pub ttl_ms: u64, pub skew_allowance_ms: u64, pub output_retention_ms: u64 }   // CHANGED: + output_retention_ms (11.7 GC horizon); impl Default = table 18
 impl Ledger {
     pub fn open(dir: &Path) -> Result<Ledger, LedgerError>;
     pub fn admit(&self, p: &WrapUri, id: RequestId, op: &str, digest: &str, sid: Sid, conn_id: &str, now: i64, cfg: &LedgerCfg)
@@ -161,9 +162,11 @@ impl Ledger {
     pub fn commit_transfer(&self, p: &WrapUri, write_id: RequestId) -> Result<(), LedgerError>;
     pub fn discard_transfer(&self, p: &WrapUri, write_id: RequestId) -> Result<Vec<String> /* temp paths */, LedgerError>; // 9.6: non-committed chunk entries -> Failed(not_found)
     pub fn transfers_of_session(&self, sid: Sid) -> Result<Vec<(WrapUri, RequestId)>, LedgerError>;
-    pub fn gc(&self, now: i64, cfg: &LedgerCfg) -> Result<GcReport { expired: Vec<(Sid, RequestId)> }, LedgerError>;   // 10.6
-    pub fn reconcile_on_start(&self, clean_stop: bool, now: i64) -> Result<ReconcileReport { running: u32, received: u32, write_ids: u32, temp_paths: Vec<String> }, LedgerError>; // 10.7
+    pub fn gc(&self, now: i64, cfg: &LedgerCfg) -> Result<GcReport { expired: Vec<(Sid, RequestId)>, entries_removed: u64, transfers_removed: u64 }, LedgerError>;   // 10.6; `expired` also lists completed executes past output_retention_ms (evict is idempotent)
+    pub fn reconcile_on_start(&self, clean_stop: bool, now: i64, retention: &RetentionStore) -> Result<ReconcileReport { running: u32, received: u32, write_ids: u32, temp_paths: Vec<String> }, LedgerError>; // 10.7. CHANGED: + `retention`, because 11.7 requires the reconciled exit object's hashes/counts/truncated/last seqs to be recomputed over the retained files (RetentionStore::summary_from_files). Transfers are discarded first, so `received` counts entries left `received` afterwards.
     pub fn set_clean_stop(&self, clean: bool) -> Result<(), LedgerError>;   // meta table; read by reconcile_on_start via AuditLog::open's prev_shutdown as well
+    pub fn chunks_of_transfer(&self, p: &WrapUri, write_id: RequestId) -> Result<Vec<ChunkInfo>, LedgerError>;   // ADDED: accepted chunks by offset, for the 9.6 duplicate-chunk check
+    pub fn clean_stop(&self) -> Result<Option<bool>, LedgerError>;   // ADDED: last value of set_clean_stop
 }
 ```
 
@@ -191,6 +194,21 @@ pub enum Record { ServiceStart(ServiceStart), ServiceStop(ServiceStop), UncleanS
 pub fn redact_args(patterns: &[regex::Regex], args: &[String]) -> Vec<String>;         // "[redacted:sha256:<hex>]"
 pub fn verify(dir: &Path) -> Result<VerifyReport, AuditError>;                       // 15.9, used by `wrapd verify-audit`
 pub struct CaptureWriter;  // audit\capture files for capture_output (15.9); AuditLog::capture_writer(day, req_id) -> CaptureWriter
+// CHANGES / ADDITIONS by the data owner:
+// - `AuditCfg { seal_interval_ms, rotate_bytes, retention_days }` is defined in `audit` (impl Default from table 18) because
+//   `config` is still a stub; `config::AuditCfg` should be `pub use crate::audit::AuditCfg` (or carry the same fields).
+// - `Record` has an extra variant `Seal(Seal)` (to_map of all 17 types); `AuditLog::append(Record::Seal(_))` is refused
+//   (`AuditError::SealViaAppend`): seals come only from `seal()`. `append` returns 0 for a buffered `AuthFail`.
+// - `pub enum Level { Information, Warning, Error }`, `pub mod event_ids` (16.12 ids), `pub fn day_of(ts_ms) -> String` (YYYYMMDD UTC),
+//   `RECORD_TYPES`, field enums (HostMode, StopReason, LoadTrigger, CrlClass, AuthFailReason, CloseReason, RotateReason, TamperAction)
+//   and sub-objects (TlsInfo, Reconciled, PayloadSummary, RequestArgs, ResultStatus, ExitSummary, OutputDigest). `ResultRec.peer`
+//   and the execute-only members are omitted when `None` (the 15.6 `result` example has no `peer`).
+// - `AuditLog::{append_at, seal_at, flush_at}(…, ts)`, `tick(now)` (auth_fail flush; driven by `start_sealer`, which also
+//   flushes auth_fail every AUTH_FAIL_FLUSH_MS), `dir()`, `host_uri()`.
+// - `AuditLog::capture_writer(day: &str, req_id: RequestId, max_output_bytes: u64) -> Result<CaptureWriter, AuditError>`
+//   (extra cap argument); `CaptureWriter` implements `output::ByteSink` (plug into `JobOutput::add_sink`) and has `capture_paths()`.
+// - `VerifyReport { files, records, first_seq, last_seq, last_hash, seals, last_seal_seq, unclean_starts, ends_clean, bad_lines }`.
+//   Event Log / relay countersign cross-checks need external inputs and are left to the `verify-audit` caller.
 ```
 
 ## `output`
@@ -221,6 +239,11 @@ impl RetentionStore {
     pub fn enforce_session_cap(&self, sid: Sid, cap: u64) -> Vec<RequestId>;   // evicts oldest completed first (12.7)
     pub fn summary_from_files(&self, sid: Sid, job_id: RequestId) -> Result<OutputSummary, OutputError>;  // for reconciled jobs (11.7)
 }
+// ADDED by the data owner (no signature above changed):
+pub type Cursor = u64;   pub const EMPTY_SHA256: &str;   pub fn gap(cursor: u64, available: Available) -> bool;   // 9.3 formula
+pub trait ByteSink: Send { fn write(&mut self, ch: Channel, bytes: &[u8]); }   // receives exactly the retained bytes; JobOutput::add_sink(Box<dyn ByteSink>) — the hook for audit::CaptureWriter (15.9)
+// JobOutput::subscribe/available: ring while the channel is open; after EOF the retention files merged with the ring (11.7).
+// RetentionStore::job_paths(sid, job_id) -> JobPaths { stdout, stderr, idx }; RetentionStore::is_running(sid, job_id) -> bool; OutputCfg::defaults(codepage).
 ```
 
 ## `scratch`
