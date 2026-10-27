@@ -5,8 +5,9 @@
 //! `PROC_THREAD_ATTRIBUTE_JOB_LIST` (`[session_job, execute_job]`, parent first, 12.3),
 //! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (exactly the three child pipe ends, 16.5) and
 //! `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` (`IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON`, 9.2), the
-//! flags of 16.7, `lpApplicationName` / `lpCurrentDirectory` in `\\?\` form and the plain
-//! canonical path as `argv[0]` (13.4 step 7, 16.8). When the job-list attribute is unavailable
+//! flags of 16.7, `lpApplicationName` / `lpCurrentDirectory` as the plain canonical path where
+//! that names exactly the checked file and otherwise in `\\?\` form ([`application_name_form`],
+//! [`current_directory_form`]), and the plain canonical path as `argv[0]` (13.4 step 7, 16.8). When the job-list attribute is unavailable
 //! the fallback of 12.3 is used: `CREATE_SUSPENDED`, `AssignProcessToJobObject` session then
 //! execute, `ResumeThread`.
 //!
@@ -17,7 +18,7 @@ use std::ffi::{c_void, OsStr};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -447,6 +448,66 @@ pub fn build_command_line(program_display: &str, args: &[String]) -> String {
     out
 }
 
+/// Longest current directory a process can have without the long-path opt-in: `MAX_PATH` less
+/// the terminating NUL and the trailing backslash `SetCurrentDirectoryW` appends.
+const MAX_CURRENT_DIRECTORY: usize = 258;
+
+/// `lpCurrentDirectory` for a canonical directory (13.4 step 7): the plain canonical path when
+/// the child can use it as its current directory and Win32 normalisation would leave it exactly
+/// as it is, else the `\\?\` form. The child sees this string as its own current directory, and
+/// `cmd.exe` (like other programs) refuses a `\\?\` one as a UNC path; the plain form names the
+/// same directory only when no component has a trailing dot or space, none is `.`/`..` or a DOS
+/// device name, and it is short enough, which is what is checked.
+pub fn current_directory_form(display: &str, verbatim: &Path) -> PathBuf {
+    if plain_path_is_exact(display) && display.encode_utf16().count() <= MAX_CURRENT_DIRECTORY {
+        PathBuf::from(display)
+    } else {
+        verbatim.to_path_buf()
+    }
+}
+
+/// Longest image path a process without the long-path opt-in can use: `MAX_PATH` less the NUL.
+const MAX_PLAIN_IMAGE_PATH: usize = 259;
+
+/// `lpApplicationName` for a canonical image path (13.4 step 7), by the rule of
+/// [`current_directory_form`]: the child sees this string as its own image path
+/// (`GetModuleFileName`), and .NET Framework, which derives `<image>.config` from it, cannot
+/// start from a `\\?\` one (Windows PowerShell 5.1 then fails with "The type initializer for
+/// 'System.Net.ServicePointManager' threw an exception").
+pub fn application_name_form(display: &str, verbatim: &Path) -> PathBuf {
+    if plain_path_is_exact(display) && display.encode_utf16().count() <= MAX_PLAIN_IMAGE_PATH {
+        PathBuf::from(display)
+    } else {
+        verbatim.to_path_buf()
+    }
+}
+
+/// Whether Win32 path normalisation leaves `display` (a drive-letter absolute path) unchanged.
+fn plain_path_is_exact(display: &str) -> bool {
+    let b = display.as_bytes();
+    if b.len() < 3
+        || !b[0].is_ascii_alphabetic()
+        || b[1] != b':'
+        || b[2] != b'\\'
+        || display.contains('/')
+    {
+        return false;
+    }
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    display[3..].split('\\').filter(|c| !c.is_empty()).all(|c| {
+        let stem = c
+            .split('.')
+            .next()
+            .unwrap_or(c)
+            .trim_end()
+            .to_ascii_uppercase();
+        let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit();
+        !c.ends_with('.') && !c.ends_with(' ') && !DEVICES.contains(&stem.as_str()) && !numbered
+    })
+}
+
 /// `lpCommandLine` with `raw_cmdline` (9.2): `quote(program)` + space + the raw string verbatim.
 pub fn build_raw_command_line(program_display: &str, raw_cmdline: &str) -> String {
     let mut out = String::with_capacity(program_display.len() + 3 + raw_cmdline.len());
@@ -865,6 +926,51 @@ fn to_io(e: windows::core::Error) -> io::Error {
         io::Error::from_raw_os_error((hr & 0xFFFF) as i32)
     } else {
         io::Error::other(e)
+    }
+}
+
+#[cfg(test)]
+mod cwd_tests {
+    use super::*;
+
+    #[test]
+    fn plain_current_directory_only_when_normalisation_is_exact() {
+        let v = |s: &str| PathBuf::from(format!(r"\\?\{s}"));
+        let plain = r"C:\ProgramData\WRAP\sessions\26b7\scratch";
+        assert_eq!(
+            current_directory_form(plain, &v(plain)),
+            PathBuf::from(plain)
+        );
+        assert_eq!(
+            current_directory_form(r"C:\", &v(r"C:\")),
+            PathBuf::from(r"C:\")
+        );
+        for odd in [
+            r"C:\data\trailing.",
+            r"C:\data\trailing ",
+            r"C:\data\NUL",
+            r"C:\data\com1.txt",
+            r"C:\data\CONOUT$",
+            r"\\server\share\dir",
+        ] {
+            assert_eq!(current_directory_form(odd, &v(odd)), v(odd), "{odd}");
+        }
+        let long = format!(r"C:\{}", "d".repeat(300));
+        assert_eq!(current_directory_form(&long, &v(&long)), v(&long));
+        // COM10 and CONSOLE are ordinary names.
+        let fine = r"C:\data\COM10\CONSOLE";
+        assert_eq!(current_directory_form(fine, &v(fine)), PathBuf::from(fine));
+    }
+
+    #[test]
+    fn plain_image_path_only_when_normalisation_is_exact() {
+        let v = |s: &str| PathBuf::from(format!(r"\\?\{s}"));
+        let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        assert_eq!(application_name_form(ps, &v(ps)), PathBuf::from(ps));
+        let odd = r"C:\tools\trailing.\run.exe";
+        assert_eq!(application_name_form(odd, &v(odd)), v(odd));
+        let long = format!(r"C:\{}\run.exe", "d".repeat(260));
+        assert_eq!(application_name_form(&long, &v(&long)), v(&long));
     }
 }
 

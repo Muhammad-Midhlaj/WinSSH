@@ -40,6 +40,15 @@ RUN curl -fSL --output C:\rustup-init.exe https://static.rust-lang.org/rustup/di
 
 RUN setx /M PATH "%PATH%;C:\rust\cargo\bin;C:\tools\nasm"
 
+# PowerShell 7 (LTS) next to the built-in Windows PowerShell 5.1: the WrapClient tests run on both
+# (PROTOCOL.md 1, 17).
+ARG PWSH_VERSION=7.4.6
+RUN curl -fSL --output C:\pwsh.zip https://github.com/PowerShell/PowerShell/releases/download/v%PWSH_VERSION%/PowerShell-%PWSH_VERSION%-win-x64.zip `
+ && mkdir C:\tools\pwsh `
+ && tar -xf C:\pwsh.zip -C C:\tools\pwsh `
+ && del /q C:\pwsh.zip `
+ && C:\tools\pwsh\pwsh.exe -NoLogo -NoProfile -Command "$PSVersionTable.PSVersion.ToString()"
+
 ENV CARGO_TERM_COLOR=never `
     CARGO_TARGET_DIR=C:\target
 WORKDIR C:\src\server

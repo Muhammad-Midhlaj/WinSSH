@@ -193,7 +193,7 @@ pub async fn handle(
     let args = RequestArgs::Execute {
         program: prog.path.display.clone(),
         args: redact_args(&rule.redact, &tokens),
-        cwd: cwd_display,
+        cwd: cwd_display.clone(),
         run_as: run_as.clone(),
         elevated: req.elevated,
         stdin: req.stdin,
@@ -268,9 +268,9 @@ pub async fn handle(
         }
     };
     let spec = process::SpawnSpec {
-        application: prog.path.verbatim.clone(),
+        application: process::application_name_form(&prog.path.display, &prog.path.verbatim),
         command_line,
-        cwd: cwd_verbatim,
+        cwd: process::current_directory_form(&cwd_display, &cwd_verbatim),
         env: vars,
         token: Arc::clone(&runas.token),
         desktop: ctx.ids.desktop.clone(),
