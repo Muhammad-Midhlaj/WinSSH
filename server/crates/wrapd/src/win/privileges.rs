@@ -101,6 +101,25 @@ pub fn process_privileges() -> io::Result<Vec<(String, bool)>> {
         .collect())
 }
 
+/// Enables privilege `name` on the whole process token, for short-lived administrative commands
+/// only (`wrapd install`/`uninstall` enable `SeRestorePrivilege`, `SeBackupPrivilege` and
+/// `SeTakeOwnershipPrivilege` to re-ACL and remove the protected data directory, 16.13). Never
+/// called by the service.
+///
+/// # Errors
+/// Returns an error if the privilege is unknown or not held (`ERROR_NOT_ALL_ASSIGNED`).
+pub fn enable_process(name: &str) -> io::Result<()> {
+    let token = open_process_token()?;
+    let luid = lookup_value(name)?;
+    adjust(
+        token.as_win32(),
+        &[LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    )
+}
+
 /// A privilege enabled on the calling thread's own impersonation-of-self token; dropping it
 /// disables the privilege again and reverts the thread (PROTOCOL.md 16.2.1).
 ///
