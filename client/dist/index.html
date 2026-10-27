@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WrapClient downloads</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --card: #ffffff; --text: #1d1d1b; --muted: #66665f; --line: #e3e2dc;
+    --accent: #2457c5; --accent-text: #ffffff; --code: #f0efea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161614; --card: #1f1f1c; --text: #ecebe6; --muted: #a3a29a; --line: #34332f;
+      --accent: #6d97ff; --accent-text: #0d0d0c; --code: #2a2a26;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.55 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 40px 16px 64px; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 32px 0 10px; }
+  p.lead { color: var(--muted); margin: 0 0 28px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; margin-bottom: 14px; }
+  .row { display: flex; gap: 16px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  .name { font-weight: 600; }
+  .meta { color: var(--muted); font-size: 13px; }
+  .hash { font: 12px/1.4 Consolas, monospace; color: var(--muted); word-break: break-all; margin-top: 8px; }
+  a.btn { background: var(--accent); color: var(--accent-text); text-decoration: none; padding: 9px 16px; border-radius: 7px; font-weight: 600; white-space: nowrap; }
+  code, pre { font-family: Consolas, monospace; background: var(--code); border-radius: 5px; }
+  code { padding: 1px 5px; font-size: 14px; }
+  pre { padding: 12px 14px; overflow-x: auto; font-size: 13px; }
+  ol { padding-left: 22px; } li { margin: 6px 0; }
+  .note { border-left: 3px solid var(--accent); padding: 4px 0 4px 14px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>WrapClient</h1>
+  <p class="lead">PowerShell client for WRAP, the Windows Remote Agent Protocol. Version {{VERSION}}, built {{BUILT}}.</p>
+
+  <div class="card">
+    <div class="row">
+      <div><div class="name">wrap-client-setup.exe</div><div class="meta">Installer for Windows PowerShell 5.1 and PowerShell 7 &middot; {{EXE_SIZE}}</div></div>
+      <a class="btn" href="wrap-client-setup.exe" download>Download installer</a>
+    </div>
+    <div class="hash">SHA-256 {{EXE_SHA}}</div>
+  </div>
+  <div class="card">
+    <div class="row">
+      <div><div class="name">WrapClient-{{VERSION}}.zip</div><div class="meta">The module folder, for machines that block the installer &middot; {{ZIP_SIZE}}</div></div>
+      <a class="btn" href="WrapClient-{{VERSION}}.zip" download>Download zip</a>
+    </div>
+    <div class="hash">SHA-256 {{ZIP_SHA}}</div>
+  </div>
+
+  <h2>Install</h2>
+  <ol>
+    <li>Run <code>wrap-client-setup.exe</code> and accept the administrator prompt. It is not code-signed, so SmartScreen asks first: choose <b>More info</b>, then <b>Run anyway</b>.</li>
+    <li>It installs the module for all users and checks that it imports. If it reports a blocking execution policy, run <code>Set-ExecutionPolicy RemoteSigned -Scope CurrentUser</code> in Windows PowerShell.</li>
+    <li>Remove it later with <code>wrap-client-setup.exe --uninstall</code>.</li>
+  </ol>
+  <p class="note">With the zip instead: extract it, run <code>Get-ChildItem .\WrapClient -Recurse | Unblock-File</code>, then <code>Import-Module .\WrapClient\WrapClient.psd1</code>.</p>
+
+  <h2>Connect</h2>
+  <p>You need your agent certificate (<code>.pfx</code>) and a trust folder with <code>root.crt</code> and <code>hosts-ca.crt</code>, both from your WRAP administrator. They are not offered here.</p>
+<pre>Import-Module WrapClient
+$s = Connect-WrapSession -Host &lt;host&gt;:9727 -HostUri wrap://host/&lt;name&gt; `
+    -Certificate C:\agent\&lt;you&gt;.pfx -CertificatePassword (Read-Host -AsSecureString) `
+    -TrustRoot C:\agent\trust
+Invoke-RemoteExecute -Shell cmd -Command 'hostname'</pre>
+  <p class="meta">Every cmdlet has <code>Get-Help &lt;cmdlet&gt; -Full</code>.</p>
+</main>
+</body>
+</html>
