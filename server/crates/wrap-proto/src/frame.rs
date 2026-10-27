@@ -7,11 +7,11 @@
 use std::io;
 
 use bytes::Bytes;
-use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::envelope::{json_depth, Envelope, MAX_DEPTH};
+use crate::envelope::{json_depth, Envelope, Evt, MAX_DEPTH, PROTOCOL_VERSION};
+use crate::ids::RequestId;
 use crate::limits;
 
 /// The frame magic, bytes 0–2 (6.1): ASCII `WRP`.
@@ -42,6 +42,23 @@ impl Caps {
         max_header: limits::MAX_HEADER,
         max_payload: limits::MAX_PAYLOAD,
     };
+
+    /// These caps with each field limited to [`Caps::PROTOCOL_MAX`]: a cap configured above the
+    /// protocol maxima never lets a frame through that a conforming peer must reject (6.1).
+    pub const fn clamped(self) -> Caps {
+        Caps {
+            max_header: if self.max_header < limits::MAX_HEADER {
+                self.max_header
+            } else {
+                limits::MAX_HEADER
+            },
+            max_payload: if self.max_payload < limits::MAX_PAYLOAD {
+                self.max_payload
+            } else {
+                limits::MAX_PAYLOAD
+            },
+        }
+    }
 }
 
 impl Default for Caps {
@@ -108,7 +125,9 @@ pub enum FrameError {
         /// The header's `pay_len`.
         pay_len: u32,
     },
-    /// A required common field is missing (6.5, 7.1).
+    /// A required common field is missing (6.5, 7.1), including the kind-conditional ones: `id`
+    /// on `req`, `res` and every `evt` but `goodbye`, `ok` on `res`, `err` on a `res` whose `ok`
+    /// is `false`, `evt` on `evt` ([`Envelope::missing_field`]).
     #[error("envelope is missing required field `{0}`")]
     MissingField(&'static str),
     /// The inbound `seq` is not the expected next value: a gap or a repetition (6.4, 6.5).
@@ -119,6 +138,40 @@ pub enum FrameError {
         /// The seq the frame carried.
         got: u64,
     },
+}
+
+/// A [`FrameError`] together with the offending frame's request id when one could be parsed,
+/// returned by [`read_frame_detailed`] and [`decode_envelope_detailed`].
+///
+/// 6.5: the `frame_error` response SHOULD reuse the offending frame's `id` "if one could be
+/// parsed, otherwise `000…0`"; `id.unwrap_or(RequestId::ZERO)` is that id.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct FrameFailure {
+    /// What went wrong.
+    #[source]
+    pub error: FrameError,
+    /// The envelope's `id`, when the envelope was valid JSON whose `id` member is a well-formed
+    /// request id (7.3); `None` for header-level and pre-parse failures.
+    pub id: Option<RequestId>,
+}
+
+impl From<FrameError> for FrameFailure {
+    fn from(error: FrameError) -> Self {
+        FrameFailure { error, id: None }
+    }
+}
+
+impl From<io::Error> for FrameFailure {
+    fn from(e: io::Error) -> Self {
+        FrameError::Io(e).into()
+    }
+}
+
+impl From<FrameFailure> for FrameError {
+    fn from(f: FrameFailure) -> Self {
+        f.error
+    }
 }
 
 /// Validates the 12-byte header and returns `(hdr_len, pay_len)` (6.1, 6.3).
@@ -169,28 +222,54 @@ fn map_envelope_error(e: &serde_json::Error) -> FrameError {
 
 /// Decodes and validates the envelope bytes of one frame (6.1, 6.5, 7.1): no BOM, no NUL, valid
 /// UTF-8, one JSON object, depth at most [`MAX_DEPTH`], every required common field present and
-/// well-typed, `body` an object. Does not check `pay` against the header; [`read_frame`] does.
+/// well-typed (including the kind-conditional `id`, `ok`, `err` and `evt` of 7.1, see
+/// [`Envelope::missing_field`]), no envelope member given twice (7.5 rule 1), `body` an object.
+/// Does not check `pay` against the header; [`read_frame`] does.
+///
+/// An `evt` name this crate does not know is not an error: it decodes to [`Evt::Unknown`] for the
+/// receiver to ignore and log (7.5 rule 6, 19). Duplicate keys inside `body` are a body matter,
+/// not a framing error (6.5: malformed bodies are answered with `bad_request`); the frame layer
+/// keeps the last of them.
 pub fn decode_envelope(bytes: &[u8]) -> Result<Envelope, FrameError> {
+    decode_envelope_detailed(bytes).map_err(FrameError::from)
+}
+
+/// [`decode_envelope`], reporting the envelope's `id` with the error when it could be parsed
+/// (6.5).
+pub fn decode_envelope_detailed(bytes: &[u8]) -> Result<Envelope, FrameFailure> {
     if bytes.is_empty() {
-        return Err(FrameError::HeaderLen(0));
+        return Err(FrameError::HeaderLen(0).into());
     }
     if bytes.starts_with(&BOM) {
-        return Err(FrameError::Bom);
+        return Err(FrameError::Bom.into());
     }
     if bytes.contains(&0) {
-        return Err(FrameError::Nul);
+        return Err(FrameError::Nul.into());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| FrameError::Utf8)?;
     let value: Value = serde_json::from_str(text).map_err(|e| FrameError::Json(e.to_string()))?;
-    if !value.is_object() {
-        return Err(FrameError::NotObject);
-    }
+    let Some(object) = value.as_object() else {
+        return Err(FrameError::NotObject.into());
+    };
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<RequestId>().ok());
+    let fail = |error: FrameError| FrameFailure { error, id };
     if json_depth(&value) > MAX_DEPTH {
-        return Err(FrameError::Depth);
+        return Err(fail(FrameError::Depth));
     }
-    let envelope = Envelope::deserialize(value).map_err(|e| map_envelope_error(&e))?;
+    // Deserialising from the text (not from `value`, where serde_json has already collapsed
+    // duplicates to the last one) lets the derived visitor reject a common field given twice.
+    let envelope: Envelope =
+        serde_json::from_str(text).map_err(|e| fail(map_envelope_error(&e)))?;
     if !envelope.body.is_object() {
-        return Err(FrameError::Json("body must be a JSON object".to_owned()));
+        return Err(fail(FrameError::Json(
+            "body must be a JSON object".to_owned(),
+        )));
+    }
+    if let Some(field) = envelope.missing_field() {
+        return Err(fail(FrameError::MissingField(field)));
     }
     Ok(envelope)
 }
@@ -223,23 +302,45 @@ async fn read_header<R: AsyncRead + Unpin>(
 /// TLS streams deliver short reads; every read loops until the count is complete (`read_exact`).
 /// A stream that ends with no bytes of a header is [`FrameError::Eof`]; one that ends inside a
 /// frame is [`FrameError::Io`] with `UnexpectedEof` (a truncated frame, 6.6).
+///
+/// # Cancellation
+///
+/// Not cancel safe: bytes already consumed are lost if the future is dropped mid-frame, and the
+/// next read on the stream then fails (typically [`FrameError::BadMagic`]). Drive it from a
+/// dedicated reader task and select on the channel it feeds, or treat a cancelled read (a
+/// timeout, a shutdown branch of `select!`) as the end of the connection.
+///
+/// Use [`read_frame_detailed`] to also learn the offending frame's `id` on failure (6.5).
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, caps: &Caps) -> Result<Frame, FrameError> {
+    read_frame_detailed(r, caps).await.map_err(FrameError::from)
+}
+
+/// [`read_frame`], reporting the offending frame's `id` with the error when the envelope was
+/// parsed far enough to yield one, so the `frame_error` response can reuse it (6.5). The same
+/// cancellation caveat applies.
+pub async fn read_frame_detailed<R: AsyncRead + Unpin>(
+    r: &mut R,
+    caps: &Caps,
+) -> Result<Frame, FrameFailure> {
     let mut header = [0u8; HEADER_LEN];
     read_header(r, &mut header).await?;
     let (hdr_len, pay_len) = decode_header(&header)?;
     if hdr_len > caps.max_header {
-        return Err(FrameError::HeaderLen(hdr_len));
+        return Err(FrameError::HeaderLen(hdr_len).into());
     }
     if pay_len > caps.max_payload {
-        return Err(FrameError::PayloadLen(pay_len));
+        return Err(FrameError::PayloadLen(pay_len).into());
     }
     let mut envelope_bytes = vec![0u8; hdr_len as usize];
     r.read_exact(&mut envelope_bytes).await?;
-    let envelope = decode_envelope(&envelope_bytes)?;
+    let envelope = decode_envelope_detailed(&envelope_bytes)?;
     if envelope.pay != u64::from(pay_len) {
-        return Err(FrameError::PayMismatch {
-            pay: envelope.pay,
-            pay_len,
+        return Err(FrameFailure {
+            error: FrameError::PayMismatch {
+                pay: envelope.pay,
+                pay_len,
+            },
+            id: envelope.id,
         });
     }
     let mut payload = vec![0u8; pay_len as usize];
@@ -264,10 +365,14 @@ fn envelope_depth(env: &Envelope) -> usize {
 /// Encodes one complete frame (header, compact envelope JSON, payload) into a buffer (6.1, 6.3).
 ///
 /// Refuses, with the matching [`FrameError`], a payload over `caps.max_payload`, an envelope
-/// whose `pay` differs from `payload.len()`, a body that is not an object, an envelope that
-/// would nest deeper than [`MAX_DEPTH`] (through `body` or `err.details`), and an envelope over
-/// `caps.max_header`.
+/// whose `pay` differs from `payload.len()`, a `v` other than 1 or a `seq` of 0
+/// ([`FrameError::Json`]: the writer assigns `seq` from 1, 6.4), a missing kind-conditional
+/// field ([`FrameError::MissingField`], see [`Envelope::missing_field`]), an [`Evt::Unknown`]
+/// event (never sent), a body that is not an object, an envelope that would nest deeper than
+/// [`MAX_DEPTH`] (through `body` or `err.details`), and an envelope over `caps.max_header`.
+/// Caps above [`Caps::PROTOCOL_MAX`] are limited to it ([`Caps::clamped`]).
 pub fn encode_frame(env: &Envelope, payload: &[u8], caps: &Caps) -> Result<Vec<u8>, FrameError> {
+    let caps = caps.clamped();
     let pay_len = u32::try_from(payload.len()).map_err(|_| FrameError::PayloadLen(u32::MAX))?;
     if pay_len > caps.max_payload {
         return Err(FrameError::PayloadLen(pay_len));
@@ -277,6 +382,25 @@ pub fn encode_frame(env: &Envelope, payload: &[u8], caps: &Caps) -> Result<Vec<u
             pay: env.pay,
             pay_len,
         });
+    }
+    if env.v != PROTOCOL_VERSION {
+        return Err(FrameError::Json(format!(
+            "v must be {PROTOCOL_VERSION}, not {}",
+            env.v
+        )));
+    }
+    if env.seq == 0 {
+        return Err(FrameError::Json(
+            "seq must be at least 1 (6.4)".to_owned(),
+        ));
+    }
+    if env.evt == Some(Evt::Unknown) {
+        return Err(FrameError::Json(
+            "an unknown evt is never sent".to_owned(),
+        ));
+    }
+    if let Some(field) = env.missing_field() {
+        return Err(FrameError::MissingField(field));
     }
     if !env.body.is_object() {
         return Err(FrameError::Json("body must be a JSON object".to_owned()));
@@ -297,7 +421,13 @@ pub fn encode_frame(env: &Envelope, payload: &[u8], caps: &Caps) -> Result<Vec<u
 }
 
 /// Writes one frame contiguously and flushes (6.3). The caller holds the connection's write lock
-/// across the call so that frames never interleave within a frame.
+/// across the call so that frames never interleave within a frame, and has set `seq`, `ts` and
+/// `pay` (= `payload.len()`) on `env`; [`encode_frame`] lists what is refused.
+///
+/// # Cancellation
+///
+/// Not cancel safe: a future dropped mid-write may leave a partial frame on the wire, after
+/// which the connection is unusable and must be closed.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     w: &mut W,
     env: &Envelope,
@@ -764,6 +894,331 @@ mod tests {
             Err(FrameError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
             other => panic!("expected truncated payload, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn pay_len_is_big_endian_on_the_wire() {
+        // 9.2 output event: 7 payload bytes `hello\r\n`.
+        assert_eq!(&encode_header(163, 7)[8..12], &[0, 0, 0, 7]);
+        assert_eq!(&encode_header(1, 0x0001_0203)[8..12], &[0, 1, 2, 3]);
+        let h = [b'W', b'R', b'P', 1, 0, 0, 0, 0xa3, 0, 0, 0, 7];
+        assert_eq!(decode_header(&h).unwrap(), (163, 7));
+        let h = [b'W', b'R', b'P', 1, 0, 0, 0, 1, 0x00, 0x10, 0x00, 0x00];
+        assert_eq!(decode_header(&h).unwrap(), (1, 1_048_576));
+        let h = [b'W', b'R', b'P', 1, 0, 0, 0, 1, 0x00, 0x10, 0x00, 0x01];
+        assert!(matches!(
+            decode_header(&h),
+            Err(FrameError::PayloadLen(1_048_577))
+        ));
+        // Hand-written frame: header + 6.8 envelope with "pay":7 + 7 payload bytes.
+        let mut bytes = vec![b'W', b'R', b'P', 1, 0, 0, 0, 163, 0, 0, 0, 7];
+        bytes.extend_from_slice(env_with_pay(7).as_bytes());
+        bytes.extend_from_slice(b"hello\r\n");
+        let f = read(&bytes).await.unwrap();
+        assert_eq!(f.envelope.pay, 7);
+        assert_eq!(&f.payload[..], b"hello\r\n");
+    }
+
+    /// Delivers one byte per poll, like a TLS stream at its worst (6.3).
+    struct OneByte<'a>(&'a [u8]);
+
+    impl tokio::io::AsyncRead for OneByte<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            if let Some((first, rest)) = self.0.split_first() {
+                buf.put_slice(&[*first]);
+                self.0 = rest;
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn short_reads_are_reassembled_byte_by_byte() {
+        let mut env = heartbeat_env();
+        env.pay = 4;
+        let mut bytes = encode_frame(&env, b"abcd", &Caps::default()).unwrap();
+        bytes.extend(encode_frame(&heartbeat_env(), b"", &Caps::default()).unwrap());
+        let mut r = OneByte(&bytes);
+        let frame = read_frame(&mut r, &Caps::default()).await.unwrap();
+        assert_eq!(frame.envelope, env);
+        assert_eq!(&frame.payload[..], b"abcd");
+        let frame = read_frame(&mut r, &Caps::default()).await.unwrap();
+        assert_eq!(frame.envelope, heartbeat_env());
+        assert!(matches!(
+            read_frame(&mut r, &Caps::default()).await,
+            Err(FrameError::Eof)
+        ));
+        // Truncation inside the header, delivered one byte at a time, is still UnexpectedEof.
+        let mut r = OneByte(&bytes[..7]);
+        match read_frame(&mut r, &Caps::default()).await {
+            Err(FrameError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+            other => panic!("expected truncated header, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_evt_is_not_a_framing_error() {
+        let future = ENVELOPE_6_8.replace("\"kind\":\"req\"", "\"kind\":\"evt\",\"evt\":\"progress\"");
+        let frame = read(&frame_bytes(&future, b""))
+            .await
+            .expect("7.5 rule 6 / 19: an unknown evt is ignored, not a framing error");
+        assert_eq!(frame.envelope.evt, Some(Evt::Unknown));
+        // kind stays closed (6.5).
+        let bad_kind = ENVELOPE_6_8.replace("\"kind\":\"req\"", "\"kind\":\"future\"");
+        assert!(matches!(
+            read(&frame_bytes(&bad_kind, b"")).await,
+            Err(FrameError::Json(_))
+        ));
+        // An unknown event is never sent.
+        let mut env = frame.envelope;
+        env.seq = 1;
+        assert!(matches!(
+            encode_frame(&env, b"", &Caps::default()),
+            Err(FrameError::Json(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn kind_conditional_fields_are_required() {
+        const ID: &str = "\"id\":\"01a173ca9ffc0f0e0d0c0b0a09080706\",";
+        let cases = [
+            ("req without id", ENVELOPE_6_8.replace(ID, ""), Some("id")),
+            (
+                "res without id",
+                ENVELOPE_6_8
+                    .replace(ID, "")
+                    .replace("\"kind\":\"req\"", "\"kind\":\"res\",\"ok\":true"),
+                Some("id"),
+            ),
+            (
+                "res without ok",
+                ENVELOPE_6_8.replace("\"kind\":\"req\"", "\"kind\":\"res\""),
+                Some("ok"),
+            ),
+            (
+                "failed res without err",
+                ENVELOPE_6_8.replace("\"kind\":\"req\"", "\"kind\":\"res\",\"ok\":false"),
+                Some("err"),
+            ),
+            (
+                "successful res",
+                ENVELOPE_6_8.replace("\"kind\":\"req\"", "\"kind\":\"res\",\"ok\":true"),
+                None,
+            ),
+            (
+                "evt without evt",
+                ENVELOPE_6_8.replace("\"kind\":\"req\"", "\"kind\":\"evt\""),
+                Some("evt"),
+            ),
+            (
+                "output evt without id",
+                ENVELOPE_6_8
+                    .replace(ID, "")
+                    .replace("\"kind\":\"req\"", "\"kind\":\"evt\",\"evt\":\"output\""),
+                Some("id"),
+            ),
+            (
+                "goodbye evt without id",
+                ENVELOPE_6_8
+                    .replace(ID, "")
+                    .replace("\"kind\":\"req\"", "\"kind\":\"evt\",\"evt\":\"goodbye\""),
+                None,
+            ),
+        ];
+        for (what, text, missing) in cases {
+            let r = read(&frame_bytes(&text, b"")).await;
+            match (missing, r) {
+                (None, Ok(frame)) => {
+                    // The sender side accepts what the receiver accepts.
+                    assert!(
+                        encode_frame(&frame.envelope, b"", &Caps::default()).is_ok(),
+                        "{what}"
+                    );
+                }
+                (Some(field), Err(FrameError::MissingField(f))) => assert_eq!(f, field, "{what}"),
+                (_, other) => panic!("{what}: unexpected {other:?}"),
+            }
+        }
+
+        // The sender side refuses the same shapes.
+        let id: RequestId = "01a173ca9ffc0f0e0d0c0b0a09080706".parse().unwrap();
+        let mut env = heartbeat_env();
+        env.id = None;
+        assert!(matches!(
+            encode_frame(&env, b"", &Caps::default()),
+            Err(FrameError::MissingField("id"))
+        ));
+        let mut res = Envelope::res_ok(&heartbeat_env(), json!({}));
+        res.seq = 1;
+        res.ok = None;
+        assert!(matches!(
+            encode_frame(&res, b"", &Caps::default()),
+            Err(FrameError::MissingField("ok"))
+        ));
+        res.ok = Some(false);
+        assert!(matches!(
+            encode_frame(&res, b"", &Caps::default()),
+            Err(FrameError::MissingField("err"))
+        ));
+        let mut ev = Envelope::evt("execute", None, None, Evt::Output, json!({}));
+        ev.seq = 1;
+        assert!(matches!(
+            encode_frame(&ev, b"", &Caps::default()),
+            Err(FrameError::MissingField("id"))
+        ));
+        ev.id = Some(id);
+        assert!(encode_frame(&ev, b"", &Caps::default()).is_ok());
+        ev.evt = None;
+        assert!(matches!(
+            encode_frame(&ev, b"", &Caps::default()),
+            Err(FrameError::MissingField("evt"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mistyped_common_fields_are_framing_errors() {
+        for (what, mutated) in [
+            ("seq string", ENVELOPE_6_8.replace("\"seq\":7", "\"seq\":\"7\"")),
+            ("seq negative", ENVELOPE_6_8.replace("\"seq\":7", "\"seq\":-7")),
+            ("pay negative", ENVELOPE_6_8.replace("\"pay\":0", "\"pay\":-1")),
+            ("pay string", ENVELOPE_6_8.replace("\"pay\":0", "\"pay\":\"0\"")),
+            ("v string", ENVELOPE_6_8.replace("\"v\":1", "\"v\":\"1\"")),
+            (
+                "op number",
+                ENVELOPE_6_8.replace("\"op\":\"heartbeat\"", "\"op\":7"),
+            ),
+            (
+                "ts string",
+                ENVELOPE_6_8.replace(
+                    "\"ts\":1792944021500",
+                    "\"ts\":\"2026-10-25T16:00:21.500Z\"",
+                ),
+            ),
+            (
+                "id not hex",
+                ENVELOPE_6_8.replace("01a173ca9ffc0f0e0d0c0b0a09080706", "XYZ"),
+            ),
+        ] {
+            assert!(
+                matches!(read(&frame_bytes(&mutated, b"")).await, Err(FrameError::Json(_))),
+                "{what}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_envelope_members_are_rejected() {
+        // 7.5 rule 1: a common field given twice is ambiguous; it is not resolved last-wins.
+        let dup_seq = ENVELOPE_6_8.replace("\"body\":{}", "\"body\":{},\"seq\":9");
+        assert!(matches!(
+            read(&frame_bytes(&dup_seq, b"")).await,
+            Err(FrameError::Json(_))
+        ));
+        let dup_pay = ENVELOPE_6_8.replace("\"pay\":0", "\"pay\":0,\"pay\":0");
+        assert!(matches!(
+            read(&frame_bytes(&dup_pay, b"")).await,
+            Err(FrameError::Json(_))
+        ));
+        // Inside `body` a duplicate is a body matter (6.5: malformed bodies are not framing
+        // errors); the frame layer keeps the last value.
+        let dup_body =
+            ENVELOPE_6_8.replace("\"body\":{}", "\"body\":{\"program\":\"a\",\"program\":\"b\"}");
+        let frame = read(&frame_bytes(&dup_body, b"")).await.unwrap();
+        assert_eq!(frame.envelope.body, json!({"program": "b"}));
+    }
+
+    #[tokio::test]
+    async fn failures_report_the_parsed_id() {
+        let id: RequestId = "01a173ca9ffc0f0e0d0c0b0a09080706".parse().unwrap();
+        let detailed = |bytes: Vec<u8>| async move {
+            let mut cursor = bytes.as_slice();
+            read_frame_detailed(&mut cursor, &Caps::default()).await
+        };
+        // pay ≠ pay_len after a fully decoded envelope.
+        let f = detailed(frame_bytes(&env_with_pay(3), b"")).await.unwrap_err();
+        assert!(matches!(f.error, FrameError::PayMismatch { pay: 3, pay_len: 0 }));
+        assert_eq!(f.id, Some(id));
+        // Missing common field.
+        let f = detailed(frame_bytes(&ENVELOPE_6_8.replace("\"seq\":7,", ""), b""))
+            .await
+            .unwrap_err();
+        assert!(matches!(f.error, FrameError::MissingField("seq")));
+        assert_eq!(f.id, Some(id));
+        // Too deep.
+        let deep = ENVELOPE_6_8.replace(
+            "\"body\":{}",
+            r#""body":{"a":{"b":{"c":{"d":{"e":{"f":[[1]]}}}}}}"#,
+        );
+        let f = detailed(frame_bytes(&deep, b"")).await.unwrap_err();
+        assert!(matches!(f.error, FrameError::Depth));
+        assert_eq!(f.id, Some(id));
+        // Mistyped field.
+        let f = detailed(frame_bytes(&ENVELOPE_6_8.replace("\"seq\":7", "\"seq\":\"7\""), b""))
+            .await
+            .unwrap_err();
+        assert!(matches!(f.error, FrameError::Json(_)));
+        assert_eq!(f.id, Some(id));
+        // No usable id: a malformed id, unparseable JSON, a bad header.
+        let f = detailed(frame_bytes(&ENVELOPE_6_8.replace("01a173ca9ffc0f0e0d0c0b0a09080706", "XYZ"), b""))
+            .await
+            .unwrap_err();
+        assert!(f.id.is_none());
+        let f = detailed(frame_bytes("{\"id\":", b"")).await.unwrap_err();
+        assert!(matches!(f.error, FrameError::Json(_)));
+        assert!(f.id.is_none());
+        let mut bad = frame_bytes(ENVELOPE_6_8, b"");
+        bad[0] = b'X';
+        let f = detailed(bad).await.unwrap_err();
+        assert!(matches!(f.error, FrameError::BadMagic));
+        assert!(f.id.is_none());
+        // read_frame reports the same error without the id.
+        assert!(matches!(
+            read(&frame_bytes(&env_with_pay(3), b"")).await,
+            Err(FrameError::PayMismatch { pay: 3, pay_len: 0 })
+        ));
+    }
+
+    #[test]
+    fn encode_refuses_what_a_peer_must_reject() {
+        let mut env = heartbeat_env();
+        env.seq = 0;
+        assert!(matches!(
+            encode_frame(&env, b"", &Caps::default()),
+            Err(FrameError::Json(_))
+        ));
+        let mut env = heartbeat_env();
+        env.v = 2;
+        assert!(matches!(
+            encode_frame(&env, b"", &Caps::default()),
+            Err(FrameError::Json(_))
+        ));
+        // Caps above the protocol maxima are limited to them.
+        let huge = Caps {
+            max_header: u32::MAX,
+            max_payload: u32::MAX,
+        };
+        assert_eq!(huge.clamped(), Caps::PROTOCOL_MAX);
+        let small = Caps {
+            max_header: 100,
+            max_payload: 4,
+        };
+        assert_eq!(small.clamped(), small);
+        let mut env = heartbeat_env();
+        env.pay = 1_048_577;
+        assert!(matches!(
+            encode_frame(&env, &vec![0u8; 1_048_577], &huge),
+            Err(FrameError::PayloadLen(1_048_577))
+        ));
+        let mut env = heartbeat_env();
+        env.body = json!({ "label": "x".repeat(65_536) });
+        assert!(matches!(
+            encode_frame(&env, b"", &huge),
+            Err(FrameError::HeaderLen(_))
+        ));
     }
 
     #[test]

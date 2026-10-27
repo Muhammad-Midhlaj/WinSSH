@@ -797,3 +797,43 @@ fn audit_principal_objects_parse_as_principal_info() {
         }
     }
 }
+
+/// The data file is a hand copy of PROTOCOL.md; this guard fails as soon as the two drift. It
+/// runs whenever the spec is present in the checkout and is skipped otherwise (a packaged crate).
+#[test]
+fn data_file_matches_the_tagged_blocks_of_protocol_md() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/PROTOCOL.md");
+    let Ok(spec) = std::fs::read_to_string(&path) else {
+        eprintln!("skipped: {} not present", path.display());
+        return;
+    };
+    let lines: Vec<&str> = spec.lines().collect();
+    let mut found: Vec<(String, u32, String)> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(name) = lines[i]
+            .strip_prefix("<!-- wrap-schema: ")
+            .and_then(|r| r.strip_suffix(" -->"))
+        {
+            let open = (i + 1..lines.len())
+                .find(|&j| lines[j].starts_with("```"))
+                .expect("opening fence after a wrap-schema tag");
+            let close = (open + 1..lines.len())
+                .find(|&j| lines[j].starts_with("```"))
+                .expect("closing fence");
+            let line = u32::try_from(open + 2).expect("line number fits u32");
+            found.push((name.to_owned(), line, lines[open + 1..close].join("\n")));
+            i = close;
+        }
+        i += 1;
+    }
+    assert_eq!(found.len(), EXAMPLES.len(), "number of tagged examples");
+    for ((n1, l1, t1), (n2, l2, t2)) in found.iter().zip(EXAMPLES) {
+        assert_eq!((n1.as_str(), *l1), (*n2, *l2), "example name/line drifted");
+        assert_eq!(
+            t1.as_str(),
+            *t2,
+            "{n1} (line {l1}): tests/data/spec_examples.rs is not byte-identical to PROTOCOL.md"
+        );
+    }
+}
