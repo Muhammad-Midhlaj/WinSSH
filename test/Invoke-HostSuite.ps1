@@ -173,7 +173,14 @@ $external = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue 
         Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.PrefixOrigin -ne 'WellKnown' } |
         Select-Object -First 1).IPAddress
 if (-not $external) { $external = '127.0.0.1' }
-if (Test-Path -LiteralPath $Root) { Remove-Item -LiteralPath $Root -Recurse -Force }
+if (Test-Path -LiteralPath $Root) {
+    # An interrupted run leaves a service and a data directory whose audit\capture even
+    # administrators cannot delete (15.1): only the installer's purge takes ownership first.
+    foreach ($d in Get-ChildItem -LiteralPath $Root -Directory -Filter 'host-*') {
+        $null = Invoke-Native $wrapd @('uninstall', '--data-dir', $d.FullName, '--purge')
+    }
+    Remove-Item -LiteralPath $Root -Recurse -Force
+}
 $null = New-Item -ItemType Directory -Path $Root, (Join-Path $Root 'files'), (Join-Path $Root 'tools')
 $pki = & (Join-Path $here 'pki.ps1') -Wrapd $wrapd -Out (Join-Path $Root 'pki')
 $requireAdmin = Join-Path $Root 'tools\requireadmin.exe'

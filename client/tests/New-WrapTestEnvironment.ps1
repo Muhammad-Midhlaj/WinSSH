@@ -54,9 +54,13 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
 # --- Hosts -----------------------------------------------------------------------------------
 $files = Join-Path $Root 'files'           # read and write root of the policy
 $null = New-Item -ItemType Directory -Path $files
-# The pwsh.exe running this script, never an app-execution alias (a Store/winget install puts one
-# under the user's profile, which the jobs' accounts cannot open).
-$pwsh = Join-Path $PSHOME 'pwsh.exe'
+# A pwsh.exe the jobs' accounts can execute. Never an app-execution alias (under the user's
+# profile), nor a packaged (Store/winget MSIX) install: its files under Program Files\WindowsApps
+# grant execute only to tokens carrying the package's app id, so CreateProcess as any job account
+# fails with access denied. Without an MSI/zip install the -Shell pwsh leg is skipped.
+$pwsh = @((Join-Path $PSHOME 'pwsh.exe'), "$env:ProgramFiles\PowerShell\7\pwsh.exe") |
+    Where-Object { $_ -notlike '*\WindowsApps\*' -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+$pwshAllow = if ($pwsh) { ", '$pwsh'" } else { '' }
 function Get-Policy([string[]]$RunAs, [string]$Default) {
     $allowed = ($RunAs | ForEach-Object { "`"$_`"" }) -join ', '
     return @"
@@ -66,7 +70,7 @@ env_allow = ["WRAP_*"]
 [[rule]]
 principal = "wrap://agent/*"
 allowed_verbs = ["hello","execute","stream_output","write_stdin","read_file","write_file","list_processes","kill_process","heartbeat","goodbye"]
-exec_allowlist = ['C:\Windows\System32\cmd.exe', 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe', '$pwsh']
+exec_allowlist = ['C:\Windows\System32\cmd.exe', 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'$pwshAllow]
 read_roots = ['$files']
 write_roots = ['$files']
 run_as_allowed = [$allowed]

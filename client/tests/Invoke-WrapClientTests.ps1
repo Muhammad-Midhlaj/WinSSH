@@ -180,6 +180,10 @@ Test-Case '-Shell cmd, powershell and pwsh return UTF-8 output (17.7)' {
     Assert-Equal "$text`r`n" $r.StdOut 'cmd'
     $r = Invoke-RemoteExecute -Session $s -Shell powershell -Command "Write-Output ('h' + [char]0xE9 + 'llo ' + [char]0x2713)"
     Assert-Equal "$text`r`n" $r.StdOut 'powershell'
+    if (-not $E.Pwsh) {
+        Write-Host '      note: no pwsh.exe the job accounts can run (only a packaged Store/winget install); -Shell pwsh not checked' -ForegroundColor Yellow
+        return
+    }
     $r = Invoke-RemoteExecute -Session $s -Shell pwsh -Command "Write-Output ('h' + [char]0xE9 + 'llo ' + [char]0x2713)"
     Assert-Equal "$text`r`n" $r.StdOut 'pwsh'
 }
