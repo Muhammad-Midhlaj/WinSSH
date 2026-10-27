@@ -322,7 +322,7 @@ pub mod token  {
 pub mod impersonate { pub struct Guard(…); impl Drop { RevertToSelf }  pub fn begin(token: &Token) -> io::Result<Guard>;
     pub async fn impersonated<T, E, F>(token: Arc<Token>, f: F) -> Result<T, E> where F: FnOnce() -> Result<T, E> + Send + 'static, T: Send + 'static, E: Send + 'static + From<io::Error>;  // spawn_blocking + guard on one thread (16.4)
 }
-pub mod privileges { pub fn trim_to(keep: &[&str]) -> io::Result<Vec<String>>;  pub struct ThreadPrivilege;  pub fn enable_thread(name: &str) -> io::Result<ThreadPrivilege> }
+pub mod privileges { pub fn trim_to(keep: &[&str]) -> io::Result<Vec<String>>;  pub struct ThreadPrivilege;  pub fn enable_thread(name: &str) -> io::Result<ThreadPrivilege>;  pub fn enable_process(name: &str) -> io::Result<()> /* ADDED: installer only */ }
 pub mod acl { pub struct Ace { pub sid: Sid, pub mask: u32, pub flags: u8 /* OI|CI|IO|NP */, pub deny: bool }
     pub fn set_protected_dacl(path: &Path, owner: Option<&Sid>, aces: &[Ace]) -> io::Result<()>;
     pub fn add_ace(path: &Path, ace: &Ace) -> io::Result<()>;  pub fn set_file_dacl_by_handle(h: HANDLE, aces: &[Ace]) -> io::Result<()> }
@@ -407,4 +407,22 @@ pub type SealFeed = watch::Receiver<Option<SealInfo>>;
 pub fn tap(inner: Arc<dyn EventLogSink>) -> (Arc<dyn EventLogSink>, SealFeed);   // publishes every seal (Event Log 1101); AppContext.seal_feed
 pub struct Countersigning;  // new(enabled, feed), changed(), on_registered(), next_request(id), is_inflight(id), on_response(audit, host_id, relay_leaf, result)
 pub fn verify(relay_leaf: &[u8], host_id: &str, req: &RelaySealReq, res: &RelaySealRes) -> Result<(), String>;
+
+// install.rs (16.13): plan (no side effects) + execute; every step idempotent
+pub enum Profile { System, Virtual }
+pub struct InstallOptions { profile, mode: Option<Mode>, data_dir, bin, config, policy, pki, manifest: Option<PathBuf>, firewall_remote: String, no_firewall: bool, start: bool }
+pub struct UninstallOptions { data_dir, bin, manifest: Option<PathBuf>, purge: bool }
+pub struct Step { pub id: &'static str /* 16.13 checklist number */, pub action: Action }
+pub fn plan_install(o: &InstallOptions) -> anyhow::Result<Vec<Step>>;   pub fn plan_uninstall(o: &UninstallOptions) -> Vec<Step>;
+pub fn render(steps: &[Step]) -> String;   // the --dry-run output
+pub fn execute(steps: &[Step], out: &mut dyn Write) -> anyhow::Result<Report>;
+pub fn install(o, dry_run, out) -> anyhow::Result<()>;   pub fn uninstall(o, dry_run, out) -> anyhow::Result<()>;
 ```
+
+ADDED for the installer (integration; reported in the hand-off): `win/accounts.rs` —
+`user_exists`, `create_user(name, password, comment) -> io::Result<bool>`, `set_password`,
+`delete_user`, `create_local_group`, `delete_local_group`, `add_group_member(group, &Sid)`,
+`remove_group_member`, `add_account_rights(&Sid, &[&str])`, `remove_account_rights`,
+`remove_all_account_rights`, `account_rights(&Sid) -> io::Result<Vec<String>>` (netapi32 + LSA;
+the `bool` results mean "changed") — and `win::privileges::enable_process(name)` (process-wide
+enable, for the short-lived `install`/`uninstall` commands only).

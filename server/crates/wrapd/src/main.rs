@@ -7,7 +7,9 @@ mod cli {
     use anyhow::Context;
     use clap::{Parser, Subcommand};
     use wrapd::cert::{self, CaClass, LeafRequest};
+    use wrapd::config::Mode;
     use wrapd::identity::RunMode;
+    use wrapd::install;
 
     #[derive(Parser)]
     #[command(name = "wrapd", version, about = "WRAP host service for Windows")]
@@ -31,9 +33,63 @@ mod cli {
             config: PathBuf,
         },
         /// Install the service, accounts, directories, ACLs and firewall rule (PROTOCOL.md 16.13).
-        Install,
-        /// Remove what `install` created.
-        Uninstall,
+        /// Idempotent: re-running repairs or upgrades an installation.
+        Install {
+            /// Service identity profile (16.2).
+            #[arg(long, value_enum, default_value_t = install::Profile::System)]
+            profile: install::Profile,
+            /// Transport mode of a generated wrapd.toml (`listen`, `direct_dial`, `relay`).
+            #[arg(long, value_parser = parse_mode)]
+            mode: Option<Mode>,
+            /// `host.data_dir`.
+            #[arg(long, default_value = wrap_proto::limits::DEFAULT_DATA_DIR)]
+            data_dir: PathBuf,
+            /// The wrapd.exe the service runs (default: this executable).
+            #[arg(long)]
+            bin: Option<PathBuf>,
+            /// wrapd.toml to install (default: keep the installed one, or write the template).
+            #[arg(long)]
+            config: Option<PathBuf>,
+            /// policy.toml to install (default: keep the installed one, or a rule-less policy).
+            #[arg(long)]
+            policy: Option<PathBuf>,
+            /// Directory with host.crt, host.key and the CA certificates to copy into `pki`.
+            #[arg(long)]
+            pki: Option<PathBuf>,
+            /// The WRAP/Operational instrumentation manifest (default: wrap.man next to the binary).
+            #[arg(long)]
+            manifest: Option<PathBuf>,
+            /// `remoteip` of the listen-mode firewall rule (16.9).
+            #[arg(long, default_value = "localsubnet")]
+            firewall_remote: String,
+            /// Do not create the listen-mode firewall rule.
+            #[arg(long)]
+            no_firewall: bool,
+            /// Start the service and confirm the service_start audit record (step 9).
+            #[arg(long)]
+            start: bool,
+            /// Print the plan and change nothing.
+            #[arg(long)]
+            dry_run: bool,
+        },
+        /// Remove what `install` created; `host.data_dir` is kept unless `--purge`.
+        Uninstall {
+            /// `host.data_dir`.
+            #[arg(long, default_value = wrap_proto::limits::DEFAULT_DATA_DIR)]
+            data_dir: PathBuf,
+            /// The wrapd.exe whose manifest is unregistered (default: this executable).
+            #[arg(long)]
+            bin: Option<PathBuf>,
+            /// The instrumentation manifest (default: wrap.man next to the binary).
+            #[arg(long)]
+            manifest: Option<PathBuf>,
+            /// Also delete `host.data_dir` (ledger, retention, audit, pki, configuration).
+            #[arg(long)]
+            purge: bool,
+            /// Print the plan and change nothing.
+            #[arg(long)]
+            dry_run: bool,
+        },
         /// Certificate tooling (PROTOCOL.md 5.10).
         Cert {
             #[command(subcommand)]
@@ -214,6 +270,29 @@ mod cli {
         Ok(())
     }
 
+    fn parse_mode(s: &str) -> Result<Mode, String> {
+        match s {
+            "listen" => Ok(Mode::Listen),
+            "direct_dial" => Ok(Mode::DirectDial),
+            "relay" => Ok(Mode::Relay),
+            other => Err(format!(
+                "unknown mode {other:?} (listen, direct_dial or relay)"
+            )),
+        }
+    }
+
+    fn absolute(p: PathBuf) -> anyhow::Result<PathBuf> {
+        std::path::absolute(&p).with_context(|| format!("resolving {}", p.display()))
+    }
+
+    /// `--bin`, or this executable.
+    fn binary(bin: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+        match bin {
+            Some(b) => absolute(b),
+            None => std::env::current_exe().context("locating wrapd.exe"),
+        }
+    }
+
     fn init_tracing() {
         use tracing_subscriber::EnvFilter;
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -236,10 +315,49 @@ mod cli {
                 rt.block_on(wrapd::app::run(&config, mode))
             }
             Cmd::Service { config } => wrapd::app::run_service(config),
-            Cmd::Install | Cmd::Uninstall => {
-                anyhow::bail!(
-                    "install/uninstall (PROTOCOL.md 16.13) are not implemented in this build"
-                )
+            Cmd::Install {
+                profile,
+                mode,
+                data_dir,
+                bin,
+                config,
+                policy,
+                pki,
+                manifest,
+                firewall_remote,
+                no_firewall,
+                start,
+                dry_run,
+            } => {
+                let opts = install::InstallOptions {
+                    profile,
+                    mode,
+                    data_dir: absolute(data_dir)?,
+                    bin: binary(bin)?,
+                    config: config.map(absolute).transpose()?,
+                    policy: policy.map(absolute).transpose()?,
+                    pki: pki.map(absolute).transpose()?,
+                    manifest: manifest.map(absolute).transpose()?,
+                    firewall_remote,
+                    no_firewall,
+                    start,
+                };
+                install::install(&opts, dry_run, &mut std::io::stdout().lock())
+            }
+            Cmd::Uninstall {
+                data_dir,
+                bin,
+                manifest,
+                purge,
+                dry_run,
+            } => {
+                let opts = install::UninstallOptions {
+                    data_dir: absolute(data_dir)?,
+                    bin: binary(bin)?,
+                    manifest: manifest.map(absolute).transpose()?,
+                    purge,
+                };
+                install::uninstall(&opts, dry_run, &mut std::io::stdout().lock())
             }
             Cmd::Cert { cmd } => run_cert(cmd),
             Cmd::VerifyAudit { dir } => {

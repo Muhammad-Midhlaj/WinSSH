@@ -1,6 +1,7 @@
 //! All Win32 access of `wrapd` (INTERFACES.md, `win`). This is the only module tree that
 //! contains `unsafe`; every `unsafe` block carries a `// SAFETY:` comment.
 
+pub mod accounts;
 pub mod acl;
 pub mod codepage;
 pub mod env;
