@@ -117,6 +117,9 @@ async fn install_start_stop_uninstall() {
         policy.display().to_string(),
         pki_src.display().to_string(),
     );
+    // The repository's manifest; build.rs embedded its resources in the wrapd.exe under test.
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("wrap.man");
+    let manifest_s = manifest.display().to_string();
     let install_args = [
         "install",
         "--profile",
@@ -129,6 +132,8 @@ async fn install_start_stop_uninstall() {
         &policy_s,
         "--pki",
         &pki_s,
+        "--manifest",
+        &manifest_s,
         // The container has no Windows Defender Firewall service (mpssvc); 16.9 is not exercised.
         "--no-firewall",
     ];
@@ -179,6 +184,16 @@ async fn install_start_stop_uninstall() {
     assert!(who.trim().ends_with("\\wraprunner"), "whoami: {who}");
     drop(c);
 
+    // The retention task's call (15.9): the CLI finds the service's pipe, checks its server is
+    // the service process and gets a `rotate` record; a file that still exists is refused.
+    let (ok, out) = wrapd(&["audit-note", "retention", "wrap-20200101.jsonl"]);
+    assert!(
+        ok && out.contains("rotate record"),
+        "audit-note failed:\n{out}"
+    );
+    let (ok, out) = wrapd(&["audit-note", "retention", "wrap-20200101.txt"]);
+    assert!(!ok && out.contains("not an audit file name"), "{out}");
+
     // Idempotent: a second install converges without errors while the service runs.
     let (ok, out) = wrapd(&install_args);
     assert!(ok, "second install failed:\n{out}");
@@ -188,7 +203,39 @@ async fn install_start_stop_uninstall() {
     // Stop, then uninstall (keeping data first, then purging).
     stop_service();
     assert_eq!(service_state(), Some(ServiceState::Stopped));
-    let (ok, out) = wrapd(&["uninstall", "--data-dir", &data_s]);
+
+    // The final seal reached WRAP/Operational as event 1101 and renders from wrapd.exe's
+    // embedded message table (16.12, 15.7).
+    let (seal_seq, seal_hash) = last_seal(&data.join("audit"));
+    assert!(
+        audit_records(&data.join("audit"))
+            .iter()
+            .any(|r| r["type"] == "rotate"
+                && r["reason"] == "retention"
+                && r["file"]
+                    .as_str()
+                    .is_some_and(|f| f.ends_with("wrap-20200101.jsonl"))),
+        "no retention rotate record"
+    );
+    let want = format!("Audit seal at seq {seal_seq}: cumulative hash {seal_hash} over");
+    let events = wevtutil_wait(1101, &want);
+    assert!(
+        events.contains(&want),
+        "final seal {seal_seq} {seal_hash} not in the Event Log:\n{events}"
+    );
+    let events = wevtutil_wait(1303, "Policy loaded.");
+    assert!(
+        events.contains("Policy loaded."),
+        "no policy_load mirror:\n{events}"
+    );
+
+    let (ok, out) = wrapd(&[
+        "uninstall",
+        "--data-dir",
+        &data_s,
+        "--manifest",
+        &manifest_s,
+    ]);
     assert!(ok, "uninstall failed:\n{out}");
     assert_eq!(service_state(), None, "service still registered");
     assert!(!account_exists("WrapRunner") && !account_exists("WrapAuditRetention"));
@@ -198,5 +245,82 @@ async fn install_start_stop_uninstall() {
     );
     let (ok, out) = wrapd(&["uninstall", "--data-dir", &data_s, "--purge"]);
     assert!(ok, "purge failed:\n{out}");
+    assert!(
+        !Command::new(r"C:\Windows\System32\wevtutil.exe")
+            .args(["gp", "WRAP-wrapd"])
+            .output()
+            .expect("wevtutil gp")
+            .status
+            .success(),
+        "publisher still registered after uninstall"
+    );
     assert!(!data.exists(), "--purge left {}", data.display());
+}
+
+/// Every record in the audit directory, in file order.
+fn audit_records(dir: &Path) -> Vec<serde_json::Value> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("audit dir")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .flat_map(|f| {
+            std::fs::read_to_string(f)
+                .expect("audit file")
+                .lines()
+                .map(|l| serde_json::from_str(l).expect("audit record"))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// `(seq, cumulative_hash)` of the last `seal` record in the audit directory.
+fn last_seal(dir: &Path) -> (u64, String) {
+    let records = audit_records(dir);
+    let v = records
+        .iter()
+        .rev()
+        .find(|v| v["type"] == "seal")
+        .expect("a seal record");
+    (
+        v["seq"].as_u64().expect("seq"),
+        v["cumulative_hash"].as_str().expect("hash").to_owned(),
+    )
+}
+
+/// [`wevtutil_query`] until its text contains `want` or 15 s pass: the Event Log service reads
+/// the provider's ETW buffers asynchronously (about once a second).
+fn wevtutil_wait(id: u16, want: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let text = wevtutil_query(id);
+        if text.contains(want) || Instant::now() > deadline {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The rendered text of the `WRAP/Operational` events with `id`, newest first.
+fn wevtutil_query(id: u16) -> String {
+    let out = Command::new(r"C:\Windows\System32\wevtutil.exe")
+        .args([
+            "qe",
+            "WRAP/Operational",
+            &format!("/q:*[System[(EventID={id})]]"),
+            "/rd:true",
+            "/f:text",
+        ])
+        .output()
+        .expect("wevtutil qe");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "wevtutil qe failed: {text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text
 }

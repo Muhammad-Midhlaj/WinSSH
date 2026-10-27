@@ -105,8 +105,11 @@ mod cli {
         AuditNote {
             /// The note kind (`retention`).
             kind: String,
-            /// The file the note names.
+            /// The bare name of the deleted audit file (`wrap-YYYYMMDD.jsonl`).
             file: String,
+            /// The service's pipe, for a `--dev` instance (default: the installed service's).
+            #[arg(long)]
+            pipe: Option<String>,
         },
     }
 
@@ -365,10 +368,23 @@ mod cli {
                 println!("{report:#?}");
                 Ok(())
             }
-            Cmd::AuditNote { kind, file } => {
-                anyhow::bail!(
-                    "audit-note {kind} {file}: appending to the live chain needs the running service, which this build does not expose"
-                )
+            Cmd::AuditNote { kind, file, pipe } => {
+                use wrapd::audit_note::{self, NoteRequest};
+                // The installed service must be the pipe's server (15.9); a console-mode host
+                // has no service entry, and `--pipe` names a `--dev` instance's pipe.
+                let expect = match &pipe {
+                    Some(_) => None,
+                    None => audit_note::service_pid()?,
+                };
+                if expect.is_none() && pipe.is_none() {
+                    eprintln!(
+                        "note: no wrapd service is installed; sending to a console-mode host"
+                    );
+                }
+                let name = pipe.unwrap_or_else(|| audit_note::PIPE_NAME.to_owned());
+                let seq = audit_note::send(&name, &NoteRequest { kind, file }, expect)?;
+                println!("rotate record {seq} written");
+                Ok(())
             }
         }
     }

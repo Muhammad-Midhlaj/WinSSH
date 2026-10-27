@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Instrumentation manifest of the WRAP-wrapd provider and the WRAP/Operational channel
+  (docs/PROTOCOL.md 16.12).
+
+  build.rs compiles this file with `mc.exe -um` and `rc.exe` and links the resulting resources into
+  wrapd.exe; `wrapd install` registers it with
+  `wevtutil im wrap.man /rf:<wrapd.exe> /mf:<wrapd.exe>` (the file names below are placeholders the
+  /rf and /mf switches replace).
+
+  The values here are the contract with src/win/eventlog.rs: provider GUID, channel value 16 (the
+  first channel, so mc.exe gives it keyword bit 63), task 0, opcode win:Info, version 0, and one
+  event per id with the template matching the strings the service writes, in order. A unit test in
+  eventlog.rs checks the ids and the GUID against this file.
+-->
+<instrumentationManifest
+    xmlns="http://schemas.microsoft.com/win/2004/08/events"
+    xmlns:win="http://manifests.microsoft.com/win/2004/08/windows/events"
+    xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <instrumentation>
+    <events>
+      <provider
+          name="WRAP-wrapd"
+          guid="{ed7df5b2-4f3a-5802-a38d-9d4a85eefd46}"
+          symbol="WRAP_WRAPD_PROVIDER"
+          resourceFileName="wrapd.exe"
+          messageFileName="wrapd.exe"
+          message="$(string.Provider.Name)">
+
+        <channels>
+          <channel
+              chid="Operational"
+              name="WRAP/Operational"
+              type="Operational"
+              enabled="true"
+              value="16"
+              symbol="WRAP_OPERATIONAL"
+              message="$(string.Channel.Operational)"/>
+        </channels>
+
+        <templates>
+          <!-- 1101: a seal (15.7). -->
+          <template tid="Seal">
+            <data name="Seq" inType="win:UnicodeString"/>
+            <data name="CumulativeHash" inType="win:UnicodeString"/>
+            <data name="Count" inType="win:UnicodeString"/>
+          </template>
+          <!-- Mirrors of audit records: the record's seq and its canonical JSON. -->
+          <template tid="Record">
+            <data name="Seq" inType="win:UnicodeString"/>
+            <data name="Record" inType="win:UnicodeString"/>
+          </template>
+          <!-- 1504: takeover cap reached (8.3). -->
+          <template tid="TakeoverCap">
+            <data name="Sid" inType="win:UnicodeString"/>
+            <data name="Principal" inType="win:UnicodeString"/>
+            <data name="Count" inType="win:UnicodeString"/>
+          </template>
+          <!-- 1601: kill_process. -->
+          <template tid="KillProcess">
+            <data name="Sid" inType="win:UnicodeString"/>
+            <data name="Principal" inType="win:UnicodeString"/>
+            <data name="RequestId" inType="win:UnicodeString"/>
+            <data name="Result" inType="win:UnicodeString"/>
+          </template>
+          <!-- 1801: superseded at the relay (14.5). -->
+          <template tid="Superseded">
+            <data name="HostUri" inType="win:UnicodeString"/>
+            <data name="Relay" inType="win:UnicodeString"/>
+          </template>
+        </templates>
+
+        <events>
+          <event value="1101" version="0" level="win:Informational" opcode="win:Info"
+              channel="Operational" template="Seal" symbol="WRAP_SEAL"
+              message="$(string.Event.1101)"/>
+          <event value="1102" version="0" level="win:Error" opcode="win:Info"
+              channel="Operational" template="Record" symbol="WRAP_UNCLEAN_SHUTDOWN"
+              message="$(string.Event.1102)"/>
+          <event value="1201" version="0" level="win:Warning" opcode="win:Info"
+              channel="Operational" template="Record" symbol="WRAP_AUTH_FAIL"
+              message="$(string.Event.1201)"/>
+          <event value="1202" version="0" level="win:Warning" opcode="win:Info"
+              channel="Operational" template="Record" symbol="WRAP_AUTH_FAIL_CERT_TIME"
+              message="$(string.Event.1202)"/>
+          <event value="1301" version="0" level="win:Error" opcode="win:Info"
+              channel="Operational" template="Record" symbol="WRAP_POLICY_LOAD_FAILED"
+              message="$(string.Event.1301)"/>
+          <event value="1302" version="0" level="win:Warning" opcode="win:Info"
+              channel="Operational" template="Record" symbol="WRAP_POLICY_WARNING"
+              message="$(string.Event.1302)"/>
+          <event value="1303" version="0" level="win:Informational" opcode="win:Info"
+              channel="Operational" template="Record" symbol="WRAP_POLICY_LOADED"
+              message="$(string.Event.1303)"/>
+          <!-- Written at Information or Error; the level of the written descriptor wins. -->
+          <event value="1401" version="0" level="win:Informational" opcode="win:Info"
+              channel="Operational" template="Record" symbol="WRAP_CRL_LOAD"
+              message="$(string.Event.1401)"/>
+          <event value="1501" version="0" level="win:Informational" opcode="win:Info"
+              channel="Operational" template="Record" symbol="WRAP_SESSION_OPEN"
+              message="$(string.Event.1501)"/>
+          <event value="1502" version="0" level="win:Informational" opcode="win:Info"
+              channel="Operational" template="Record" symbol="WRAP_SESSION_CLOSE"
+              message="$(string.Event.1502)"/>
+          <event value="1503" version="0" level="win:Warning" opcode="win:Info"
+              channel="Operational" template="Record" symbol="WRAP_SESSION_TAKEOVER"
+              message="$(string.Event.1503)"/>
+          <event value="1504" version="0" level="win:Error" opcode="win:Info"
+              channel="Operational" template="TakeoverCap" symbol="WRAP_TAKEOVER_CAP"
+              message="$(string.Event.1504)"/>
+          <event value="1601" version="0" level="win:Informational" opcode="win:Info"
+              channel="Operational" template="KillProcess" symbol="WRAP_KILL_PROCESS"
+              message="$(string.Event.1601)"/>
+          <event value="1701" version="0" level="win:Error" opcode="win:Info"
+              channel="Operational" template="Record" symbol="WRAP_SCRATCH_TAMPER"
+              message="$(string.Event.1701)"/>
+          <event value="1801" version="0" level="win:Warning" opcode="win:Info"
+              channel="Operational" template="Superseded" symbol="WRAP_SUPERSEDED"
+              message="$(string.Event.1801)"/>
+        </events>
+      </provider>
+    </events>
+  </instrumentation>
+
+  <localization>
+    <resources culture="en-US">
+      <stringTable>
+        <string id="Provider.Name" value="WRAP host service"/>
+        <string id="Channel.Operational" value="WRAP/Operational"/>
+        <string id="Event.1101" value="Audit seal at seq %1: cumulative hash %2 over %3 records."/>
+        <string id="Event.1102" value="The previous run of wrapd left no final seal (unclean shutdown). Audit record %1: %2"/>
+        <string id="Event.1201" value="Agent authentication failed. Audit record %1: %2"/>
+        <string id="Event.1202" value="Agent authentication failed on certificate validity time; check the agent's clock. Audit record %1: %2"/>
+        <string id="Event.1301" value="Policy load failed; the previous policy stays in force. Audit record %1: %2"/>
+        <string id="Event.1302" value="Policy loaded with warnings. Audit record %1: %2"/>
+        <string id="Event.1303" value="Policy loaded. Audit record %1: %2"/>
+        <string id="Event.1401" value="CRL load. Audit record %1: %2"/>
+        <string id="Event.1501" value="Session opened. Audit record %1: %2"/>
+        <string id="Event.1502" value="Session closed. Audit record %1: %2"/>
+        <string id="Event.1503" value="Session taken over by a newer connection. Audit record %1: %2"/>
+        <string id="Event.1504" value="Takeover cap reached for session %1 of %2 (%3 takeovers); the session was closed."/>
+        <string id="Event.1601" value="Session %1 of %2 killed a process (request %3): %4"/>
+        <string id="Event.1701" value="Scratch tamper detected. Audit record %1: %2"/>
+        <string id="Event.1801" value="This host (%1) was superseded at relay %2 by another connection with the same identity."/>
+      </stringTable>
+    </resources>
+  </localization>
+</instrumentationManifest>

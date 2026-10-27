@@ -6,8 +6,12 @@
 //!   configured relay URI and pins). It sends `relay_register {host_id, ttl_ms}`, then keeps the
 //!   registration alive with `heartbeat` (every `limits.heartbeat_ms`, and at least three times
 //!   per `register_ttl_ms`), answers `relay_open` and carries `relay_seal` (14.7, through
-//!   [`Countersigning`]). On stop it deregisters with `goodbye {reason:"service_stop"}` (16.10
-//!   step 2).
+//!   [`Countersigning`]). On stop (16.10 step 2) it stops accepting pairings (`relay_open` is
+//!   refused with `shutting_down`) but keeps the registration until the stop sequence has
+//!   written the final seal (step 7, [`FinalSeal`](crate::relay_countersign::FinalSeal)), sends
+//!   that seal as `relay_seal`, waits up to
+//!   [`FINAL_COUNTERSIGN_WAIT`](crate::relay_countersign::FINAL_COUNTERSIGN_WAIT) for the
+//!   countersignature, and then deregisters with `goodbye {reason:"service_stop"}`.
 //! - **Data connections** (14.4): for every `relay_open` the host answers `{}` at once and opens
 //!   a *new* outer connection, sends `relay_data {pairing_id, role:"host"}`, waits for
 //!   `{paired:true}` and then runs the inner TLS **server** handshake over the outer stream and
@@ -55,6 +59,13 @@ mod ops {
 
 /// How long the host waits for the relay's answer to its `goodbye` on stop.
 const DEREGISTER_WAIT: Duration = Duration::from_millis(2_000);
+/// How long the stop sequence lets the relay client finish after the final seal: the
+/// countersignature round trip, the deregistration, and some slack.
+pub const STOP_LINGER: Duration = Duration::from_millis(
+    crate::relay_countersign::FINAL_COUNTERSIGN_WAIT.as_millis() as u64
+        + DEREGISTER_WAIT.as_millis() as u64
+        + 500,
+);
 /// Extra time a data connection waits for `{paired}` past the pairing's `expires_ms`.
 const PAIRING_SLACK_MS: i64 = 2_000;
 /// Inbound control frames buffered between the reader task and the control loop.
@@ -305,8 +316,40 @@ async fn control_session(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
     let mut heartbeat: Option<(RequestId, Instant)> = None;
+    // After `stop`: no new pairings; the registration lives on for the final seal (16.10).
+    let mut draining = false;
+    let mut final_rx = ctx.final_seal.subscribe();
+    // The final seal's `seq` and how long to wait for its countersignature.
+    let mut final_wait: Option<(u64, Instant)> = None;
 
     loop {
+        if draining && final_wait.is_none() {
+            let fin = *final_rx.borrow_and_update();
+            if let Some(f) = fin {
+                if f.countersign && countersign.enabled() {
+                    final_wait = Some((
+                        f.seq,
+                        Instant::now() + crate::relay_countersign::FINAL_COUNTERSIGN_WAIT,
+                    ));
+                } else {
+                    deregister(&mut out, &mut inbox).await;
+                    return Outcome::Stopped;
+                }
+            }
+        }
+        if let Some((seq, until)) = final_wait {
+            let answered = countersign.answered_through() >= seq;
+            if answered || Instant::now() >= until {
+                if !answered {
+                    tracing::error!(
+                        seal_seq = seq,
+                        "ALERT: the final seal was not countersigned before deregistering"
+                    );
+                }
+                deregister(&mut out, &mut inbox).await;
+                return Outcome::Stopped;
+            }
+        }
         let id = RequestId::new_now();
         if let Some(req) = countersign.next_request(id) {
             let env = Envelope::req(ops::SEAL, id, None, body(&req));
@@ -315,12 +358,21 @@ async fn control_session(
                 return lost(true, anyhow!(e).context("sending relay_seal"));
             }
         }
+        let final_deadline = final_wait.map(|(_, until)| until);
         tokio::select! {
             biased;
-            () = stop.cancelled() => {
-                deregister(&mut out, &mut inbox).await;
-                return Outcome::Stopped;
+            () = stop.cancelled(), if !draining => {
+                tracing::info!("stopping: relay pairings refused; registration kept for the final seal (16.10)");
+                draining = true;
             }
+            r = final_rx.changed(), if draining && final_wait.is_none() => {
+                if r.is_err() {
+                    // The context is gone: nothing more will be sealed.
+                    deregister(&mut out, &mut inbox).await;
+                    return Outcome::Stopped;
+                }
+            }
+            () = sleep_until_opt(final_deadline) => {}
             f = inbox.recv() => {
                 let frame = match f {
                     None => return lost(true, anyhow!("relay closed the control connection")),
@@ -337,7 +389,7 @@ async fn control_session(
                 }
                 match env.kind {
                     Kind::Req => {
-                        if let Err(e) = answer(ctx, cfg, &mut out, &env, &relay_id).await {
+                        if let Err(e) = answer(ctx, cfg, &mut out, &env, &relay_id, draining).await {
                             return lost(true, anyhow!(e).context("answering the relay"));
                         }
                     }
@@ -382,6 +434,14 @@ async fn control_session(
     }
 }
 
+/// Sleeps until `at`, or forever without one (for use inside `select!`).
+async fn sleep_until_opt(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// A relay `goodbye` event ends the control connection (14.3, 14.5).
 fn goodbye_outcome(env: &Envelope, registered: bool) -> Option<Outcome> {
     if env.kind != Kind::Evt || env.op != ops::GOODBYE {
@@ -415,11 +475,16 @@ async fn answer(
     out: &mut ControlWriter,
     env: &Envelope,
     relay_id: &str,
+    draining: bool,
 ) -> Result<(), FrameError> {
     let Some(id) = env.id else {
         return Ok(());
     };
     match env.op.as_str() {
+        ops::OPEN if draining => {
+            let e = ErrorObject::new(ErrorCode::ShuttingDown, "the host is stopping (16.10)");
+            out.send(Envelope::res_err(id, &env.op, None, e)).await
+        }
         ops::OPEN => match env.body_as::<RelayOpenReq>() {
             Ok(open) => {
                 out.send(Envelope::res_ok(env, body(&RelayOpenRes {})))
@@ -454,8 +519,8 @@ async fn answer(
     }
 }
 
-/// Deregisters on stop (16.10 step 2): `goodbye {reason:"service_stop"}`, a short wait for the
-/// answer, `close_notify`.
+/// Deregisters on stop (16.10, after the final seal): `goodbye {reason:"service_stop"}`, a short
+/// wait for the answer, `close_notify`.
 async fn deregister(
     out: &mut ControlWriter,
     inbox: &mut mpsc::Receiver<Result<Frame, FrameError>>,

@@ -32,6 +32,21 @@ use crate::audit::{
 /// Receives every seal the audit log writes (the newest one; older unread ones are dropped).
 pub type SealFeed = watch::Receiver<Option<SealInfo>>;
 
+/// How long the relay client waits, after the stop sequence wrote the final seal, for the relay
+/// to countersign it before deregistering (16.10 step 7).
+pub const FINAL_COUNTERSIGN_WAIT: std::time::Duration = std::time::Duration::from_millis(2_000);
+
+/// Published by the stop sequence once the final seal is on disk (16.10 step 7), for the relay
+/// client: countersign seal `seq` (if `countersign`) and then deregister.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalSeal {
+    /// The final seal's `seq` (0 if it could not be written).
+    pub seq: u64,
+    /// Whether to wait for its countersignature (`false` on `SERVICE_CONTROL_SHUTDOWN`, whose
+    /// budget has no room for it, and when the final records failed).
+    pub countersign: bool,
+}
+
 /// An [`EventLogSink`] that forwards everything to `inner` and publishes each seal (event
 /// 1101) on a `watch` channel.
 struct SealTap {
@@ -183,6 +198,11 @@ impl Countersigning {
         };
         self.inflight = Some((id, seal));
         Some(req)
+    }
+
+    /// `seq` of the newest seal the relay answered (countersigned or refused).
+    pub fn answered_through(&self) -> u64 {
+        self.done_seq
     }
 
     /// Whether `id` is the `relay_seal` in flight.

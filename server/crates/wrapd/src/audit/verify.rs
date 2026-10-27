@@ -41,8 +41,10 @@ pub struct VerifyReport {
     pub bad_lines: Vec<(PathBuf, usize)>,
 }
 
-/// Tracks the "final seal" condition of 15.7/15.9 across records: the last record is a `seal`
-/// and the last record before it that is neither a `seal` nor a `rotate` is `service_stop`.
+/// Tracks the "final seal" condition of 15.7/15.9 across records: ignoring `countersign`
+/// records (the final seal's countersignature follows it, 16.10 step 7), the last record is a
+/// `seal` and the last record before it that is neither a `seal` nor a `rotate` is
+/// `service_stop`.
 #[derive(Debug, Default, Clone)]
 pub(super) struct StopTracker {
     last_type: Option<String>,
@@ -52,6 +54,9 @@ pub(super) struct StopTracker {
 impl StopTracker {
     /// Feeds the next record's `type`.
     pub fn push(&mut self, ty: &str) {
+        if ty == "countersign" {
+            return;
+        }
         if ty != "seal" && ty != "rotate" {
             self.last_significant = Some(ty.to_owned());
         }

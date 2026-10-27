@@ -6,8 +6,8 @@
 //! strings (one `win:UnicodeString` per string, in order), so an off-box collector can verify a
 //! seal without the message file.
 //!
-//! The descriptor values below are the contract with `wrap.man` (not yet in the repository; the
-//! manifest MUST use them): provider `WRAP-wrapd` with [`PROVIDER_GUID`], channel
+//! The descriptor values below are the contract with `crates/wrapd/wrap.man`, which `build.rs`
+//! compiles into `wrapd.exe` (a unit test checks the two agree): provider `WRAP-wrapd` with [`PROVIDER_GUID`], channel
 //! `WRAP/Operational` with `value="16"` (the first channel `mc.exe` numbers), which `mc.exe` gives
 //! the channel keyword bit 63 ([`CHANNEL_KEYWORD`]); task 0, opcode 0 (`win:Info`), version 0; one
 //! event per id of 16.12 with the level of [`EventLevel`].
@@ -227,5 +227,44 @@ mod tests {
     #[test]
     fn provider_guid_is_name_derived() {
         assert_eq!(eventsource_guid(PROVIDER_NAME), PROVIDER_GUID);
+    }
+
+    /// `wrap.man` declares the provider, channel and every event id this module writes, with the
+    /// level of 16.12 (the descriptors `mc.exe` generates from it must equal ours).
+    #[test]
+    fn manifest_matches_descriptors() {
+        let man = include_str!("../../wrap.man");
+        assert!(man.contains(&format!("name=\"{PROVIDER_NAME}\"")));
+        assert!(man.contains("guid=\"{ed7df5b2-4f3a-5802-a38d-9d4a85eefd46}\""));
+        assert!(man.contains(&format!("value=\"{CHANNEL}\"")));
+        assert_eq!(
+            man.matches("chid=").count(),
+            1,
+            "one channel: keyword bit 63"
+        );
+        let events = [
+            (ids::SEAL, "win:Informational"),
+            (ids::UNCLEAN_SHUTDOWN, "win:Error"),
+            (ids::AUTH_FAIL, "win:Warning"),
+            (ids::AUTH_FAIL_CERT_TIME, "win:Warning"),
+            (ids::POLICY_LOAD_FAILED, "win:Error"),
+            (ids::POLICY_WARNING, "win:Warning"),
+            (ids::POLICY_LOADED, "win:Informational"),
+            (ids::CRL_LOAD, "win:Informational"),
+            (ids::SESSION_OPEN, "win:Informational"),
+            (ids::SESSION_CLOSE, "win:Informational"),
+            (ids::SESSION_TAKEOVER, "win:Warning"),
+            (ids::TAKEOVER_CAP, "win:Error"),
+            (ids::KILL_PROCESS, "win:Informational"),
+            (ids::SCRATCH_TAMPER, "win:Error"),
+            (ids::SUPERSEDED, "win:Warning"),
+        ];
+        for (id, level) in events {
+            let decl = format!(
+                "<event value=\"{id}\" version=\"0\" level=\"{level}\" opcode=\"win:Info\""
+            );
+            assert!(man.contains(&decl), "wrap.man lacks {decl}");
+        }
+        assert_eq!(man.matches("<event value=").count(), events.len());
     }
 }

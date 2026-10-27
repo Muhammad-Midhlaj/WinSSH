@@ -18,3 +18,7 @@
 *.p12 binary
 *.der binary
 *.vhdx binary
+
+# mc.exe output for wrap.man, consumed byte for byte by rc.exe (crates/wrapd/build.rs)
+server/crates/wrapd/eventlog/* binary
+*.man  text eol=lf

@@ -9,6 +9,7 @@ pub mod eventlog;
 pub mod handle;
 pub mod impersonate;
 pub mod job;
+pub mod notepipe;
 pub mod paths;
 pub mod pipes;
 pub mod privileges;

@@ -253,5 +253,46 @@ async fn execute_through_the_relay_and_countersign_a_seal() {
         .expect("clean stop");
     let report = wrapd::audit::verify(&data.join("audit")).expect("audit chain verifies");
     assert!(report.records > 0);
+    assert!(
+        report.ends_clean,
+        "a countersign after the final seal is a clean stop"
+    );
+
+    // The final seal (16.10 step 7) is countersigned before the host deregisters: the log ends
+    // service_stop, seal, countersign of that seal, and the relay holds its own record of it.
+    let records = host_records(&data.join("audit"));
+    let tail: Vec<&str> = records[records.len() - 3..]
+        .iter()
+        .map(|r| r["type"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(tail, ["service_stop", "seal", "countersign"], "log tail");
+    let final_seal = &records[records.len() - 2];
+    let last = &records[records.len() - 1];
+    assert_eq!(last["seal_seq"], final_seal["seq"]);
+    assert_eq!(last["cumulative_hash"], final_seal["cumulative_hash"]);
+    let relay_side =
+        wrap_relay::audit::countersigns_for(&relay_dir.join("audit"), &host_uri.to_string())
+            .expect("relay countersign export");
+    assert!(
+        relay_side
+            .iter()
+            .any(|r| r.get("seal_seq") == Some(&final_seal["seq"])),
+        "the relay has no record of the final seal: {relay_side:?}"
+    );
+
+    // The next start sees the clean stop (the first host releases the ledger first).
+    drop(host);
+    let host = app::start(&config, RunMode::Dev).await.expect("restart");
+    let starts: Vec<_> = host_records(&data.join("audit"))
+        .into_iter()
+        .filter(|r| r["type"] == json!("service_start"))
+        .collect();
+    assert_eq!(
+        starts.last().expect("restart record")["prev_shutdown"],
+        json!("clean")
+    );
+    host.stop(StopRequest::Stop, None)
+        .await
+        .expect("clean stop after restart");
     relay.shutdown().await;
 }

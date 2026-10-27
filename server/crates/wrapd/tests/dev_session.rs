@@ -190,3 +190,103 @@ async fn second_hello_is_a_frame_error() {
         .await
         .expect("clean stop");
 }
+
+/// `wrapd audit-note` (15.9): a retention note becomes a `rotate` record in the live chain; a
+/// note naming a file that still exists, or no audit file at all, is refused; after STOP the
+/// pipe is gone and the final seal stays the last record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_note_appends_retention_rotate() {
+    use wrapd::audit_note::{self, NoteRequest};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("wrap");
+    std::fs::create_dir_all(&data).expect("data dir");
+    let pki = wrapd::cert::generate_test_pki(&dir.path().join("pki")).expect("test pki");
+    let config = write_config(&data, &pki);
+    let host = app::start(&config, RunMode::Dev)
+        .await
+        .expect("wrapd starts");
+    let pipe = host.note_pipe().expect("audit-note pipe").to_owned();
+    let note = |file: &str| {
+        let pipe = pipe.clone();
+        let req = NoteRequest {
+            kind: "retention".to_owned(),
+            file: file.to_owned(),
+        };
+        tokio::task::spawn_blocking(move || audit_note::send(&pipe, &req, Some(std::process::id())))
+    };
+
+    let seq = note("wrap-20200101.jsonl")
+        .await
+        .expect("task")
+        .expect("retention note accepted");
+    assert!(seq > 0);
+
+    let live = std::fs::read_dir(data.join("audit"))
+        .expect("audit dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| wrapd::audit::is_log_file_name(n))
+        .expect("current audit file");
+    let err = note(&live)
+        .await
+        .expect("task")
+        .expect_err("existing file refused");
+    assert!(format!("{err:#}").contains("still exists"), "{err:#}");
+    let err = note(r"..\wrapd.toml")
+        .await
+        .expect("task")
+        .expect_err("bad name refused");
+    assert!(
+        format!("{err:#}").contains("not an audit file name"),
+        "{err:#}"
+    );
+    // The pipe is served by this process; anyone else is not the service.
+    let pipe2 = pipe.clone();
+    let err = tokio::task::spawn_blocking(move || {
+        let req = NoteRequest {
+            kind: "retention".to_owned(),
+            file: "wrap-20200102.jsonl".to_owned(),
+        };
+        audit_note::send(&pipe2, &req, Some(std::process::id() + 1))
+    })
+    .await
+    .expect("task")
+    .expect_err("wrong server refused");
+    assert!(format!("{err:#}").contains("nothing sent"), "{err:#}");
+
+    host.stop(StopRequest::Stop, None)
+        .await
+        .expect("clean stop");
+    let gone = note("wrap-20200103.jsonl").await.expect("task");
+    assert!(gone.is_err(), "the pipe outlived STOP");
+
+    let report = wrapd::audit::verify(&data.join("audit")).expect("audit chain verifies");
+    assert!(report.records > 0);
+    let mut records = Vec::new();
+    for e in std::fs::read_dir(data.join("audit")).expect("audit dir") {
+        let p = e.expect("entry").path();
+        if p.extension().is_some_and(|x| x == "jsonl") {
+            for line in std::fs::read_to_string(&p).expect("audit file").lines() {
+                records.push(serde_json::from_str::<Value>(line).expect("record"));
+            }
+        }
+    }
+    let rotate = records
+        .iter()
+        .find(|r| r["type"] == "rotate" && r["reason"] == "retention")
+        .expect("retention rotate record");
+    assert_eq!(rotate["seq"], json!(seq));
+    assert!(rotate["file"]
+        .as_str()
+        .is_some_and(|f| f.ends_with(r"\wrap-20200101.jsonl")));
+    assert_eq!(rotate["next_file"], Value::Null);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["type"] == "rotate" && r["reason"] == "retention")
+            .count(),
+        1
+    );
+    assert_eq!(records.last().expect("records")["type"], json!("seal"));
+}

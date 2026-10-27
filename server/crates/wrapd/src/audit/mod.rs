@@ -33,6 +33,12 @@ use crate::identity::HostIdentity;
 
 pub use capture::{CaptureWriter, CAPTURE_DIR};
 pub use file::day_of;
+
+/// Whether `name` is an audit log file name: `wrap-YYYYMMDD.jsonl`, or `wrap-YYYYMMDD-<n>.jsonl`
+/// after a size rotation (15.1). Such a name never contains a path separator.
+pub fn is_log_file_name(name: &str) -> bool {
+    file::parse_name(name).is_some()
+}
 pub use records::*;
 pub use verify::{verify, VerifyReport};
 
@@ -321,8 +327,10 @@ fn scan(dir: &Path) -> Result<Scan, AuditError> {
     };
     let mut last: Option<(u64, String)> = None;
     let mut last_seal_seq = None;
-    // Types seen walking backward, until the clean/unclean decision is made.
+    // Types seen walking backward, until the clean/unclean decision is made. `countersign`
+    // records are transparent: the final seal's countersignature follows it (16.10 step 7).
     let mut decided: Option<PrevShutdown> = None;
+    let mut tail_seen = false;
     let mut first_seq = 1;
     'files: for (_, _, path) in files.iter().rev() {
         let mut lines = ReverseLines::open(path)?;
@@ -350,8 +358,9 @@ fn scan(dir: &Path) -> Result<Scan, AuditError> {
             }
             first_seq = seq;
             let ty = str_field(&map, "type").unwrap_or_default();
-            if decided.is_none() {
-                let is_last = last.as_ref().is_some_and(|(s, _)| *s == seq);
+            if decided.is_none() && ty != "countersign" {
+                let is_last = !tail_seen;
+                tail_seen = true;
                 if is_last && ty != "seal" {
                     decided = Some(PrevShutdown::Unclean);
                 } else if ty == "service_stop" {

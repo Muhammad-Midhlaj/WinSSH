@@ -20,6 +20,8 @@ pub mod tls;
 #[cfg(windows)]
 pub mod app;
 #[cfg(windows)]
+pub mod audit_note;
+#[cfg(windows)]
 pub mod authz;
 #[cfg(windows)]
 pub mod install;

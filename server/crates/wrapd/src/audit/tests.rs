@@ -593,6 +593,70 @@ fn reopen_detects_clean_and_unclean_shutdowns_and_resumes_the_chain() {
     assert!(report.bad_lines.is_empty());
 }
 
+/// The final seal's countersignature follows it (16.10 step 7) and does not make the stop
+/// unclean, for the next start or for `verify-audit`; a countersign alone after data records
+/// is no final seal.
+#[test]
+fn countersign_after_the_final_seal_is_still_a_clean_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = 1_792_943_990_000;
+    let countersign = |seal: &SealInfo| {
+        Record::Countersign(Countersign {
+            seal_seq: seal.seq,
+            cumulative_hash: seal.cumulative_hash.clone(),
+            relay_fp: HOST_FP.into(),
+            signature: "MEUCIQ==".into(),
+            relay_ts: t0,
+            relay_audit_seq: 911,
+        })
+    };
+    {
+        let (log, _, _) = open_log(&dir, AuditCfg::default());
+        log.append_at(service_start(true, PrevShutdown::None, DIGEST), t0)
+            .unwrap();
+        log.append_at(
+            Record::ServiceStop(ServiceStop {
+                reason: StopReason::Stop,
+                sessions_closed: 0,
+                jobs_terminated: 0,
+                duration_ms: 1,
+            }),
+            t0 + 1,
+        )
+        .unwrap();
+        let seal = log.seal_at(t0 + 2).unwrap();
+        log.append_at(countersign(&seal), t0 + 3).unwrap();
+    }
+    let report = verify(&dir.path().join("audit")).unwrap();
+    assert!(report.ends_clean);
+    let (log, info, _) = open_log(&dir, AuditCfg::default());
+    assert_eq!(info.prev_shutdown, PrevShutdown::Clean);
+    assert_eq!(info.last_record_seq, Some(4));
+    assert_eq!(log.current_seq(), 4);
+
+    // A run that crashed after a countersign of an interior seal: unclean.
+    log.append_at(service_start(false, PrevShutdown::Clean, DIGEST), t0 + 10)
+        .unwrap();
+    let seal = log.seal_at(t0 + 11).unwrap();
+    log.append_at(
+        Record::PolicyLoad(PolicyLoad {
+            ok: true,
+            trigger: LoadTrigger::Start,
+            policy_digest: Some(DIGEST.into()),
+            rules: Some(1),
+            error: None,
+            warnings: vec![],
+        }),
+        t0 + 12,
+    )
+    .unwrap();
+    log.append_at(countersign(&seal), t0 + 13).unwrap();
+    drop(log);
+    let (_, info, _) = open_log(&dir, AuditCfg::default());
+    assert_eq!(info.prev_shutdown, PrevShutdown::Unclean);
+    assert!(!verify(&dir.path().join("audit")).unwrap().ends_clean);
+}
+
 #[test]
 fn auth_fail_is_batched_and_coalesced_per_source_address() {
     let dir = tempfile::tempdir().unwrap();

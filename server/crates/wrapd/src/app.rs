@@ -91,6 +91,9 @@ pub struct AppContext {
     pub eventlog: Arc<dyn EventLogSink>,
     /// The latest audit seal, for relay countersigning (14.7).
     pub seal_feed: crate::relay_countersign::SealFeed,
+    /// Set by the stop sequence once the final seal is written (16.10 step 7): the relay client
+    /// countersigns it, then deregisters.
+    pub final_seal: tokio::sync::watch::Sender<Option<crate::relay_countersign::FinalSeal>>,
     /// Ledger timing (table 18).
     pub ledger_cfg: LedgerCfg,
     /// Frame caps in force.
@@ -293,6 +296,10 @@ pub struct App {
     background: CancellationToken,
     transport_stop: CancellationToken,
     transport: Mutex<Option<JoinHandle<anyhow::Result<()>>>>,
+    /// The `wrapd audit-note` pipe (15.9), when its listener started.
+    note_pipe: Option<String>,
+    /// Stops the audit-note listener (16.10 step 2: nothing may follow the final seal).
+    note_stop: CancellationToken,
 }
 
 impl std::fmt::Debug for App {
@@ -554,6 +561,7 @@ pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App> {
         shutdown: CancellationToken::new(),
         eventlog: sink,
         seal_feed,
+        final_seal: tokio::sync::watch::channel(None).0,
         sessions_dir,
         ids: Identities {
             service_sid,
@@ -666,6 +674,28 @@ pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App> {
         });
     }
 
+    // `wrapd audit-note` (15.9). Not fatal: a name taken by another process only stops retention
+    // notes, which the retention task then reports as failed.
+    let note_stop = CancellationToken::new();
+    let note_pipe = {
+        let name = crate::audit_note::pipe_name(mode == RunMode::Dev);
+        let started = ctx.service_token.user_sid().and_then(|owner| {
+            crate::audit_note::start(
+                Arc::clone(&ctx.audit),
+                name.clone(),
+                &owner,
+                note_stop.clone(),
+            )
+        });
+        match started {
+            Ok(()) => Some(name),
+            Err(e) => {
+                tracing::error!(pipe = %name, error = %e, "audit-note pipe not started; retention deletions will not be recorded");
+                None
+            }
+        }
+    };
+
     let transport_stop = CancellationToken::new();
     let transport = tokio::spawn(crate::transport::run(
         Arc::clone(&ctx),
@@ -677,10 +707,17 @@ pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App> {
         background,
         transport_stop,
         transport: Mutex::new(Some(transport)),
+        note_pipe,
+        note_stop,
     })
 }
 
 impl App {
+    /// The `wrapd audit-note` pipe name (15.9), if its listener is running.
+    pub fn note_pipe(&self) -> Option<&str> {
+        self.note_pipe.as_deref()
+    }
+
     /// Resolves if the transport task ends on its own (a fatal transport error).
     pub async fn transport_failed(&self) -> anyhow::Error {
         let handle = self.transport.lock().take();
@@ -741,6 +778,7 @@ impl App {
         // Step 2: stop listeners / dialers; no new sessions.
         ctx.sessions.set_stopping();
         self.transport_stop.cancel();
+        self.note_stop.cancel();
 
         // Step 4 (before the grace): every running job is marked `completed`/`service_stop`.
         let sessions = ctx.sessions.all();
@@ -796,24 +834,39 @@ impl App {
         });
         let audit = Arc::clone(&ctx.audit);
         let ledger = Arc::clone(&ctx.ledger);
-        let final_records = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let final_records = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
             audit.append(rec).context("service_stop audit")?;
             ledger.set_clean_stop(true).context("ledger clean stop")?;
-            audit.seal().context("final seal")?;
+            let seal = audit.seal().context("final seal")?;
             audit.flush().context("audit flush")?;
-            Ok(())
+            Ok(seal.seq)
         })
         .await
         .context("final audit task")?;
+        // In relay mode the control connection is still up (step 2 only stopped new pairings):
+        // the final seal is countersigned like any other (14.7), then the host deregisters. The
+        // shutdown branch has no budget for the round trip.
+        let countersign = req != StopRequest::Shutdown && final_records.is_ok();
+        ctx.final_seal
+            .send_replace(Some(crate::relay_countersign::FinalSeal {
+                seq: final_records.as_ref().map_or(0, |s| *s),
+                countersign,
+            }));
 
         // Step 8: background tasks end; the caller reports SERVICE_STOPPED.
         self.background.cancel();
         let _ = ctx.port.stop();
-        checkpoints.cancel();
         let transport = self.transport.lock().take();
         if let Some(t) = transport {
-            let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+            let linger = if countersign {
+                crate::transport::relay_client::STOP_LINGER
+            } else {
+                Duration::from_millis(500)
+            };
+            let _ = tokio::time::timeout(linger, t).await;
         }
+        checkpoints.cancel();
+        let final_records = final_records.map(|_| ());
         ctx.shutdown.cancel();
         tracing::info!(elapsed_ms = t0.elapsed().as_millis() as u64, "stopped");
         final_records

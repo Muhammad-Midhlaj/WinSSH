@@ -109,6 +109,10 @@ const AUDIT_FILE_DENY: u32 = 0x0002 | 0x0100 | 0x0010 | 0x0001_0000 | 0x0004_000
 /// 15.1 audit files, service SID allow: `FILE_APPEND_DATA | FILE_READ_DATA |
 /// FILE_READ_ATTRIBUTES | SYNCHRONIZE`.
 const AUDIT_FILE_ALLOW: u32 = 0x0004 | 0x0001 | 0x0080 | 0x0010_0000;
+/// 15.1 audit directory object, service SID deny: `FILE_DELETE_CHILD | DELETE | WRITE_DAC |
+/// WRITE_OWNER`. Under the `system` profile the process is also `SYSTEM`, whose `FULL` grant
+/// would otherwise include `FILE_DELETE_CHILD`; the service SID in the token makes this bind.
+const AUDIT_DIR_DENY: u32 = 0x0040 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000;
 /// `FILE_ATTRIBUTE_REPARSE_POINT`.
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
@@ -839,6 +843,7 @@ pub fn plan_install(o: &InstallOptions) -> Result<Vec<Step>> {
         ));
     }
     let audit_aces = vec![
+        deny(Trustee::Service, AUDIT_DIR_DENY, 0),
         deny(Trustee::Service, AUDIT_FILE_DENY, IO | OI),
         allow(Trustee::Service, AUDIT_DIR_SERVICE, 0),
         allow(Trustee::Administrators, READ, 0),
@@ -2155,7 +2160,7 @@ mod tests {
         has("create local account WrapAuditRetention (random password, rotated on every install; removed from BUILTIN\\Users)");
         has("add WrapAuditRetention to WRAP Audit Operators");
         // 15.1 audit DACL, exactly.
-        has("audit with protected DACL [NT SERVICE\\wrapd:DENY 0xD0112(OI|IO), NT SERVICE\\wrapd:0x1000A3, Administrators:READ, WRAP Audit Operators:FULL, SYSTEM:FULL, NT SERVICE\\wrapd:0x100085(OI|IO), OWNER RIGHTS:0x20000(OI|IO), Administrators:READ(OI|IO), WRAP Audit Operators:FULL(OI|IO)]");
+        has("audit with protected DACL [NT SERVICE\\wrapd:DENY 0xD0040, NT SERVICE\\wrapd:DENY 0xD0112(OI|IO), NT SERVICE\\wrapd:0x1000A3, Administrators:READ, WRAP Audit Operators:FULL, SYSTEM:FULL, NT SERVICE\\wrapd:0x100085(OI|IO), OWNER RIGHTS:0x20000(OI|IO), Administrators:READ(OI|IO), WRAP Audit Operators:FULL(OI|IO)]");
         has("capture with protected DACL [NT SERVICE\\wrapd:DENY");
         has("ledger with protected DACL [SYSTEM:FULL(OI|CI), Administrators:FULL(OI|CI), NT SERVICE\\wrapd:MODIFY(OI|CI)]");
         has("sessions with protected DACL [SYSTEM:FULL(OI|CI), NT SERVICE\\wrapd:FULL(OI|CI)]");
