@@ -1823,6 +1823,7 @@ dependencies = [
  "windows",
  "windows-service",
  "wrap-proto",
+ "wrap-relay",
  "x509-parser 0.17.0",
 ]
 

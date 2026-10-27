@@ -14,9 +14,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::{json, Value};
-use tokio::io::{ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
 use wrap_proto::envelope::{Envelope, Kind};
 use wrap_proto::frame::{encode_frame, read_frame, Caps, Frame};
 use wrap_proto::ids::{RequestId, Sid};
@@ -58,10 +57,16 @@ impl ServerCertVerifier for AcceptAny {
     }
 }
 
+/// Any byte stream the inner TLS runs over (TCP, or an outer relay TLS stream).
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+type Io = Box<dyn Stream>;
+
 /// One client connection.
 pub struct Client {
-    rd: ReadHalf<TlsStream<TcpStream>>,
-    wr: WriteHalf<TlsStream<TcpStream>>,
+    rd: ReadHalf<Io>,
+    wr: WriteHalf<Io>,
     seq: u64,
     last_in: u64,
     caps: Caps,
@@ -69,7 +74,8 @@ pub struct Client {
     pub sid: Option<Sid>,
 }
 
-fn connector(agent: &Issued) -> tokio_rustls::TlsConnector {
+/// The inner TLS client configuration of the test agent (host certificate not verified).
+pub fn connector(agent: &Issued) -> tokio_rustls::TlsConnector {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let key = rustls_pemfile::private_key(&mut agent.key_pem.as_bytes())
         .expect("agent key PEM")
@@ -88,11 +94,20 @@ impl Client {
     /// Connects and completes the TLS handshake.
     pub async fn connect(addr: SocketAddr, agent: &Issued) -> Client {
         let tcp = TcpStream::connect(addr).await.expect("tcp connect");
+        Client::connect_over(tcp, agent).await
+    }
+
+    /// Runs the inner TLS client handshake over an existing stream (relay mode, 4.3).
+    pub async fn connect_over<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        stream: S,
+        agent: &Issued,
+    ) -> Client {
         let tls = connector(agent)
-            .connect(ServerName::try_from("wrap-host").expect("server name"), tcp)
+            .connect(ServerName::try_from("wrap-host").expect("server name"), stream)
             .await
             .expect("tls handshake");
-        let (rd, wr) = tokio::io::split(tls);
+        let io: Io = Box::new(tls);
+        let (rd, wr) = tokio::io::split(io);
         Client {
             rd,
             wr,
@@ -209,6 +224,66 @@ impl Client {
     }
 }
 
+/// Writes `wrapd.toml` and `policy.toml` for a dev-mode relay host (16.14) dialling the relay at
+/// `relay_addr`, whose certificate is `wrap://relay/<relay name of the PKI>`.
+pub fn write_relay_config(
+    data_dir: &Path,
+    pki: &wrapd::cert::TestPki,
+    relay_addr: SocketAddr,
+) -> PathBuf {
+    write_policy(data_dir);
+    let relay_uri = pki.relay.uri.as_ref().expect("relay URI");
+    let config = format!(
+        "[host]
+mode = \"relay\"
+data_dir = '{data}'
+
+[relay]
+addr = \"{relay_addr}\"
+uri = \"{relay_uri}\"
+
+[tls]
+host_cert = '{hc}'
+host_key = '{hk}'
+agents_ca = '{ca}'
+relays_ca = '{rca}'
+root = '{root}'
+",
+        data = data_dir.display(),
+        hc = pki.host.cert_path.display(),
+        hk = pki.host.key_path.display(),
+        ca = pki.agents_ca.cert_path.display(),
+        rca = pki.relays_ca.cert_path.display(),
+        root = pki.root.cert_path.display(),
+    );
+    let path = data_dir.join("wrapd.toml");
+    std::fs::write(&path, config).expect("wrapd.toml");
+    path
+}
+
+/// Writes the test `policy.toml` (every verb for `wrap://agent/*`, cmd.exe, `<data>\out`).
+fn write_policy(data_dir: &Path) {
+    let out_dir = data_dir.join("out");
+    std::fs::create_dir_all(&out_dir).expect("out dir");
+    let policy = format!(
+        "[defaults]
+env_allow = [\"WRAP_*\"]
+
+[[rule]]
+principal = \"wrap://agent/*\"
+allowed_verbs = [\"hello\",\"execute\",\"stream_output\",\"write_stdin\",\"read_file\",\"write_file\",\"list_processes\",\"kill_process\",\"heartbeat\",\"goodbye\"]
+exec_allowlist = ['C:\\Windows\\System32\\cmd.exe']
+read_roots = ['{data}']
+write_roots = ['{out}']
+run_as_allowed = [\"restricted\"]
+default_run_as = \"restricted\"
+",
+        data = data_dir.display(),
+        out = out_dir.display(),
+    );
+    std::fs::write(data_dir.join("policy.toml"), policy).expect("policy.toml");
+}
+
 /// Writes `wrapd.toml` and `policy.toml` for a dev-mode listen host on loopback.
 pub fn write_config(data_dir: &Path, pki: &wrapd::cert::TestPki) -> PathBuf {
     // `listen.bind` must name a port (1..65535): take a free one.
@@ -216,8 +291,7 @@ pub fn write_config(data_dir: &Path, pki: &wrapd::cert::TestPki) -> PathBuf {
         .and_then(|l| l.local_addr())
         .expect("free port")
         .port();
-    let out_dir = data_dir.join("out");
-    std::fs::create_dir_all(&out_dir).expect("out dir");
+    write_policy(data_dir);
     let config = format!(
         "[host]\nmode = \"listen\"\ndata_dir = '{data}'\n\n[listen]\nbind = \"127.0.0.1:{port}\"\n\n[tls]\nhost_cert = '{hc}'\nhost_key = '{hk}'\nagents_ca = '{ca}'\n",
         data = data_dir.display(),
@@ -225,12 +299,6 @@ pub fn write_config(data_dir: &Path, pki: &wrapd::cert::TestPki) -> PathBuf {
         hk = pki.host.key_path.display(),
         ca = pki.agents_ca.cert_path.display(),
     );
-    let policy = format!(
-        "[defaults]\nenv_allow = [\"WRAP_*\"]\n\n[[rule]]\nprincipal = \"wrap://agent/*\"\nallowed_verbs = [\"hello\",\"execute\",\"stream_output\",\"write_stdin\",\"read_file\",\"write_file\",\"list_processes\",\"kill_process\",\"heartbeat\",\"goodbye\"]\nexec_allowlist = ['C:\\Windows\\System32\\cmd.exe']\nread_roots = ['{data}']\nwrite_roots = ['{out}']\nrun_as_allowed = [\"restricted\"]\ndefault_run_as = \"restricted\"\n",
-        data = data_dir.display(),
-        out = out_dir.display(),
-    );
-    std::fs::write(data_dir.join("policy.toml"), policy).expect("policy.toml");
     let path = data_dir.join("wrapd.toml");
     std::fs::write(&path, config).expect("wrapd.toml");
     path

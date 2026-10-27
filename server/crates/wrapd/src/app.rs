@@ -89,6 +89,8 @@ pub struct AppContext {
     pub shutdown: CancellationToken,
     /// Event Log mirror for events the session layer and verbs emit themselves (16.12).
     pub eventlog: Arc<dyn EventLogSink>,
+    /// The latest audit seal, for relay countersigning (14.7).
+    pub seal_feed: crate::relay_countersign::SealFeed,
     /// Ledger timing (table 18).
     pub ledger_cfg: LedgerCfg,
     /// Frame caps in force.
@@ -354,6 +356,8 @@ pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App> {
             Arc::new(NoopSink)
         }
     };
+    // Every seal is also published for relay countersigning (14.7, 15.7).
+    let (sink, seal_feed) = crate::relay_countersign::tap(sink);
 
     // TLS first: the host identity comes from host.crt (16.14).
     let hub = Arc::new(AuditHub::default());
@@ -549,6 +553,7 @@ pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App> {
         service_token,
         shutdown: CancellationToken::new(),
         eventlog: sink,
+        seal_feed,
         sessions_dir,
         ids: Identities {
             service_sid,
