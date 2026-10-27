@@ -465,10 +465,8 @@ mod tests {
         // SAFETY: index 0 exists.
         unsafe { GetAce(acl.as_ptr(), 0, &mut first) }.expect("GetAce");
         // SAFETY: an ACE begins with ACE_HEADER.
-        assert_eq!(
-            unsafe { (*(first as *const ACE_HEADER)).AceType },
-            ACCESS_DENIED_ACE_TYPE
-        );
+        let first_type = unsafe { (*(first as *const ACE_HEADER)).AceType };
+        assert_eq!(first_type, ACCESS_DENIED_ACE_TYPE);
         // Removing OWNER RIGHTS and adding nothing leaves two ACEs.
         // SAFETY: `acl` is valid for the call.
         let rebuilt =
