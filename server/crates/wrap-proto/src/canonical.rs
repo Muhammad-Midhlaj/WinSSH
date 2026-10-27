@@ -300,4 +300,20 @@ mod tests {
             arg_digest("op", &json!({}), b"")
         );
     }
+
+    #[test]
+    fn arg_digest_with_no_payload_hashes_the_empty_string_as_pay() {
+        // 10.2: __pay is SHA-256("") when there is no payload.
+        let expected_input = r#"{"__op":"heartbeat","__pay":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#;
+        assert_eq!(
+            arg_digest("heartbeat", &json!({}), b""),
+            sha256_hex(expected_input.as_bytes())
+        );
+        let body = json!({"job_id":"01a173ca51dc7c1d9e2f3a4b5c6d7e8f","tree":true});
+        let expected_input = r#"{"__op":"kill_process","__pay":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","job_id":"01a173ca51dc7c1d9e2f3a4b5c6d7e8f","tree":true}"#;
+        assert_eq!(
+            arg_digest("kill_process", &body, b""),
+            sha256_hex(expected_input.as_bytes())
+        );
+    }
 }

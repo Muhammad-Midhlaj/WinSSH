@@ -544,6 +544,78 @@ mod tests {
             assert_eq!(serde_json::from_str::<Evt>(s).unwrap(), e);
         }
         assert!(serde_json::from_str::<Kind>("\"request\"").is_err());
+        // 7.5 rule 6, 19: `evt` is open-ended; an unknown name decodes and is never re-sent.
+        assert_eq!(
+            serde_json::from_str::<Evt>("\"progress\"").unwrap(),
+            Evt::Unknown
+        );
+        assert!(serde_json::to_string(&Evt::Unknown).is_err());
+    }
+
+    #[test]
+    fn unknown_evt_is_exempt_from_the_id_rule_but_known_ones_are_not() {
+        let mut ev = Envelope::evt("execute", None, None, Evt::Output, json!({}));
+        assert_eq!(ev.missing_field(), Some("id"));
+        ev.evt = Some(Evt::Unknown);
+        assert_eq!(ev.missing_field(), None);
+        ev.evt = Some(Evt::Goodbye);
+        assert_eq!(ev.missing_field(), None);
+        ev.evt = None;
+        assert_eq!(ev.missing_field(), Some("evt"));
+    }
+
+    #[test]
+    fn error_messages_are_capped_at_1024_chars() {
+        let e = ErrorObject::new(ErrorCode::Internal, "é".repeat(5_000));
+        assert_eq!(e.message.chars().count(), limits::MAX_ERR_MESSAGE_LEN);
+        assert!(e.message.ends_with('…'));
+        let exact = "x".repeat(limits::MAX_ERR_MESSAGE_LEN);
+        assert_eq!(ErrorObject::new(ErrorCode::Internal, exact.clone()).message, exact);
+    }
+
+    #[test]
+    fn redact_literals_drops_values_and_keeps_names() {
+        assert_eq!(
+            redact_literals(r#"invalid type: string "hunter2", expected u64"#),
+            r#"invalid type: string "…", expected u64"#
+        );
+        assert_eq!(
+            redact_literals(r#"invalid type: string "a \"quoted\" secret", expected u64"#),
+            r#"invalid type: string "…", expected u64"#
+        );
+        assert_eq!(
+            redact_literals("missing field `program`"),
+            "missing field `program`"
+        );
+        let long = format!("unknown variant `{}`", "v".repeat(100));
+        assert_eq!(
+            redact_literals(&long),
+            format!("unknown variant `{}…`", "v".repeat(64))
+        );
+    }
+
+    #[test]
+    fn a_huge_mistyped_body_yields_a_short_error_that_still_encodes() {
+        #[derive(Debug, Deserialize)]
+        struct Body {
+            #[allow(dead_code)]
+            timeout_ms: u64,
+        }
+        let secret = "x".repeat(65_000);
+        let env = Envelope::req(
+            "execute",
+            RequestId::ZERO,
+            None,
+            json!({ "timeout_ms": secret }),
+        );
+        let err = env.body_as::<Body>().unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(err.message.chars().count() <= limits::MAX_ERR_MESSAGE_LEN);
+        assert!(!err.message.contains("xxxx"), "7.6: the value is not echoed");
+        assert!(err.message.contains("execute"));
+        let mut res = Envelope::res_err(RequestId::ZERO, "execute", None, err);
+        res.seq = 1;
+        assert!(crate::frame::encode_frame(&res, b"", &crate::frame::Caps::default()).is_ok());
     }
 
     #[test]

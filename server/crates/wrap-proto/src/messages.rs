@@ -475,10 +475,12 @@ pub struct ExecuteReq {
     #[serde(default)]
     pub stdin: StdinMode,
     /// Wall-clock limit from spawn to exit, at least 1; `None` means `limits.exec_timeout_default_ms`.
-    #[serde(default)]
+    /// Typed `int`, not `int|null`: omitted when `None`, never sent as `null` (7.5 rule 7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    /// Identity to run under; `None` means `policy.default_run_as`.
-    #[serde(default)]
+    /// Identity to run under; `None` means `policy.default_run_as`. Omitted when `None` (7.5
+    /// rule 7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as: Option<RunAs>,
     /// Use the user's full token; only with `user:<name>` and `policy.elevation_allowed`. Default `false`.
     #[serde(default)]
@@ -486,8 +488,9 @@ pub struct ExecuteReq {
     /// Code page the child will write, `1..65535`; `null` means the host's `GetOEMCP()`. Default `null`.
     #[serde(default)]
     pub codepage: Option<u32>,
-    /// Cap on retained capture per channel; `None` means `limits.max_output_bytes`.
-    #[serde(default)]
+    /// Cap on retained capture per channel; `None` means `limits.max_output_bytes`. Omitted when
+    /// `None` (7.5 rule 7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<u64>,
     /// Audit-only label, at most 256 characters. Default `""`.
     #[serde(default)]
@@ -999,6 +1002,54 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(Scope::All).unwrap(), json!("all"));
         assert!(serde_json::from_value::<ExitReason>(json!("TimedOut")).is_err());
+    }
+
+    #[test]
+    fn execute_req_never_emits_null_for_fields_not_typed_t_or_null() {
+        let e: ExecuteReq = serde_json::from_value(json!({"program": "cmd.exe"})).unwrap();
+        let v = serde_json::to_value(&e).unwrap();
+        for f in ["timeout_ms", "run_as", "max_output_bytes"] {
+            assert!(
+                v.get(f).is_none(),
+                "7.5 rule 7: {f} is typed int/string, so it is absent, never null"
+            );
+        }
+        // `T|null` fields are required on the wire (present, possibly null; appendix A).
+        for f in ["raw_cmdline", "cwd", "codepage"] {
+            assert_eq!(v.get(f), Some(&serde_json::Value::Null), "{f}");
+        }
+        assert_eq!(v["args"], json!([]));
+        assert_eq!(v["stdin"], json!("none"));
+        assert_eq!(v["elevated"], json!(false));
+        let back: ExecuteReq = serde_json::from_value(v).unwrap();
+        assert_eq!(back, e);
+        // Set values are still sent.
+        let e: ExecuteReq = serde_json::from_value(
+            json!({"program": "cmd.exe", "timeout_ms": 5, "max_output_bytes": 0}),
+        )
+        .unwrap();
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["timeout_ms"], json!(5));
+        assert_eq!(v["max_output_bytes"], json!(0));
+    }
+
+    #[test]
+    fn exit_code_is_an_unsigned_dword_never_sign_mangled() {
+        let base = json!({"exit_code": 3_221_225_477u32, "reason": "exited", "duration_ms": 1,
+            "stdout_bytes": 0, "stderr_bytes": 0, "stdout_sha256": "", "stderr_sha256": "",
+            "truncated": false, "last_stdout_seq": 0, "last_stderr_seq": 0});
+        let e: ExitInfo = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(e.exit_code, 0xC000_0005);
+        assert_eq!(
+            serde_json::to_value(&e).unwrap()["exit_code"],
+            json!(3_221_225_477u32)
+        );
+        let mut neg = base;
+        neg["exit_code"] = json!(-1_073_741_819);
+        assert!(
+            serde_json::from_value::<ExitInfo>(neg).is_err(),
+            "9.2: a sign-mangled exit code is rejected"
+        );
     }
 
     #[test]

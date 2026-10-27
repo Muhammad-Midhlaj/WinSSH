@@ -6,8 +6,6 @@
 //! `cumulative_hash` is the `hash` of the last record it covers (15.6, 15.7). The relay's chain
 //! is built the same way with `relay_uri` in place of `host_uri` (14.7).
 
-use std::collections::HashMap;
-
 use serde_json::{Map, Value};
 
 use crate::canonical::{canonical_json, sha256_hex};
@@ -137,9 +135,11 @@ pub enum ChainError {
         /// The hash of that record.
         expected: String,
     },
-    /// A seal's `count`, `first_seq` and `last_seq` do not describe one contiguous range (15.7).
+    /// A seal's `count`, `first_seq` and `last_seq` do not describe one contiguous range, or the
+    /// range does not end at the record just before the seal (`last_seq != seq - 1`): a seal is
+    /// appended immediately after the last record it covers (15.6, 15.7).
     #[error(
-        "seal {seq}: count {count} does not match first_seq {first_seq}..=last_seq {last_seq}"
+        "seal {seq}: count {count}, first_seq {first_seq}..=last_seq {last_seq} do not describe the records just before it"
     )]
     SealRange {
         /// The seal's `seq`.
@@ -180,18 +180,20 @@ fn field_u64(
 
 /// Verifies a run of consecutive records (15.4, 15.9 `verify-audit`): recomputes every `hash`,
 /// checks that each `prev` is the previous record's `hash` and each `seq` the previous plus one,
-/// and checks every `seal` (15.7): `cumulative_hash` must equal the `hash` of the record its
-/// `last_seq` names and `count` must equal `last_seq − first_seq + 1`.
+/// and checks every `seal` (15.7): it covers the records up to the one just before it
+/// (`last_seq == seq − 1`), `count` equals `last_seq − first_seq + 1` (or is 0), and
+/// `cumulative_hash` equals the `hash` of record `last_seq` (15.6: "which is also this seal's
+/// `prev`"). Memory use is constant whatever the length of the run.
 ///
 /// The run may start anywhere: the first record's `prev` is only checked when its `seq` is 1 (it
-/// must then be [`ZERO_HASH`]), and a seal whose `last_seq` precedes the run is not checked. The
-/// error names the first divergent record.
+/// must then be [`ZERO_HASH`]), and the `cumulative_hash` of a seal that is the first record of
+/// the run is not checked (the record it covers is outside the run). Hostile numbers are
+/// reported as errors, never by panicking. The error names the first divergent record.
 pub fn verify_records<'a>(
     records: impl Iterator<Item = &'a Map<String, Value>>,
 ) -> Result<ChainSummary, ChainError> {
     let mut summary = ChainSummary::default();
     let mut previous: Option<(u64, String)> = None;
-    let mut hashes: HashMap<u64, String> = HashMap::new();
 
     for record in records {
         let expected_seq = previous.as_ref().map_or(1, |(s, _)| s.saturating_add(1));
@@ -246,8 +248,11 @@ pub fn verify_records<'a>(
             let last_seq = field_u64(record, seq, "last_seq")?;
             let first_seq = field_u64(record, seq, "first_seq")?;
             let count = field_u64(record, seq, "count")?;
+            let span = last_seq
+                .checked_sub(first_seq)
+                .and_then(|d| d.checked_add(1));
             let range_ok =
-                count == 0 || (last_seq >= first_seq && last_seq - first_seq + 1 == count);
+                (count == 0 || span == Some(count)) && seq.checked_sub(1) == Some(last_seq);
             if !range_ok {
                 return Err(ChainError::SealRange {
                     seq,
@@ -256,7 +261,8 @@ pub fn verify_records<'a>(
                     last_seq,
                 });
             }
-            if let Some(covered) = hashes.get(&last_seq) {
+            // `last_seq == seq - 1`, so the covered record is the previous one of the run.
+            if let Some((_, covered)) = &previous {
                 if covered != cumulative {
                     return Err(ChainError::Seal {
                         seq,
@@ -270,7 +276,6 @@ pub fn verify_records<'a>(
             summary.last_seal_seq = Some(seq);
         }
 
-        hashes.insert(seq, computed.clone());
         summary.count += 1;
         summary.last_seq = seq;
         summary.last_hash.clone_from(&computed);
@@ -483,5 +488,58 @@ mod tests {
         let s = verify_records([&good_seal].into_iter()).unwrap();
         assert_eq!(s.seals, 0);
         assert_eq!(s.last_seal_seq, Some(3));
+    }
+
+    #[test]
+    fn hostile_seal_ranges_are_errors_not_panics() {
+        let mut chain = Chain::genesis();
+        let r1 = chain.append(obj(
+            json!({"ts": 1, "type": "service_start", "host_uri": "wrap://host/x"}),
+        ));
+        // `last_seq - first_seq + 1` would overflow u64.
+        for (first_seq, last_seq, count) in [
+            (0u64, u64::MAX, 1u64),
+            (0, u64::MAX, 5),
+            (u64::MAX, 0, 1),
+            (1, 1, u64::MAX),
+        ] {
+            let seal = chain.clone().append(obj(json!({"ts": 2, "type": "seal", "host_uri": "wrap://host/x", "cumulative_hash": r1["hash"], "count": count, "first_seq": first_seq, "last_seq": last_seq})));
+            assert!(
+                matches!(
+                    verify_records([&r1, &seal].into_iter()),
+                    Err(ChainError::SealRange { seq: 2, .. })
+                ),
+                "{first_seq}..={last_seq} count {count}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_seal_covers_the_records_just_before_it() {
+        let mut chain = Chain::genesis();
+        let r1 = chain.append(obj(
+            json!({"ts": 1, "type": "service_start", "host_uri": "wrap://host/x"}),
+        ));
+        let r2 = chain.append(obj(
+            json!({"ts": 2, "type": "policy_load", "host_uri": "wrap://host/x"}),
+        ));
+        // A self-consistent range that stops short of the seal (last_seq 1, seal seq 3) is
+        // refused: 15.6/15.7 append a seal right after the last record it covers.
+        let short = chain.clone().append(obj(json!({"ts": 3, "type": "seal", "host_uri": "wrap://host/x", "cumulative_hash": r1["hash"], "count": 1, "first_seq": 1, "last_seq": 1})));
+        assert!(matches!(
+            verify_records([&r1, &r2, &short].into_iter()),
+            Err(ChainError::SealRange {
+                seq: 3,
+                count: 1,
+                first_seq: 1,
+                last_seq: 1
+            })
+        ));
+        // Naming a record after the seal is refused too.
+        let ahead = chain.clone().append(obj(json!({"ts": 3, "type": "seal", "host_uri": "wrap://host/x", "cumulative_hash": r2["hash"], "count": 3, "first_seq": 1, "last_seq": 3})));
+        assert!(matches!(
+            verify_records([&r1, &r2, &ahead].into_iter()),
+            Err(ChainError::SealRange { seq: 3, .. })
+        ));
     }
 }

@@ -4,6 +4,8 @@ description = "WRAP v1 protocol library: framing, envelope, ids, canonical JSON,
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# `slice::as_chunks` (ids.rs) is stable since 1.88.
+rust-version = "1.88"
 
 [dependencies]
 serde.workspace = true
