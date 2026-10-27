@@ -6,7 +6,8 @@
 #
 # Requires Docker Desktop in Windows-container mode and the image built from test/windows-build
 # (default tag wrap-winbuild). The repository is bind-mounted at C:\src; the cargo registry and the
-# target directory live in named volumes so repeated runs are fast. The container runs as
+# target directory live in named volumes so repeated runs are fast. Set WRAP_WIN_TARGET_VOLUME to a
+# unique name when several checkouts build at once. The container runs as
 # ContainerAdministrator, which is what wrapd's --dev integration tests expect.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -17,8 +18,10 @@ esac
 image="${WRAP_WIN_IMAGE:-wrap-winbuild}"
 memory="${WRAP_WIN_MEMORY:-8g}"
 cpus="${WRAP_WIN_CPUS:-8}"
+# One target volume per checkout (git worktree) so parallel builds do not share a cargo lock.
+target_volume="${WRAP_WIN_TARGET_VOLUME:-wrap-win-target}"
 exec docker run --rm --isolation=hyperv -m "$memory" --cpus "$cpus" \
   -v "${repo}:C:\\src" \
   -v wrap-win-registry:C:\\rust\\cargo\\registry \
-  -v wrap-win-target:C:\\target \
+  -v "${target_volume}:C:\\target" \
   "$image" cargo "$@"
