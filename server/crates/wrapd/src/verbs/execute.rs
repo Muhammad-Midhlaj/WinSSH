@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use wrap_proto::canonical::arg_digest;
 use wrap_proto::envelope::{Envelope, ErrorCode, ErrorObject};
 use wrap_proto::ids::RequestId;
-use wrap_proto::messages::{ExecuteReq, ExecuteRes, JobState, RunAs, StdinMode};
+use wrap_proto::messages::{ExecuteReq, ExecuteRes, JobState, RunAs, ServiceProfile, StdinMode};
 
 use super::job::{self, Job, JobSpec};
 use super::{
@@ -94,7 +94,25 @@ pub async fn handle(
         .run_as
         .clone()
         .unwrap_or_else(|| sess.rule.default_run_as.clone());
+    // The effective rule is the policy rule intersected with what the service profile can
+    // provide (13.3, 16.2). What the rule allows but the profile cannot mint is
+    // `elevation_unavailable` (7.6), not `policy_denied`.
+    let unavailable = |what: String| {
+        ErrorObject::new(
+            ErrorCode::ElevationUnavailable,
+            format!(
+                "{what} is not available under the {} service profile",
+                match ctx.run.profile {
+                    ServiceProfile::System => "system",
+                    ServiceProfile::Virtual => "virtual",
+                }
+            ),
+        )
+    };
     if !sess.rule.run_as_allowed.contains(&run_as) {
+        if sess.rule.rule.run_as_allowed.contains(&run_as) {
+            return Err(unavailable(format!("run_as {run_as}")));
+        }
         return Err(denied(format!("run_as {run_as} is not allowed")));
     }
     if req.elevated {
@@ -102,6 +120,9 @@ pub async fn handle(
             return Err(bad("elevated requires run_as user:<name>"));
         }
         if !sess.rule.elevation_allowed {
+            if sess.rule.rule.elevation_allowed {
+                return Err(unavailable("elevation".to_owned()));
+            }
             return Err(denied("elevation is not allowed for this principal"));
         }
     }

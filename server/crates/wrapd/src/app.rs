@@ -415,6 +415,12 @@ pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App> {
             .context("restricted token")?;
         t.set_default_dacl(&token::default_dacl_aces(&logon, &service_sid))
             .context("restricted token default DACL")?;
+        if mode != RunMode::Dev {
+            // A restricted token passes an access check only if its restricting SIDs are granted
+            // too; the service's window station and desktop do not name its logon SID, so without
+            // these ACEs every child fails user32 initialisation (0xC0000142, 16.6).
+            winsta::grant(&logon).context("window station ACL for the restricted token")?;
+        }
         Some((Arc::new(t), logon))
     } else {
         None

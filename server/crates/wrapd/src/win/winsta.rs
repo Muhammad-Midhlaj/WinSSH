@@ -75,8 +75,8 @@ pub fn desktop_string() -> io::Result<String> {
 /// station `GENERIC_ALL` inherit-only (`CI | IO | OI`) and `WINSTA_ALL` (`NP`); on the desktop
 /// `DESKTOP_ALL`. Idempotent: earlier ACEs for the same SID are replaced, not duplicated.
 ///
-/// Callers skip this in `--dev` mode (same user) and for the `virtual` `restricted` token, whose
-/// logon SID is the service's own (16.6).
+/// Callers skip this in `--dev` mode (same user). Under `virtual` it runs once at start for the
+/// service's logon SID, the restricting SID that lets the shared `restricted` token pass (16.6).
 ///
 /// # Errors
 /// Returns an error if either object cannot be opened or its DACL cannot be rewritten.

@@ -8,9 +8,6 @@
     New-WrapTestEnvironment.ps1 started (env.json): a listen-mode host, a relay-mode host behind
     wrap-relay, and a direct-dial host that dials this machine. Every test is independent and
     prints PASS or FAIL; the exit code is the number of failures.
-
-    Plain assertions rather than Pester: the same file must run unchanged on 5.1 (Pester 3) and
-    7 (Pester 5), whose syntaxes differ.
 #>
 [CmdletBinding()]
 param(
@@ -25,50 +22,13 @@ $ErrorActionPreference = 'Stop'
 if (-not $Module) { $Module = Join-Path $PSScriptRoot '..\WrapClient\WrapClient.psd1' }
 # -File passes "a,b" as one string.
 $Only = @($Only | Where-Object { $_ } | ForEach-Object { $_ -split ',' })
-$E =Get-Content -LiteralPath $EnvFile -Raw | ConvertFrom-Json
+$E = Get-Content -LiteralPath $EnvFile -Raw | ConvertFrom-Json
 Import-Module $Module -Force
 $edition = "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
 Write-Host "WrapClient tests on $edition" -ForegroundColor Cyan
 
-$script:Results = New-Object System.Collections.Generic.List[object]
+. (Join-Path $PSScriptRoot 'WrapTestHelpers.ps1')
 
-function Test-Case([string]$Name, [scriptblock]$Body) {
-    if ($Only -and -not ($Only | Where-Object { $Name -like $_ })) { return }
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    try {
-        & $Body
-        $script:Results.Add([pscustomobject]@{ Name = $Name; Ok = $true; Ms = $sw.ElapsedMilliseconds; Error = $null })
-        Write-Host ("PASS  {0} ({1} ms)" -f $Name, $sw.ElapsedMilliseconds) -ForegroundColor Green
-    } catch {
-        $msg = "$($_.Exception.GetType().FullName): $($_.Exception.Message)`n$($_.ScriptStackTrace)"
-        $script:Results.Add([pscustomobject]@{ Name = $Name; Ok = $false; Ms = $sw.ElapsedMilliseconds; Error = $msg })
-        Write-Host ("FAIL  {0}`n      {1}" -f $Name, ($msg -replace "`n", "`n      ")) -ForegroundColor Red
-    } finally {
-        foreach ($s in @($script:Open)) { try { Disconnect-WrapSession -Session $s } catch { } }
-        $script:Open = @()
-    }
-}
-
-function Assert-Equal($Expected, $Actual, [string]$What = 'value') {
-    if ($Expected -is [string] -or $Actual -is [string]) {
-        if ([string]$Expected -cne [string]$Actual) {
-            $cp = { param($t) (([string]$t).ToCharArray() | ForEach-Object { '{0:X4}' -f [int]$_ }) -join ' ' }
-            throw "${What}: expected <$Expected>, got <$Actual>`n  expected U+ $(& $cp $Expected)`n  actual   U+ $(& $cp $Actual)"
-        }
-    } elseif ($Expected -ne $Actual) { throw "${What}: expected <$Expected>, got <$Actual>" }
-}
-function Assert-True([bool]$Condition, [string]$What) { if (-not $Condition) { throw "assertion failed: $What" } }
-function Assert-Throws([type]$Type, [scriptblock]$Body, [string]$Code) {
-    try { & $Body } catch {
-        $ex = $_.Exception
-        if (-not ($ex -is $Type)) { throw "expected $($Type.FullName), got $($ex.GetType().FullName): $($ex.Message)" }
-        if ($Code -and $ex.Code -ne $Code) { throw "expected code $Code, got $($ex.Code): $($ex.Message)" }
-        return $ex
-    }
-    throw "expected $($Type.FullName), nothing was thrown"
-}
-
-$script:Open = @()
 function Connect-Listen([string]$Pfx = $E.AgentPfx) {
     $s = Connect-WrapSession -Host $E.ListenAddr -HostUri $E.HostUri -Certificate $Pfx -TrustRoot $E.Trust -Label 'wrapclient-tests'
     $script:Open += $s
@@ -161,12 +121,22 @@ Test-Case 'connect, hello and policy (9.1)' {
     $s = Connect-Listen
     Assert-Equal 'alive' $s.State 'state'
     Assert-Equal 'wrap://agent/ci-07' $s.Principal 'principal'
-    Assert-Equal 'virtual' $s.ServiceProfile 'service profile (dev mode)'
+    Assert-Equal $E.ServiceProfile $s.ServiceProfile 'service profile'
     Assert-True ($s.Sid -cmatch '^[0-9a-f]{32}$') 'sid'
     $p = Get-WrapPolicy -Session $s
     Assert-True ($p.ExecAllowlist -contains $cmd) 'cmd.exe allowlisted'
     Assert-True ($p.AllowedVerbs -contains 'execute') 'execute allowed'
     Assert-True (Test-WrapSession -Session $s) 'heartbeat'
+}
+
+Test-Case 'jobs run as the policy''s default identity (16.3)' {
+    $s = Connect-Listen
+    $who = (Invoke-RemoteExecute -Session $s -Shell cmd -Command 'whoami').StdOut.Trim().ToLowerInvariant()
+    if ($E.ListenHost -eq 'Service' -and $E.ServiceProfile -eq 'system') {
+        Assert-True ($who.EndsWith('\wraprunner')) "runs as WrapRunner: $who"
+    } else {
+        Assert-True ($who -and -not $who.EndsWith('\wraprunner')) "runs as the service account (restricted): $who"
+    }
 }
 
 Test-Case 'a host presenting another name is rejected (5.6)' {
@@ -419,6 +389,4 @@ Test-Case 'direct-dial: Start-WrapListener hands out a session' {
 }
 
 # --- Summary -----------------------------------------------------------------------------------
-$failed = @($script:Results | Where-Object { -not $_.Ok })
-Write-Host ("{0}: {1} passed, {2} failed" -f $edition, ($script:Results.Count - $failed.Count), $failed.Count) -ForegroundColor $(if ($failed.Count) { 'Red' } else { 'Green' })
-exit $failed.Count
+exit (Complete-TestRun $edition)

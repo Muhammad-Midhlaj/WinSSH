@@ -1,0 +1,8 @@
+# wrapd and wrap-relay are deployed as single executables (16.13): link the C runtime statically
+# on Windows so that a plain Server Core host needs no Visual C++ redistributable (without it
+# wrapd.exe fails to start with STATUS_DLL_NOT_FOUND).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

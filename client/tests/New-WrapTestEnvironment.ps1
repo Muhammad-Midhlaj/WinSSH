@@ -4,16 +4,16 @@
     Builds a throwaway WRAP test environment and starts the hosts the WrapClient tests talk to.
 
 .DESCRIPTION
-    Runs inside the Windows build container (test/windows-build), under PowerShell 7 because the
-    agent PFX is assembled with X509Certificate2.CreateFromPemFile (.NET 5+). It
+    Runs inside a Windows container (the build image or test/host.Dockerfile) or the test VM,
+    under PowerShell 7 (test/pki.ps1 needs it). It
 
-      * issues the PKI of PROTOCOL.md 5.1 with `wrapd cert` (Root, the three class intermediates,
-        host build-07, agent ci-07, relay edge-01, and a second agent intruder-01 the
-        direct-dial endpoint does not accept),
-      * writes the client trust directory of 17.6 (root.crt, hosts-ca.crt, relays-ca.crt) and
-        agent PFX files,
-      * starts three `wrapd run --dev` hosts that share one policy: listen mode on 19727, relay
-        mode through a `wrap-relay` on 19728, and direct-dial mode dialling the agent on 19729,
+      * issues the PKI of PROTOCOL.md 5.1 with test/pki.ps1 (host build-07, relay edge-01, agent
+        ci-07, and a second agent intruder-01 the direct-dial endpoint does not accept),
+      * starts the listen-mode host on 19727: with -ListenHost Service the real service, installed
+        with `wrapd install --profile <InstallProfile>` (16.13) and running jobs as WrapRunner by default;
+        with -ListenHost Dev a `wrapd run --dev` process (restricted run-as),
+      * starts a `wrap-relay` on 19728 with a relay-mode `wrapd run --dev` host behind it, and a
+        direct-dial `wrapd run --dev` host dialling the agent on 19729,
       * writes env.json describing all of it for Invoke-WrapClientTests.ps1.
 
     Nothing here is secret or long-lived; it is regenerated on every run.
@@ -22,6 +22,9 @@
 param(
     [string]$Root = 'C:\wraptest',
     [string]$Bin = 'C:\target\debug',
+    [ValidateSet('Dev', 'Service')][string]$ListenHost = 'Dev',
+    [ValidateSet('system', 'virtual')][string]$InstallProfile = 'system',
+    [string]$Manifest,
     [int]$ListenPort = 19727,
     [int]$RelayPort = 19728,
     [int]$DialPort = 19729
@@ -38,41 +41,23 @@ foreach ($exe in $wrapd, $relayExe) {
 if (Test-Path -LiteralPath $Root) { Remove-Item -LiteralPath $Root -Recurse -Force }
 $null = New-Item -ItemType Directory -Path $Root
 
+$pkiScript = Join-Path $PSScriptRoot '..\..\test\pki.ps1'
+$pki = & $pkiScript -Wrapd $wrapd -Out (Join-Path $Root 'pki')
+$ca = $pki.Ca
+
 function Invoke-Native([string]$Exe, [string[]]$Arguments) {
     $out = & $Exe @Arguments 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { throw "$Exe $($Arguments -join ' ') failed ($LASTEXITCODE):`n$out" }
     return $out
 }
 
-# --- PKI (5.1, 5.10) -------------------------------------------------------------------------
-$ca = Join-Path $Root 'ca'
-$leaves = Join-Path $Root 'leaves'
-$null = New-Item -ItemType Directory -Path $ca, $leaves
-$null = Invoke-Native $wrapd @('cert', 'init-root', '--name', 'WRAP Test Root', '--ca-dir', $ca)
-foreach ($class in 'hosts', 'agents', 'relays') {
-    $null = Invoke-Native $wrapd @('cert', 'issue-ca', '--class', $class, '--ca-dir', $ca)
-}
-$null = Invoke-Native $wrapd @('cert', 'issue-host', '--name', 'build-07', '--ca-dir', $ca, '--out', $leaves)
-$null = Invoke-Native $wrapd @('cert', 'issue-relay', '--name', 'edge-01', '--ca-dir', $ca, '--out', $leaves)
-foreach ($agent in 'ci-07', 'intruder-01') {
-    $null = Invoke-Native $wrapd @('cert', 'issue-agent', '--name', $agent, '--ca-dir', $ca, '--out', $leaves)
-    # The PFX the module loads with UserKeySet (5.9): leaf and key, no password.
-    $pem = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPemFile(
-        (Join-Path $leaves "$agent.crt"), (Join-Path $leaves "$agent.key"))
-    [System.IO.File]::WriteAllBytes((Join-Path $Root "$agent.pfx"),
-        $pem.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx))
-}
-
-# The client trust directory of 17.6.
-$trust = Join-Path $Root 'trust'
-$null = New-Item -ItemType Directory -Path $trust
-foreach ($f in 'root.crt', 'hosts-ca.crt', 'relays-ca.crt') { Copy-Item (Join-Path $ca $f) (Join-Path $trust $f) }
-
 # --- Hosts -----------------------------------------------------------------------------------
 $files = Join-Path $Root 'files'           # read and write root of the policy
 $null = New-Item -ItemType Directory -Path $files
 $pwsh = (Get-Command pwsh.exe).Source
-$policy = @"
+function Get-Policy([string[]]$RunAs, [string]$Default) {
+    $allowed = ($RunAs | ForEach-Object { "`"$_`"" }) -join ', '
+    return @"
 [defaults]
 env_allow = ["WRAP_*"]
 
@@ -82,26 +67,51 @@ allowed_verbs = ["hello","execute","stream_output","write_stdin","read_file","wr
 exec_allowlist = ['C:\Windows\System32\cmd.exe', 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe', '$pwsh']
 read_roots = ['$files']
 write_roots = ['$files']
-run_as_allowed = ["restricted"]
-default_run_as = "restricted"
+run_as_allowed = [$allowed]
+default_run_as = "$Default"
 "@
+}
+$devPolicy = Get-Policy -RunAs 'restricted' -Default 'restricted'
 
 $tls = @"
 [tls]
-host_cert = '$leaves\build-07.crt'
-host_key = '$leaves\build-07.key'
+host_cert = '$($pki.HostCert)'
+host_key = '$($pki.HostKey)'
 agents_ca = '$ca\agents-ca.crt'
 "@
 
 function Start-TestHost([string]$Name, [string]$ModeToml, [string]$ExtraTls = '') {
     $data = Join-Path $Root "host-$Name"
     $null = New-Item -ItemType Directory -Path $data
-    Set-Content -LiteralPath (Join-Path $data 'policy.toml') -Value $policy -Encoding utf8NoBOM
+    Set-Content -LiteralPath (Join-Path $data 'policy.toml') -Value $devPolicy -Encoding utf8NoBOM
     $config = Join-Path $data 'wrapd.toml'
     Set-Content -LiteralPath $config -Encoding utf8NoBOM -Value "[host]`nmode = `"$Name`"`ndata_dir = '$data'`n`n$ModeToml`n`n$tls`n$ExtraTls"
     $p = Start-Process -FilePath $wrapd -ArgumentList @('run', '--dev', '--config', "`"$config`"") -PassThru -NoNewWindow `
         -RedirectStandardOutput (Join-Path $Root "host-$Name.out.log") -RedirectStandardError (Join-Path $Root "host-$Name.err.log")
-    return @{ Pid = $p.Id; Data = $data; Config = $config }
+    return [ordered]@{ Pid = $p.Id; Data = $data; Config = $config; Installed = $false }
+}
+
+function Install-TestHost {
+    # The real service (16.13): accounts, ACLs, Event Log manifest, scheduled task; no firewall
+    # rule (containers have no Windows Defender Firewall service, and the VM suite tests it).
+    $data = Join-Path $Root 'host-listen'
+    $stage = Join-Path $Root 'install-input'
+    $null = New-Item -ItemType Directory -Path $stage
+    $config = Join-Path $stage 'wrapd.toml'
+    Set-Content -LiteralPath $config -Encoding utf8NoBOM -Value "[host]`nmode = `"listen`"`ndata_dir = '$data'`n`n[listen]`nbind = `"127.0.0.1:$ListenPort`""
+    $policyFile = Join-Path $stage 'policy.toml'
+    $runAs = @(if ($InstallProfile -eq 'system') { 'runner', 'restricted' } else { 'restricted' })
+    Set-Content -LiteralPath $policyFile -Encoding utf8NoBOM -Value (Get-Policy -RunAs $runAs -Default $runAs[0])
+    $installArgs = @('install', '--profile', $InstallProfile, '--data-dir', $data, '--config', $config, '--policy', $policyFile,
+        '--pki', $pki.Install, '--no-firewall', '--start')
+    $man = $Manifest
+    if (-not $man) { $man = Join-Path $Bin 'wrap.man' }
+    if (Test-Path -LiteralPath $man) { $installArgs += @('--manifest', $man) }
+    $null = Invoke-Native $wrapd (@('uninstall', '--data-dir', $data, '--purge'))
+    Invoke-Native $wrapd $installArgs | Set-Content -LiteralPath (Join-Path $Root 'install.log')
+    # The jobs run as WrapRunner (system profile): it must be able to use the test file root.
+    if ($InstallProfile -eq 'system') { $null = icacls $files /grant 'WrapRunner:(OI)(CI)M' }
+    return [ordered]@{ Pid = $null; Data = $data; Config = Join-Path $data 'wrapd.toml'; Installed = $true }
 }
 
 function Wait-Port([int]$Port, [string]$What) {
@@ -123,8 +133,8 @@ bind = "127.0.0.1:$RelayPort"
 data_dir = '$relayData'
 
 [tls]
-cert = '$leaves\edge-01.crt'
-key = '$leaves\edge-01.key'
+cert = '$($pki.RelayCert)'
+key = '$($pki.RelayKey)'
 hosts_ca = '$ca\hosts-ca.crt'
 agents_ca = '$ca\agents-ca.crt'
 "@
@@ -132,29 +142,37 @@ $relayProc = Start-Process -FilePath $relayExe -ArgumentList @('run', '--config'
     -RedirectStandardOutput (Join-Path $Root 'relay.out.log') -RedirectStandardError (Join-Path $Root 'relay.err.log')
 Wait-Port $RelayPort 'wrap-relay'
 
-$listen = Start-TestHost 'listen' "[listen]`nbind = `"127.0.0.1:$ListenPort`""
+if ($ListenHost -eq 'Service') {
+    $listen = Install-TestHost
+    $serviceProfile = $InstallProfile
+} else {
+    $listen = Start-TestHost 'listen' "[listen]`nbind = `"127.0.0.1:$ListenPort`""
+    $serviceProfile = 'virtual'          # --dev has virtual-profile semantics
+}
 # Relay mode also needs the relay's trust anchors (14.1).
-$relay = Start-TestHost 'relay' "[relay]`naddr = `"127.0.0.1:$RelayPort`"`nuri = `"wrap://relay/edge-01`"" `
+$relay = Start-TestHost 'relay' "[relay]`naddr = `"127.0.0.1:$RelayPort`"`nuri = `"$($pki.RelayUri)`"" `
     "relays_ca = '$ca\relays-ca.crt'`nroot = '$ca\root.crt'"
 $dial = Start-TestHost 'direct_dial' "[[direct_dial.endpoints]]`naddr = `"127.0.0.1:$DialPort`"`nprincipal = `"wrap://agent/ci-07`""
 Wait-Port $ListenPort 'listen-mode wrapd'
 
 $envInfo = [ordered]@{
-    Root        = $Root
-    Wrapd       = $wrapd
-    Trust       = $trust
-    AgentPfx    = Join-Path $Root 'ci-07.pfx'
-    IntruderPfx = Join-Path $Root 'intruder-01.pfx'
-    HostUri     = 'wrap://host/build-07'
-    RelayUri    = 'wrap://relay/edge-01'
-    ListenAddr  = "127.0.0.1:$ListenPort"
-    RelayAddr   = "127.0.0.1:$RelayPort"
-    DialPort    = $DialPort
-    Files       = $files
-    Pwsh        = $pwsh
-    Hosts       = [ordered]@{ listen = $listen; relay = $relay; direct_dial = $dial }
-    RelayPid    = $relayProc.Id
-    RelayData   = $relayData
+    Root           = $Root
+    Wrapd          = $wrapd
+    Trust          = $pki.Trust
+    AgentPfx       = $pki.Pfx['ci-07']
+    IntruderPfx    = $pki.Pfx['intruder-01']
+    HostUri        = $pki.HostUri
+    RelayUri       = $pki.RelayUri
+    ListenAddr     = "127.0.0.1:$ListenPort"
+    RelayAddr      = "127.0.0.1:$RelayPort"
+    DialPort       = $DialPort
+    Files          = $files
+    Pwsh           = $pwsh
+    ListenHost     = $ListenHost
+    ServiceProfile = $serviceProfile
+    Hosts          = [ordered]@{ listen = $listen; relay = $relay; direct_dial = $dial }
+    RelayPid       = $relayProc.Id
+    RelayData      = $relayData
 }
 $envInfo | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Root 'env.json') -Encoding utf8NoBOM
-Write-Host "test environment ready under $Root"
+Write-Host "test environment ready under $Root (listen host: $ListenHost, profile $serviceProfile)"
