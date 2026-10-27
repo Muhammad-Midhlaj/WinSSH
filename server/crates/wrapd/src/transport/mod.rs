@@ -5,8 +5,11 @@
 //!   per-source-IP cap, one frame before `hello`, enforced in the session layer).
 //! - `direct_dial`: one outbound connection per configured agent endpoint, the TLS *server*
 //!   handshake on it, the endpoint principal check of 4.2 (in `hello`) and full-jitter backoff.
-//! - `relay`: section 14; not part of this build — the host refuses to start in relay mode
-//!   rather than run without a transport.
+//! - `relay`: section 14, in [`relay_client`]: the control connection to the relay (register,
+//!   heartbeat, `relay_open`, countersigned seals) and one data connection per pairing, over
+//!   which the inner TLS server handshake runs.
+
+pub mod relay_client;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -16,6 +19,7 @@ use std::time::Duration;
 use anyhow::Context;
 use parking_lot::Mutex;
 use rand::Rng;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
@@ -39,9 +43,14 @@ pub async fn run(ctx: Arc<AppContext>, stop: CancellationToken) -> anyhow::Resul
                 .context("direct_dial mode without [direct_dial] endpoints")?;
             direct_dial(ctx, cfg, stop).await
         }
-        Mode::Relay => anyhow::bail!(
-            "relay mode (PROTOCOL.md section 14) is not implemented in this build of wrapd"
-        ),
+        Mode::Relay => {
+            let cfg = ctx
+                .config
+                .relay
+                .clone()
+                .context("relay mode without a [relay] table")?;
+            relay_client::run(ctx, cfg, stop).await
+        }
     }
 }
 
@@ -84,18 +93,20 @@ fn handshake_reason(e: &std::io::Error) -> AuthFailReason {
     }
 }
 
-/// The TLS server handshake (5.5) with the 12.8 timeout, then the session layer.
-async fn accept_and_serve(
+/// The TLS server handshake (5.5) with the 12.8 timeout, then the session layer. `io` is a TCP
+/// stream (listen, direct-dial) or the outer relay stream (relay mode, 4.3).
+async fn accept_and_serve<IO>(
     ctx: Arc<AppContext>,
-    tcp: TcpStream,
+    io: IO,
     peer: PeerInfo,
     endpoint: Option<wrap_proto::uri::WrapUri>,
     preauth: Option<PreauthGuard>,
-) {
-    let _ = tcp.set_nodelay(true);
+) where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let timeout = Duration::from_millis(ctx.config.tls.handshake_timeout_ms);
     let acceptor = ctx.tls.acceptor();
-    let stream = match tokio::time::timeout(timeout, acceptor.accept(tcp)).await {
+    let stream = match tokio::time::timeout(timeout, acceptor.accept(io)).await {
         Err(_) => {
             audit_fail(&ctx, peer, AuthFailReason::HandshakeTimeout);
             return;
@@ -155,6 +166,7 @@ async fn listen(
                 }
             },
         };
+        let _ = tcp.set_nodelay(true);
         let peer = peer_of(addr);
         let ip = addr.ip();
         let admitted = {
@@ -225,6 +237,7 @@ async fn dial_loop(ctx: Arc<AppContext>, ep: Endpoint, stop: CancellationToken) 
         };
         match dialled {
             Ok(Ok(tcp)) => {
+                let _ = tcp.set_nodelay(true);
                 let started = tokio::time::Instant::now();
                 let peer = tcp.peer_addr().map(peer_of).unwrap_or_default();
                 tracing::info!(addr = %ep.addr, principal = %ep.principal, "dialled agent endpoint");

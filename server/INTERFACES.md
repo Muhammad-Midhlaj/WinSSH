@@ -399,5 +399,12 @@ pub struct Job { pub id: RequestId, pub sid: Sid, pub pid: u32, pub job: JobObje
     // is read, 12.1); `reason_override` is `set_reason()` (first reason wins).
 
 // transport/
-pub async fn run(ctx: Arc<AppContext>, stop: CancellationToken) -> anyhow::Result<()>;   // listen + direct_dial; relay mode refuses to start (not in this build)
+pub async fn run(ctx: Arc<AppContext>, stop: CancellationToken) -> anyhow::Result<()>;   // listen, direct_dial, relay
+// transport/relay_client.rs: pub async fn run(ctx, cfg: RelayCfg, stop) -> anyhow::Result<()>  (control connection, data connections, 14)
+
+// relay_countersign.rs (14.7)
+pub type SealFeed = watch::Receiver<Option<SealInfo>>;
+pub fn tap(inner: Arc<dyn EventLogSink>) -> (Arc<dyn EventLogSink>, SealFeed);   // publishes every seal (Event Log 1101); AppContext.seal_feed
+pub struct Countersigning;  // new(enabled, feed), changed(), on_registered(), next_request(id), is_inflight(id), on_response(audit, host_id, relay_leaf, result)
+pub fn verify(relay_leaf: &[u8], host_id: &str, req: &RelaySealReq, res: &RelaySealRes) -> Result<(), String>;
 ```
