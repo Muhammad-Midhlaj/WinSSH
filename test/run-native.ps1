@@ -8,7 +8,8 @@
 
 .DESCRIPTION
     For a development machine that can run freshly built executables (Smart App Control off).
-    Builds wrapd and wrap-relay with the local toolchain, stages them in test/.state/native/bin,
+    Builds wrapd and wrap-relay with the local toolchain, stages them in C:\wrapnative\bin (outside
+    any user profile, so that NT SERVICE\wrapd and the job accounts can read them),
     then runs, under Windows PowerShell 5.1 and PowerShell 7:
       * client/tests/Invoke-ContainerTests.ps1 -ListenHost Service (31 tests per runtime),
       * test/Invoke-HostSuite.ps1 -Environment Native (users and UAC, virtual profile, Event Log,
@@ -21,7 +22,7 @@
       - registers the WRAP/Operational Event Log channel and the WRAP Audit Retention task,
       - creates the inbound firewall rule "WRAP wrapd" (TCP 19727, local subnet) and removes it,
       - sets LongPathsEnabled = 1 and makes w32time automatic (the installer does; both stay),
-      - uses C:\wraptest and C:\wraphost and TCP ports 19727-19729.
+      - uses C:\wrapnative, C:\wraptest and C:\wraphost and TCP ports 19727-19729.
     It refuses to run when a wrapd service is already installed outside those directories.
 
     The Windows Event Forwarding test needs a collector and WinRM, which it does not set up on a
@@ -46,11 +47,15 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$bin = Join-Path $PSScriptRoot '.state\native\bin'
+# Outside any user profile: under --profile virtual the service runs as NT SERVICE\wrapd, which
+# cannot read C:\Users\<you>\..., and the job accounts must be able to read it too.
+$bin = 'C:\wrapnative\bin'
 
 if (-not (Get-Command pwsh.exe -ErrorAction SilentlyContinue)) { throw 'PowerShell 7 (pwsh.exe) is required on PATH' }
 $existing = Get-CimInstance Win32_Service -Filter "Name = 'wrapd'" -ErrorAction SilentlyContinue
-if ($existing -and $existing.PathName -notmatch [regex]::Escape($bin)) {
+# A service left by an interrupted run of this script (from this location or the earlier
+# test\.state\native\bin) is cleaned up by the suites' own pre-install uninstall.
+if ($existing -and $existing.PathName -notmatch [regex]::Escape($bin) -and $existing.PathName -notmatch [regex]::Escape((Join-Path $PSScriptRoot '.state\native\bin'))) {
     throw "a wrapd service is already installed ($($existing.PathName)); this script will not touch it"
 }
 foreach ($port in 19727, 19728, 19729) {

@@ -192,32 +192,44 @@ $summary = @()
 try {
     foreach ($g in $Group) {
         Write-Host "`n===== host group: $g =====" -ForegroundColor Cyan
-        switch ($g) {
-            'users' { $h = Install-GroupHost 'users' 'system' @('runner', "user:$userName", "user:$adminName") 'runner' '' }
-            'virtual' { $h = Install-GroupHost 'virtual' 'virtual' @('restricted', "user:$userName") 'restricted' '' }
-            'firewall' { $h = Install-GroupHost 'firewall' 'system' @('runner') 'runner' '' -Firewall }
-            'eventlog' {
-                $h = Install-GroupHost 'eventlog' 'system' @('runner') 'runner' "`n[audit]`nseal_interval_ms = 10000"
-                if ($Environment -eq 'VM') { New-WrapWefSubscription }
-                # Some traffic, at least one periodic seal, then a clean stop with its final seal.
-                Import-Module (Join-Path $here '..\client\WrapClient\WrapClient.psd1') -Force
-                $s = Connect-WrapSession -Host "127.0.0.1:$Port" -HostUri $pki.HostUri -Certificate $pki.Pfx['ci-07'] -TrustRoot $pki.Trust
-                $null = Invoke-RemoteExecute -Session $s -Shell cmd -Command 'ver'
-                Disconnect-WrapSession -Session $s
-                Start-Sleep -Seconds 12
-                Stop-WrapService
+        # A group whose setup fails is a failure of that group only: it is uninstalled and the
+        # next group still runs, so no run leaves a service behind.
+        $h = $null
+        try {
+            switch ($g) {
+                'users' { $h = Install-GroupHost 'users' 'system' @('runner', "user:$userName", "user:$adminName") 'runner' '' }
+                'virtual' { $h = Install-GroupHost 'virtual' 'virtual' @('restricted', "user:$userName") 'restricted' '' }
+                'firewall' { $h = Install-GroupHost 'firewall' 'system' @('runner') 'runner' '' -Firewall }
+                'eventlog' {
+                    $h = Install-GroupHost 'eventlog' 'system' @('runner') 'runner' "`n[audit]`nseal_interval_ms = 10000"
+                    if ($Environment -eq 'VM') { New-WrapWefSubscription }
+                    # Some traffic, at least one periodic seal, then a clean stop with its final seal.
+                    Import-Module (Join-Path $here '..\client\WrapClient\WrapClient.psd1') -Force
+                    $s = Connect-WrapSession -Host "127.0.0.1:$Port" -HostUri $pki.HostUri -Certificate $pki.Pfx['ci-07'] -TrustRoot $pki.Trust
+                    $null = Invoke-RemoteExecute -Session $s -Shell cmd -Command 'ver'
+                    Disconnect-WrapSession -Session $s
+                    Start-Sleep -Seconds 12
+                    Stop-WrapService
+                }
             }
+            foreach ($ed in $editions) {
+                & $ed.Exe -NoProfile -NonInteractive @($ed.Pre) -File (Join-Path $here 'HostTests.ps1') -Group $g -Environment $Environment -HostFile $h.File @testArgs
+                $code = $LASTEXITCODE
+                $failures += $code
+                $summary += "host group $g on $($ed.Key): $(if ($code -eq 0) { 'all passed' } else { "$code failed" })"
+            }
+            Stop-WrapService
+            $out = & $wrapd verify-audit --dir (Join-Path $h.Data 'audit') 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { $failures++; $summary += "audit chain of the $g host: FAILED`n$out" }
+        } catch {
+            $failures++
+            $summary += "host group ${g}: setup FAILED: $($_.Exception.Message)"
+            Write-Host "FAIL  host group $g setup`n      $($_.Exception.Message)" -ForegroundColor Red
+        } finally {
+            $data = Join-Path $Root "host-$g"
+            $out = & $wrapd uninstall --data-dir $data --purge 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { $failures++; $summary += "host group ${g}: uninstall FAILED`n$out" }
         }
-        foreach ($ed in $editions) {
-            & $ed.Exe -NoProfile -NonInteractive @($ed.Pre) -File (Join-Path $here 'HostTests.ps1') -Group $g -Environment $Environment -HostFile $h.File @testArgs
-            $code = $LASTEXITCODE
-            $failures += $code
-            $summary += "host group $g on $($ed.Key): $(if ($code -eq 0) { 'all passed' } else { "$code failed" })"
-        }
-        Stop-WrapService
-        $out = & $wrapd verify-audit --dir (Join-Path $h.Data 'audit') 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) { $failures++; $summary += "audit chain of the $g host: FAILED`n$out" }
-        $null = Invoke-Native $wrapd @('uninstall', '--data-dir', $h.Data, '--purge')
         if ($g -eq 'firewall') {
             if (Get-NetFirewallRule -DisplayName 'WRAP wrapd' -ErrorAction SilentlyContinue) {
                 $failures++; $summary += 'firewall: the rule survived wrapd uninstall'

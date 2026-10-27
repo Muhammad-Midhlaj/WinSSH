@@ -1634,6 +1634,15 @@ fn start_service(audit_dir: &Path) -> Result<Outcome> {
         Ok(()) => {}
         Err(windows_service::Error::Winapi(e))
             if e.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING) => {}
+        // The SCM reports ERROR_ACCESS_DENIED when the service account cannot open its own
+        // executable: a virtual account (NT SERVICE\wrapd) cannot read a user's profile.
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(5) => {
+            return Err(e).context(
+                "StartService: access denied; the service account must be able to read and execute \
+                 wrapd.exe (with --profile virtual, NT SERVICE\\wrapd cannot read files under a user \
+                 profile: install wrapd.exe under %ProgramFiles% or pass such a path with --bin)",
+            )
+        }
         Err(e) => return Err(e).context("StartService"),
     }
     wait_state(&svc, ServiceState::Running, SERVICE_WAIT)?;

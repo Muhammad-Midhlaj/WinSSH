@@ -54,7 +54,9 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
 # --- Hosts -----------------------------------------------------------------------------------
 $files = Join-Path $Root 'files'           # read and write root of the policy
 $null = New-Item -ItemType Directory -Path $files
-$pwsh = (Get-Command pwsh.exe).Source
+# The pwsh.exe running this script, never an app-execution alias (a Store/winget install puts one
+# under the user's profile, which the jobs' accounts cannot open).
+$pwsh = Join-Path $PSHOME 'pwsh.exe'
 function Get-Policy([string[]]$RunAs, [string]$Default) {
     $allowed = ($RunAs | ForEach-Object { "`"$_`"" }) -join ', '
     return @"
