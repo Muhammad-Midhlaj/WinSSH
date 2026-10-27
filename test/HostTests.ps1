@@ -8,13 +8,13 @@
     Run by test/Invoke-HostSuite.ps1 once per group and runtime, against the service that script
     installed (host.json describes it). Each test names where it can run: 'any' (container or VM)
     or 'vm' (needs UAC, which Windows containers do not have, or a real network). A 'vm' test in a
-    container is reported as SKIP. Prints PASS/FAIL/SKIP lines; the exit code is the number of
+    container is reported as SKIP (see Test-HostCase). Prints PASS/FAIL/SKIP lines; the exit code is the number of
     failures.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('users', 'virtual', 'eventlog')][string]$Group,
-    [Parameter(Mandatory)][ValidateSet('Container', 'VM')][string]$Environment,
+    [Parameter(Mandatory)][ValidateSet('users', 'virtual', 'eventlog', 'firewall')][string]$Group,
+    [Parameter(Mandatory)][ValidateSet('Container', 'VM', 'Native')][string]$Environment,
     [string]$HostFile = 'C:\wraphost\host.json',
     [string]$Module,
     [string[]]$Only
@@ -30,9 +30,16 @@ $edition = "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition
 Write-Host "host tests [$Group] on $edition ($Environment)" -ForegroundColor Cyan
 . (Join-Path $PSScriptRoot '..\client\tests\WrapTestHelpers.ps1')
 
-function Test-HostCase([string]$Name, [ValidateSet('any', 'vm')][string]$Where, [scriptblock]$Body) {
-    if ($Where -eq 'vm' -and $Environment -ne 'VM') {
-        if (-not $Only -or ($Only | Where-Object { $Name -like $_ })) { Write-Host "SKIP  $Name (needs the VM)" -ForegroundColor DarkGray }
+# Where a test can run: 'any' (container, VM, this machine), 'machine' (a real Windows machine:
+# the VM or a native run; needs UAC or Windows Defender Firewall, which containers lack), 'vm'
+# (only the disposable VM: needs machine-wide setup such as a WEF collector).
+function Test-HostCase([string]$Name, [ValidateSet('any', 'machine', 'vm')][string]$Where, [scriptblock]$Body) {
+    $skip = $(switch ($Where) {
+            'machine' { if ($Environment -eq 'Container') { 'needs a real machine: the VM or a native run' } }
+            'vm' { if ($Environment -ne 'VM') { 'needs the VM' } }
+        })
+    if ($skip) {
+        if (-not $Only -or ($Only | Where-Object { $Name -like $_ })) { Write-Host "SKIP  $Name ($skip)" -ForegroundColor DarkGray }
         return
     }
     Test-Case $Name $Body
@@ -80,12 +87,12 @@ if ($Group -eq 'users') {
         $null = Assert-Throws ([WrapClient.WrapElevationException]) { Invoke-Cmd $s 'whoami' -RunAs "user:$($H.User)" -Elevated } 'elevation_unavailable'
     }
 
-    Test-HostCase 'UAC is on in the test machine (20.1 item 2)' 'vm' {
+    Test-HostCase 'UAC is on in the test machine (20.1 item 2)' 'machine' {
         $lua = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
         Assert-Equal 1 $lua 'EnableLUA'
     }
 
-    Test-HostCase 'an administrator without elevated runs filtered: Administrators deny-only, Medium (25b)' 'vm' {
+    Test-HostCase 'an administrator without elevated runs filtered: Administrators deny-only, Medium (25b)' 'machine' {
         $s = Connect-Host
         $g = Get-RemoteGroups $s -RunAs "user:$($H.Admin)"
         $admins = $g | Where-Object { $_.Sid -eq 'S-1-5-32-544' }
@@ -93,7 +100,7 @@ if ($Group -eq 'users') {
         Assert-True ($null -ne ($g | Where-Object { $_.Sid -eq 'S-1-16-8192' })) 'Medium Mandatory Level'
     }
 
-    Test-HostCase 'an administrator with elevated runs with the full token: High, Administrators enabled (25b)' 'vm' {
+    Test-HostCase 'an administrator with elevated runs with the full token: High, Administrators enabled (25b)' 'machine' {
         $s = Connect-Host
         $g = Get-RemoteGroups $s -RunAs "user:$($H.Admin)" -Elevated
         $admins = $g | Where-Object { $_.Sid -eq 'S-1-5-32-544' }
@@ -101,14 +108,14 @@ if ($Group -eq 'users') {
         Assert-True ($null -ne ($g | Where-Object { $_.Sid -eq 'S-1-16-12288' })) 'High Mandatory Level'
     }
 
-    Test-HostCase 'a requireAdministrator image under a non-elevated token is elevation_required (25)' 'vm' {
+    Test-HostCase 'a requireAdministrator image under a non-elevated token is elevation_required (25)' 'machine' {
         $s = Connect-Host
         $null = Assert-Throws ([WrapClient.WrapElevationException]) {
             Invoke-RemoteExecute -Session $s -Program $H.RequireAdminExe -RunAs "user:$($H.Admin)"
         } 'elevation_required'
     }
 
-    Test-HostCase 'the same image with elevated:true runs (25)' 'vm' {
+    Test-HostCase 'the same image with elevated:true runs (25)' 'machine' {
         $s = Connect-Host
         $r = Invoke-RemoteExecute -Session $s -Program $H.RequireAdminExe -RunAs "user:$($H.Admin)" -Elevated
         Assert-Equal 0 $r.ExitCode "exit ($($r.StdErr))"
@@ -191,6 +198,41 @@ if ($Group -eq 'eventlog') {
             if (-not $found) { Start-Sleep -Seconds 5 }
         }
         Assert-True $found "final seal $($last.seq) forwarded to ForwardedEvents"
+    }
+}
+
+# --- firewall: the listen-mode rule of 16.9 ---------------------------------------------------
+if ($Group -eq 'firewall') {
+    Test-HostCase 'wrapd install creates the inbound rule "WRAP wrapd" (16.9)' 'machine' {
+        $rule = Get-NetFirewallRule -DisplayName 'WRAP wrapd' -ErrorAction SilentlyContinue
+        Assert-True ($null -ne $rule) 'the rule exists'
+        Assert-Equal 'True' ([string]$rule.Enabled) 'enabled'
+        Assert-Equal 'Inbound' ([string]$rule.Direction) 'direction'
+        Assert-Equal 'Allow' ([string]$rule.Action) 'action'
+    }
+
+    Test-HostCase 'the rule admits only TCP on the listen port, to wrapd.exe (16.9)' 'machine' {
+        $rule = Get-NetFirewallRule -DisplayName 'WRAP wrapd'
+        $port = $rule | Get-NetFirewallPortFilter
+        Assert-Equal 'TCP' ([string]$port.Protocol) 'protocol'
+        Assert-Equal ([string]$H.Port) ([string]$port.LocalPort) 'local port'
+        $app = ($rule | Get-NetFirewallApplicationFilter).Program
+        Assert-Equal $H.ServiceExe.ToLowerInvariant() ([string]$app).ToLowerInvariant() 'program'
+    }
+
+    Test-HostCase 'the rule covers the domain and private profiles and the local subnet only (16.9)' 'machine' {
+        $rule = Get-NetFirewallRule -DisplayName 'WRAP wrapd'
+        $profiles = [string]$rule.Profile
+        Assert-True ($profiles -match 'Domain' -and $profiles -match 'Private' -and $profiles -notmatch 'Public|Any') "profiles: $profiles"
+        $remote = ($rule | Get-NetFirewallAddressFilter).RemoteAddress -join ','
+        Assert-Equal 'LocalSubnet' $remote 'remote addresses'
+    }
+
+    Test-HostCase 'a session over the machine''s own address runs a job as WrapRunner (16.9, 16.3)' 'machine' {
+        $s = Connect-WrapSession -Host "$($H.ExternalAddress):$($H.Port)" -HostUri $H.HostUri -Certificate $H.AgentPfx -TrustRoot $H.Trust
+        $script:Open += $s
+        $who = (Invoke-Cmd $s 'whoami').StdOut.Trim().ToLowerInvariant()
+        Assert-True ($who.EndsWith('\wraprunner')) "whoami: $who"
     }
 }
 

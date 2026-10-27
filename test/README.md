@@ -5,7 +5,8 @@ Two suites run the real `wrapd`, `wrap-relay` and WrapClient together (PROTOCOL.
 | Suite | Entry point | Where | Covers |
 |---|---|---|---|
 | Container | `test/run-container.ps1` | Hyper-V isolated Windows Server Core container | The WrapClient suite against `wrapd` **installed as a service** (system profile, jobs as `WrapRunner`), a `wrap-relay` with a relay-mode host behind it, a direct-dial host; the host suite: `user:<name>` logons, the virtual profile and its restricted token, Event Log seals |
-| VM | `test/vm.ps1` | Hyper-V VM, Windows Server 2022 | Everything containers cannot do: the firewall rule over a real network, UAC and the administrator-token pipeline (tests 25, 25b), Windows Event Forwarding (18, 19), plus both suites above on a real machine |
+| Native | `test/run-native.ps1` (elevated) | This machine (Smart App Control off) | Both suites against the real service on a real machine, including what containers cannot do: UAC and the administrator-token pipeline (tests 25, 25b) and the firewall rule's properties |
+| VM | `test/vm.ps1` | Hyper-V VM, Windows Server 2022 | The same on a disposable machine, plus what a workstation should not be set up for: Windows Event Forwarding (18, 19) and the firewall rule enforced against traffic from another machine |
 
 ## Container suite
 
@@ -20,6 +21,21 @@ pwsh test/run-container.ps1 -Test '*relay*' -NoBuild # tests whose name matches,
 It builds `wrapd` and `wrap-relay` in the build image (`test/windows-build`, created on first use), stages a repository-shaped context in `test/.state/context`, builds `test/host.Dockerfile` as `wrap-host`, and runs `test/Invoke-Suite.ps1` in a fresh container. Inside, `test/pki.ps1` issues a new PKI with `wrapd cert` for every run. Tests that need the VM print `SKIP`.
 
 `client/tests/run-container-tests.sh` is the quicker inner loop for the client alone: dev-mode hosts in the build image, no image build.
+
+## Native suite
+
+On a development machine that can run freshly built executables (Smart App Control off), from an **elevated** PowerShell with Rust, the VS Build Tools and PowerShell 7 installed:
+
+```powershell
+.\test\run-native.ps1                                  # asks before changing the machine
+.\test\run-native.ps1 -Suite host -Test '*elevated*' -Force
+```
+
+It builds `wrapd` and `wrap-relay` locally, then runs the WrapClient suite against the installed service and the host suite with the `machine` tests enabled: UAC filtering and elevation for `user:wraptest-admin`, the `requireAdministrator` probe, and the firewall rule.
+
+While it runs it installs the service, accounts, Event Log channel, scheduled task and firewall rule, and it removes them again at the end. `Get-Help .\test\run-native.ps1 -Full` lists every change. It refuses to run if a `wrapd` service is already installed elsewhere.
+
+Windows Event Forwarding is left to the VM. So is firewall enforcement, because Windows Firewall does not filter a machine's traffic to itself.
 
 ## VM suite
 
@@ -57,7 +73,8 @@ The firewall suite installs the listen-mode service with its firewall rule and c
 | `vm.ps1` | VM provisioning and VM suite entry point |
 | `Invoke-Suite.ps1` | Inside the container or VM: the client suite, then the host suite |
 | `Invoke-HostSuite.ps1` | Installs the service per test group and runs `HostTests.ps1` under both runtimes |
-| `HostTests.ps1` | The host tests; each is marked `any` or `vm` |
+| `run-native.ps1` | Native suite entry point (elevated) |
+| `HostTests.ps1` | The host tests; each is marked `any` (everywhere), `machine` (VM or native) or `vm` (VM only) |
 | `TestAccounts.ps1` | The `wraptest-*` accounts and their logon right |
 | `windows-build/Dockerfile` | The build image (MSVC, Rust, NASM, PowerShell 7) |
 

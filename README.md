@@ -1,0 +1,202 @@
+# WRAP: Windows Remote Agent Protocol
+
+WRAP lets an automated agent (typically an AI orchestrator driving PowerShell) run programs, move files and manage processes on Windows machines over one mutually authenticated TLS connection. It's SSH-like, but built for agents:
+
+- **Every request is safe to retry.** Each request carries a unique id, and the host's durable ledger answers a retry with the stored result instead of running the command again, across dropped connections and service restarts.
+- **Both sides prove who they are with certificates.** There are no passwords; certificate classes and `wrap://` names come from one private PKI.
+- **No inbound port required.** The host can listen, dial out to the agent, or meet it through a relay that only ever sees ciphertext.
+- **Isolated sessions.** Every session's processes run in Windows Job Objects with CPU, memory, process-count and time limits, under a low-privilege identity, and die with the session.
+- **A tamper-evident audit log.** Records are hash-chained and append-only, with seals mirrored to the Windows Event Log and countersigned by the relay.
+
+| Component | What it is |
+|---|---|
+| `wrapd` | The host: a Windows service (Rust, tokio + rustls). Default port **9727**. |
+| `wrap-relay` | Optional rendezvous relay (Rust, any OS). Default port **9728**. |
+| `WrapClient` | The agent side: a PowerShell module for Windows PowerShell 5.1 and PowerShell 7.2+. |
+
+The normative specification is [docs/PROTOCOL.md](docs/PROTOCOL.md); [docs/DESIGN-RATIONALE.md](docs/DESIGN-RATIONALE.md) explains why it is built this way. This README is the operator's guide. Its [deployment notes](#deployment-notes) reproduce the spec's Appendix C, and where the two differ the specification wins.
+
+## How it works
+
+```
+ agent (PowerShell)                                   Windows host
+ ┌──────────────────┐   mutual TLS, frames:           ┌──────────────────────────────┐
+ │ WrapClient       │   12-byte header + JSON         │ wrapd (service)              │
+ │  Invoke-Remote…  │ ─ envelope + raw payload ─────► │  policy ─ ledger ─ audit     │
+ │  retries by id   │ ◄──── responses, output ──────  │  per-session Job Objects     │
+ └──────────────────┘          events                 │  jobs as WrapRunner / user   │
+                                                      └──────────────────────────────┘
+```
+
+A session starts with `hello`, after which the agent sends requests from a small verb set: `execute`, `stream_output`, `write_stdin`, `read_file`, `write_file`, `list_processes`, `kill_process`, `heartbeat`, `goodbye`. Output streams back as events, followed by exactly one `exit`. If a connection drops, the module reconnects, resumes the session and resends the same request id. The host then re-attaches to the running job or returns its stored result; nothing runs twice and no output is duplicated.
+
+## Quick start
+
+### 1. Build
+
+The server is one Cargo workspace (`server/`). It needs Rust (stable), the Visual Studio 2022 Build Tools (C++ workload) and NASM:
+
+```bash
+cd server && cargo build --release -p wrapd -p wrap-relay
+```
+
+The binaries are `server/target/release/wrapd.exe` and `wrap-relay.exe`. The C runtime is linked statically, so a host needs nothing else installed. Without a local toolchain, or on a machine where Smart App Control blocks freshly built executables, build inside the Windows build container:
+
+```bash
+server/scripts/cargo-wincontainer.sh build --release -p wrapd -p wrap-relay
+```
+
+### 2. Issue certificates
+
+WRAP uses one offline Root with three class intermediates (Hosts-CA, Agents-CA, Relays-CA). Every leaf carries exactly one `wrap://host/<name>`, `wrap://agent/<name>` or `wrap://relay/<name>` URI. `wrapd cert` does all of it:
+
+```powershell
+wrapd cert init-root --name "Example WRAP Root" --ca-dir C:\wrap-ca          # keep this offline
+wrapd cert issue-ca --class hosts  --ca-dir C:\wrap-ca
+wrapd cert issue-ca --class agents --ca-dir C:\wrap-ca
+wrapd cert issue-ca --class relays --ca-dir C:\wrap-ca                         # relay mode only
+wrapd cert issue-host  --name build-07 --ca-dir C:\wrap-ca --out C:\wrap-out    # 90 days
+wrapd cert issue-agent --name ci-07    --ca-dir C:\wrap-ca --out C:\wrap-out    # 7 days by default
+```
+
+Leaves are written as PEM (`<name>.crt` with the chain, `<name>.key` in PKCS#8). The module loads the agent credential as a PFX. With PowerShell 7 you can make one from the PEM pair:
+
+```powershell
+$c = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPemFile('C:\wrap-out\ci-07.crt', 'C:\wrap-out\ci-07.key')
+[IO.File]::WriteAllBytes('C:\agent\ci-07.pfx', $c.Export('Pfx', (Read-Host -AsSecureString 'PFX password')))
+```
+
+`wrapd cert issue-agent --pfx <file>` prints the equivalent `openssl` / `certutil -MergePFX` commands.
+
+### 3. Install the host
+
+From an elevated prompt on the Windows host, put the host's material in one directory: `host.crt`, `host.key`, `agents-ca.crt`, plus `relays-ca.crt` and `root.crt` for relay mode, and optionally `agents.crl`. Then:
+
+```powershell
+wrapd install --pki C:\wrap-out\host-pki --policy .\policy.toml --firewall-remote 10.20.0.0/24 --start
+```
+
+The installer is idempotent; run it again to repair or upgrade. Pass `--dry-run` to see the plan. It sets up:
+
+- the `wrapd` service (default `--profile system`: LocalSystem, with jobs run as the low-privilege `WrapRunner` account; or `--profile virtual`: `NT SERVICE\wrapd`);
+- the accounts `WrapRunner` and `WrapAuditRetention` and the group `WRAP Audit Operators`;
+- `%ProgramData%\WRAP` with its ACLs: the audit log is append-only even for the service itself;
+- the `WRAP/Operational` Event Log channel and the `WRAP Audit Retention` scheduled task;
+- the listen-mode firewall rule, scoped to `--firewall-remote` (default `localsubnet`; `--no-firewall` skips it);
+- `LongPathsEnabled`, plus a check that `w32time` is running and synchronised.
+
+`wrapd uninstall` removes it again; `--purge` also deletes the data directory.
+
+Without `--config` the installer writes the complete `wrapd.toml` template (spec 16.14), set to listen mode on 9727. Without `--policy` it writes a policy with **no rules**: WRAP is default-deny, so nothing can connect until you add one. A minimal policy:
+
+```toml
+[[rule]]
+principal      = "wrap://agent/ci-*"
+allowed_verbs  = ["hello","execute","stream_output","write_stdin","read_file","write_file",
+                  "list_processes","kill_process","heartbeat","goodbye"]
+exec_allowlist = ['C:\Windows\System32\cmd.exe', 'C:\Program Files\Git\cmd\git.exe']
+read_roots     = ['C:\ci']
+write_roots    = ['C:\ci\out']
+run_as_allowed = ["runner"]
+default_run_as = "runner"
+```
+
+Every field, default and limit is in spec section 13. Note that an allowlisted shell (`cmd.exe`, `powershell.exe`) grants unrestricted execution to that principal. `policy.toml` is hot-reloaded.
+
+### 4. Connect
+
+```powershell
+Import-Module .\client\WrapClient\WrapClient.psd1
+# trust\ holds root.crt and hosts-ca.crt (and relays-ca.crt for relay mode), one PEM certificate each
+$s = Connect-WrapSession -Host build-07:9727 -Certificate C:\agent\ci-07.pfx -TrustRoot C:\agent\trust
+
+Invoke-RemoteExecute -Shell cmd -Command 'git -C C:\ci\repo status'
+Invoke-RemoteExecute -Program 'C:\Program Files\Git\cmd\git.exe' -ArgumentList '--version'
+Send-RemoteFile -Path .\build.zip -Destination C:\ci\out\build.zip -Mode Overwrite
+Get-RemoteFile -Path C:\ci\out\report.xml -Destination .\report.xml
+Disconnect-WrapSession
+```
+
+[client/README.md](client/README.md) documents every cmdlet, the typed exceptions and the retry rules.
+
+## Topologies
+
+| Mode | Host config (`[host] mode`) | Agent | Inbound port on the host |
+|---|---|---|---|
+| Listen | `listen`, `[listen] bind = "0.0.0.0:9727"` | `Connect-WrapSession -Host build-07:9727` | 9727 (firewall rule created by the installer) |
+| Direct dial | `direct_dial`, `[[direct_dial.endpoints]] addr = "agent:9729"`, `principal = "wrap://agent/ci-07"` | `Connect-WrapSession -Mode Wait -ListenPort 9729 -Host wrap://host/build-07`, or `Start-WrapListener` | none |
+| Relay | `relay`, `[relay] addr = "relay.example:9728"`, `uri = "wrap://relay/edge-01"` | `Connect-WrapSession -Mode Relay -Host wrap://host/build-07 -Relay relay.example:9728` | none |
+
+The host is always the TLS server and the agent always the TLS client, whoever opens the TCP connection. In relay mode the agent and host run their own TLS session end to end, inside the TLS connection each has to the relay. The relay authenticates both sides but can never read or forge WRAP traffic; it only sees who talked to whom, when, and how much.
+
+Run the relay with `wrap-relay run --config <dir>\wrap-relay.toml`. Its file format is in spec 16.14: bind address, data directory, the relay leaf and key, and `hosts_ca` / `agents_ca`. `wrap-relay export-countersigns --host <uri>` exports the relay's record of the seals it countersigned; `wrapd verify-audit` checks a host's log against it.
+
+## Operating it
+
+- **Audit.** `%ProgramData%\WRAP\audit\wrap-YYYYMMDD.jsonl` holds one hash-chained record per event. A `request` record is written before any side effect, and a `result` record after. Seals go to the Event Log (`WRAP/Operational`, event 1101) and, in relay mode, to the relay for countersigning. Check a log with `wrapd verify-audit --dir C:\ProgramData\WRAP\audit`.
+- **Retention.** The `WRAP Audit Retention` task deletes logs older than `audit.retention_days` (90). Each deletion is itself recorded as a `rotate` record through `wrapd audit-note`. The service cannot delete audit files.
+- **Certificates.** `host.crt` / `host.key` and the CRL are hot-reloaded. Agent certificates are short-lived on purpose (7 days by default, 30 at most), and `wrapd cert crl --class agents --revoke <serial>` revokes one early.
+- **Stopping.** On stop, the service tells connected agents it is going away and finishes or terminates running jobs within 20 s. It then writes a final audit seal and, in relay mode, has the relay countersign it.
+
+## Deployment notes
+
+Reproduced from spec Appendix C.
+
+1. **Clock.** Keep `w32time` running and synchronised on every host and client. Agent certificates live for days, `hello` is refused beyond 1 h of clock skew, and request ids embed the client's clock.
+2. **Windows PowerShell 5.1 and TLS.** Set `SystemDefaultTlsVersions = 1` and `SchUseStrongCrypto = 1` (DWORD) under both `HKLM\SOFTWARE\Microsoft\.NETFramework\v4.0.30319` and `HKLM\SOFTWARE\Wow6432Node\Microsoft\.NETFramework\v4.0.30319`, then start a new PowerShell process. This gives 5.1 the operating system's TLS defaults, including TLS 1.3 where the OS has it (Windows 11 / Server 2022 and later). Without it the module uses exactly TLS 1.2, which every host accepts.
+3. **Required patch level for 5.1 clients on Windows 11.** Install the September 2022 or later .NET Framework cumulative update (the KB5015732 fix). Without it, a TLS 1.3 handshake with a client certificate can hang indefinitely.
+4. **Long paths.** Paths longer than 259 characters need `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled = 1`; the installer sets it.
+5. **Event Forwarding.** Subscribe the `WRAP/Operational` channel to an off-box collector with Windows Event Forwarding. Without it the seal mirror lives on the same box as the log and proves nothing against a local administrator.
+6. **Firewall.** Listen mode needs the inbound rule, scoped to the agents' addresses (`--firewall-remote`). Relay and direct-dial modes need no inbound rule.
+7. **Configuration files.** `wrapd.toml` and `policy.toml` live in `%ProgramData%\WRAP`; `wrap-relay.toml` lives in the relay's data directory. `policy.toml`, the CRLs and the host certificate are hot-reloaded. Changes to `wrapd.toml` and `wrap-relay.toml` take effect at the next start.
+8. **Audit retention identity.** The installer creates the `WRAP Audit Operators` group and the `WrapAuditRetention` account. Add break-glass administrators to the group when they must rotate or remove audit files by hand. Add nothing else to it, and never re-point the retention task at `SYSTEM`.
+9. **Client trust directory.** `-TrustRoot` names a directory holding `root.crt`, `hosts-ca.crt` and (relay mode) `relays-ca.crt`, one PEM certificate each. Don't copy `agents-ca.crt` there: it is never used, and its presence usually means the wrong bundle was copied.
+10. **Agent credentials.** The agent PFX is loaded with `UserKeySet`/`MachineKeySet`, never `EphemeralKeySet`, and its file ACL should grant only the agent's account. Rotate agent certificates on the 7-day default, and add a new fingerprint to any pin set before deploying it.
+11. **Relay.** It runs on Linux by default. Put its data directory on a volume sized for the audit retention you need (90 days of JSONL by default). Remember that the relay sees who talked to whom, and when.
+
+## Security model in brief
+
+- **Agents can do only what their policy rule allows.** That covers verbs, programs (absolute-path allowlist), file roots (checked on the final resolved path, then again by NTFS under impersonation), run-as identities and resource limits. A leaked agent key is worth exactly that rule until the certificate expires or is revoked.
+- **Hosts and agents can't impersonate each other,** because their certificates come from different intermediates. The agent checks the host's issuer, `serverAuth` usage and exact `wrap://host/<name>`, with optional fingerprint pins.
+- **UAC is never prompted.** Elevation is a policy decision: `elevated:true` with `run_as = "user:<admin>"` gives that administrator's full token, and only when the rule allows it.
+- **A local administrator or SYSTEM on the host can do anything,** including rewrite the audit log. Tamper evidence against them comes only from copies that leave the box: forwarded Event Log seals and the relay's countersignature records.
+
+Spec section 3 has the full threat model; the design rationale lists the open risks v1 accepts.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `docs/PROTOCOL.md` | The normative WRAP v1 specification |
+| `docs/DESIGN-RATIONALE.md` | Architecture decision records and open risks |
+| `schema/` | JSON Schema of every message and audit record, and the validator for the spec's examples |
+| `server/` | Cargo workspace: `wrap-proto` (framing, envelopes, canonical JSON, audit chain), `wrapd`, `wrap-relay`; [ARCHITECTURE.md](server/ARCHITECTURE.md), [INTERFACES.md](server/INTERFACES.md) |
+| `client/` | The `WrapClient` module and its end-to-end tests |
+| `test/` | Integration suites: Windows container and Hyper-V VM ([test/README.md](test/README.md)) |
+
+## Development and tests
+
+| What | Command | Runs |
+|---|---|---|
+| Server unit and integration tests | `server/scripts/cargo-wincontainer.sh test --workspace` | In a Hyper-V isolated Windows container: framing, ledger, audit, policy and relay tests, in-process dev-mode hosts, a relay-mode host, and a real `wrapd install` of the service |
+| Lints | `server/scripts/cargo-wincontainer.sh clippy --workspace --all-targets -- -D warnings` and `... fmt --all --check` | |
+| Client suite (quick) | `client/tests/run-container-tests.sh` | WrapClient against dev-mode listen, relay and direct-dial hosts, on PowerShell 5.1 and 7 |
+| Container suite | `pwsh test/run-container.ps1` | WrapClient against the installed service, plus host tests (virtual profile, `user:<name>`, Event Log), on both runtimes |
+| Native suite | `.\test\run-native.ps1` (elevated; Smart App Control off) | Both suites on this machine against the real service, plus UAC and the administrator token (tests 25, 25b) and the firewall rule; asks before it changes the machine and cleans up after |
+| VM suite | `.\test\vm.ps1 -Provision -IsoPath <iso>`, then `.\test\vm.ps1 -Suite all` (elevated) | The same on a disposable VM, plus Event Log forwarding and the firewall rule enforced from another machine |
+
+Server tests also run natively (`cd server; cargo test --workspace`) on a machine that can run freshly built executables. The container scripts exist for machines where Smart App Control blocks them. Docker Desktop must be in Windows-container mode for the container suites. `$env:WRAP_TRACE = 1` makes the module print every frame it sends and receives to stderr.
+
+## Status
+
+WRAP v1 is implemented end to end.
+
+**Verified so far:**
+- The Rust workspace (296 tests, clippy and format clean), in the Windows container and natively.
+- The client suite on Windows PowerShell 5.1 and PowerShell 7 (31 tests each against the installed service, in listen, relay and direct-dial modes).
+- The container host suite (9 tests per runtime).
+
+**Not yet verified:**
+- **The native suite** (`test/run-native.ps1`, UAC and the firewall rule on a real machine) needs an elevated run; until then those tests are unverified.
+- **The VM suite** (Event Log forwarding, firewall enforcement from another machine) has not run either; it needs a Hyper-V host and a Windows Server ISO.
+- The suites cover a large part of the conformance matrix in spec section 20.2, but not all 54 tests as named cases. Notably missing: the wrong-issuer certificates of tests 14b/25b, the VHDX hard-quota variant, and the CRL, takeover-cap and admission-limit scenarios as end-to-end tests.

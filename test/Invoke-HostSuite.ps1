@@ -14,6 +14,9 @@
       virtual   virtual profile; run_as restricted, user:wraptest-user (16.2, test 47)
       eventlog  system profile, 10 s seals; the service is stopped before the tests so that the
                 final seal is on disk (15.7, tests 18, 19)
+      firewall  system profile listening on all addresses with the firewall rule of 16.9 (VM and
+                native runs only; containers have no firewall service); after the uninstall the
+                rule must be gone
 
     The local accounts wraptest-user (standard) and wraptest-admin (Administrators) are created
     with SeBatchLogonRight when missing (the VM provisioning creates them; a container run creates
@@ -21,9 +24,9 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Container', 'VM')][string]$Environment,
+    [Parameter(Mandatory)][ValidateSet('Container', 'VM', 'Native')][string]$Environment,
     [string]$Bin = 'C:\wrap\bin',
-    [ValidateSet('users', 'virtual', 'eventlog')][string[]]$Group = @('users', 'virtual', 'eventlog'),
+    [ValidateSet('users', 'virtual', 'eventlog', 'firewall')][string[]]$Group,
     [ValidateSet('all', '5.1', '7')][string]$Runtime = 'all',
     [string[]]$Test,
     [string]$Root = 'C:\wraphost',
@@ -73,12 +76,13 @@ if (`$r.Errors.HasErrors) { `$r.Errors | ForEach-Object { `$_.ToString() }; exit
 }
 
 # --- Install per group --------------------------------------------------------------------------
-function Install-GroupHost([string]$Name, [string]$InstallProfile, [string[]]$RunAs, [string]$Default, [string]$ExtraConfig) {
+function Install-GroupHost([string]$Name, [string]$InstallProfile, [string[]]$RunAs, [string]$Default, [string]$ExtraConfig, [switch]$Firewall) {
     $data = Join-Path $Root "host-$Name"
     $stage = Join-Path $Root "input-$Name"
     $null = New-Item -ItemType Directory -Force -Path $stage
     $config = Join-Path $stage 'wrapd.toml'
-    Set-Content -LiteralPath $config -Encoding utf8NoBOM -Value "[host]`nmode = `"listen`"`ndata_dir = '$data'`n`n[listen]`nbind = `"127.0.0.1:$Port`"`n$ExtraConfig"
+    $bind = $(if ($Firewall) { "0.0.0.0:$Port" } else { "127.0.0.1:$Port" })
+    Set-Content -LiteralPath $config -Encoding utf8NoBOM -Value "[host]`nmode = `"listen`"`ndata_dir = '$data'`n`n[listen]`nbind = `"$bind`"`n$ExtraConfig"
     $allowed = ($RunAs | ForEach-Object { "`"$_`"" }) -join ', '
     $policy = @"
 [[rule]]
@@ -95,7 +99,8 @@ elevation_allowed = true
     Set-Content -LiteralPath $policyFile -Encoding utf8NoBOM -Value $policy
     $null = Invoke-Native $wrapd @('uninstall', '--data-dir', $data, '--purge')
     $args2 = @('install', '--profile', $InstallProfile, '--data-dir', $data, '--config', $config, '--policy', $policyFile,
-        '--pki', $pki.Install, '--no-firewall', '--start')
+        '--pki', $pki.Install, '--start')
+    if ($Firewall) { $args2 += @('--firewall-remote', 'localsubnet') } else { $args2 += '--no-firewall' }
     $man = Join-Path $Bin 'wrap.man'
     if (Test-Path -LiteralPath $man) { $args2 += @('--manifest', $man) }
     Invoke-Native $wrapd $args2 | Set-Content -LiteralPath (Join-Path $Root "install-$Name.log")
@@ -108,6 +113,9 @@ elevation_allowed = true
         User            = $userName
         Admin           = $adminName
         RequireAdminExe = $requireAdmin
+        Port            = $Port
+        ServiceExe      = (Resolve-Path $wrapd).Path
+        ExternalAddress = $external
     }
     $file = Join-Path $Root 'host.json'
     $hostInfo | ConvertTo-Json | Set-Content -LiteralPath $file -Encoding utf8NoBOM
@@ -156,6 +164,15 @@ function Stop-WrapService {
 }
 
 # --- Run ----------------------------------------------------------------------------------------
+if (-not $Group) {
+    $Group = @('users', 'virtual', 'eventlog')
+    if ($Environment -ne 'Container') { $Group += 'firewall' }
+}
+# A non-loopback address of this machine, for the firewall group's session.
+$external = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.PrefixOrigin -ne 'WellKnown' } |
+        Select-Object -First 1).IPAddress
+if (-not $external) { $external = '127.0.0.1' }
 if (Test-Path -LiteralPath $Root) { Remove-Item -LiteralPath $Root -Recurse -Force }
 $null = New-Item -ItemType Directory -Path $Root, (Join-Path $Root 'files'), (Join-Path $Root 'tools')
 $pki = & (Join-Path $here 'pki.ps1') -Wrapd $wrapd -Out (Join-Path $Root 'pki')
@@ -178,6 +195,7 @@ try {
         switch ($g) {
             'users' { $h = Install-GroupHost 'users' 'system' @('runner', "user:$userName", "user:$adminName") 'runner' '' }
             'virtual' { $h = Install-GroupHost 'virtual' 'virtual' @('restricted', "user:$userName") 'restricted' '' }
+            'firewall' { $h = Install-GroupHost 'firewall' 'system' @('runner') 'runner' '' -Firewall }
             'eventlog' {
                 $h = Install-GroupHost 'eventlog' 'system' @('runner') 'runner' "`n[audit]`nseal_interval_ms = 10000"
                 if ($Environment -eq 'VM') { New-WrapWefSubscription }
@@ -200,6 +218,13 @@ try {
         $out = & $wrapd verify-audit --dir (Join-Path $h.Data 'audit') 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { $failures++; $summary += "audit chain of the $g host: FAILED`n$out" }
         $null = Invoke-Native $wrapd @('uninstall', '--data-dir', $h.Data, '--purge')
+        if ($g -eq 'firewall') {
+            if (Get-NetFirewallRule -DisplayName 'WRAP wrapd' -ErrorAction SilentlyContinue) {
+                $failures++; $summary += 'firewall: the rule survived wrapd uninstall'
+            } else {
+                $summary += 'firewall: wrapd uninstall removed the rule'
+            }
+        }
     }
 } finally {
     foreach ($a in $createdAccounts) { Remove-LocalUser -Name $a -ErrorAction SilentlyContinue }
