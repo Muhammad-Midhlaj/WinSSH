@@ -4,6 +4,12 @@ The PowerShell client for WRAP v1, the Windows Remote Agent Protocol ([docs/PROT
 
 Runs on **Windows PowerShell 5.1** (.NET Framework 4.8) and **PowerShell 7.2+** on Windows. The end-to-end tests run on both against real `wrapd` hosts.
 
+## Install
+
+`wrap-client-setup.exe` (built with `cargo build --release -p wrap-client-setup` in `server/`, at `server\target\release\`) carries the module and installs it for all users under `%ProgramFiles%\WindowsPowerShell\Modules\WrapClient\<version>`, where both Windows PowerShell 5.1 and PowerShell 7 find it. Double-click it and accept the UAC prompt. It replaces any earlier version, checks that `Import-Module WrapClient` works, and warns if the execution policy (Windows PowerShell's default on Windows clients is Restricted) would block the module. Scripts can run `wrap-client-setup.exe --no-pause`, and `--uninstall` removes the module.
+
+The executable is not code-signed: SmartScreen asks before the first run of a downloaded copy (More info, then Run anyway), and on a machine with Smart App Control on it is blocked. Without the installer, copy `client\WrapClient` anywhere and `Import-Module <path>\WrapClient.psd1` (run `Unblock-File` on the files of a downloaded copy first).
+
 ## Quick start
 
 ```powershell

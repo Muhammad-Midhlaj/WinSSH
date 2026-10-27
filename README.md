@@ -37,10 +37,10 @@ A session starts with `hello`, after which the agent sends requests from a small
 The server is one Cargo workspace (`server/`). It needs Rust (stable), the Visual Studio 2022 Build Tools (C++ workload) and NASM:
 
 ```bash
-cd server && cargo build --release -p wrapd -p wrap-relay
+cd server && cargo build --release -p wrapd -p wrap-relay -p wrap-client-setup
 ```
 
-The binaries are `server/target/release/wrapd.exe` and `wrap-relay.exe`. The C runtime is linked statically, so a host needs nothing else installed. Without a local toolchain, or on a machine where Smart App Control blocks freshly built executables, build inside the Windows build container:
+The binaries are `server/target/release/wrapd.exe`, `wrap-relay.exe` and `wrap-client-setup.exe`, the client installer for agent machines ([client/README.md](client/README.md#install)). The C runtime is linked statically, so a host needs nothing else installed. Without a local toolchain, or on a machine where Smart App Control blocks freshly built executables, build inside the Windows build container:
 
 ```bash
 server/scripts/cargo-wincontainer.sh build --release -p wrapd -p wrap-relay
@@ -170,7 +170,7 @@ Spec section 3 has the full threat model; the design rationale lists the open ri
 | `docs/PROTOCOL.md` | The normative WRAP v1 specification |
 | `docs/DESIGN-RATIONALE.md` | Architecture decision records and open risks |
 | `schema/` | JSON Schema of every message and audit record, and the validator for the spec's examples |
-| `server/` | Cargo workspace: `wrap-proto` (framing, envelopes, canonical JSON, audit chain), `wrapd`, `wrap-relay`; [ARCHITECTURE.md](server/ARCHITECTURE.md), [INTERFACES.md](server/INTERFACES.md) |
+| `server/` | Cargo workspace: `wrap-proto` (framing, envelopes, canonical JSON, audit chain), `wrapd`, `wrap-relay`, `wrap-client-setup` (the client installer); [ARCHITECTURE.md](server/ARCHITECTURE.md), [INTERFACES.md](server/INTERFACES.md) |
 | `client/` | The `WrapClient` module and its end-to-end tests |
 | `test/` | Integration suites: Windows container and Hyper-V VM ([test/README.md](test/README.md)) |
 
