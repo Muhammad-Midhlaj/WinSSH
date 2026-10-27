@@ -73,7 +73,13 @@ impl ServiceHandle {
     /// Reports `SERVICE_RUNNING`, accepting STOP and PRESHUTDOWN (or STOP and SHUTDOWN where the
     /// preshutdown accept is refused).
     pub fn running(&self) {
-        self.set(ServiceState::Running, self.accept, ServiceExitCode::NO_ERROR, 0, 0);
+        self.set(
+            ServiceState::Running,
+            self.accept,
+            ServiceExitCode::NO_ERROR,
+            0,
+            0,
+        );
     }
 
     /// Reports `SERVICE_STOP_PENDING` with a checkpoint and wait hint; call at least every
@@ -102,7 +108,13 @@ impl ServiceHandle {
 
     fn stopped_with(&self, code: ServiceExitCode) {
         self.stopped.store(1, Ordering::SeqCst);
-        self.set(ServiceState::Stopped, ServiceControlAccept::empty(), code, 0, 0);
+        self.set(
+            ServiceState::Stopped,
+            ServiceControlAccept::empty(),
+            code,
+            0,
+            0,
+        );
     }
 
     fn set(
@@ -146,7 +158,10 @@ where
     F: FnOnce(ServiceHandle, mpsc::Receiver<Control>) + Send + 'static,
 {
     if NAME.set(name.to_owned()).is_err() {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "dispatcher already started"));
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "dispatcher already started",
+        ));
     }
     *BODY.lock() = Some(Box::new(body));
     service_dispatcher::start(name, ffi_service_main).map_err(to_io)

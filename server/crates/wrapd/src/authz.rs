@@ -97,7 +97,11 @@ fn under_roots(path: &str, kind: Kind, roots: &Roots<'_>) -> bool {
     match kind {
         Kind::Read => scratch || pathrules::under_any(path, roots.read),
         Kind::WriteParent => scratch || pathrules::under_any(path, roots.write),
-        Kind::Cwd => scratch || pathrules::under_any(path, roots.read) || pathrules::under_any(path, roots.write),
+        Kind::Cwd => {
+            scratch
+                || pathrules::under_any(path, roots.read)
+                || pathrules::under_any(path, roots.write)
+        }
         Kind::Program => true,
     }
 }
@@ -137,7 +141,9 @@ impl OpenStep {
     fn into_error(self) -> ErrorObject {
         match self {
             OpenStep::Open(e) => match e.raw_os_error().map(|c| c as u32) {
-                Some(c) if c == ERROR_FILE_NOT_FOUND.0 || c == ERROR_PATH_NOT_FOUND.0 => not_found("path not found"),
+                Some(c) if c == ERROR_FILE_NOT_FOUND.0 || c == ERROR_PATH_NOT_FOUND.0 => {
+                    not_found("path not found")
+                }
                 Some(c) if c == ERROR_ACCESS_DENIED.0 => path_denied("access denied"),
                 _ => {
                     tracing::warn!(error = %e, "authorization open failed");
@@ -163,7 +169,9 @@ fn open_and_resolve(path: &str, kind: Kind) -> Result<Opened, OpenStep> {
     let handle = match kind {
         Kind::WriteParent => paths::open_for_canonicalise(path, true),
         // 13.5: the image is opened with GENERIC_READ | GENERIC_EXECUTE under the run-as token.
-        Kind::Program => paths::open_for_canonicalise_with(path, GENERIC_READ.0 | GENERIC_EXECUTE.0),
+        Kind::Program => {
+            paths::open_for_canonicalise_with(path, GENERIC_READ.0 | GENERIC_EXECUTE.0)
+        }
         Kind::Read | Kind::Cwd => paths::open_for_canonicalise(path, false),
     }
     .map_err(OpenStep::Open)?;
@@ -230,7 +238,8 @@ pub async fn canonicalize(
     // root explicitly covers it (roots are canonicalised the same way, so a root on another
     // kind of volume matches here).
     let display = pathrules::strip_verbatim(&opened.final_path);
-    let plain_fixed = paths::is_drive_letter_path(&display) && paths::is_fixed_local_volume(&display);
+    let plain_fixed =
+        paths::is_drive_letter_path(&display) && paths::is_fixed_local_volume(&display);
     if !plain_fixed && (kind == Kind::Program || !under_roots(&display, kind, &roots)) {
         return Err(path_denied("path is not on a fixed local volume"));
     }
@@ -246,7 +255,14 @@ pub async fn canonicalize(
         None => (display, None),
     };
     let verbatim = pathrules::to_verbatim(&display);
-    Ok(Resolved { path: CanonicalPath { display, verbatim, final_component }, handle: Some(opened.handle) })
+    Ok(Resolved {
+        path: CanonicalPath {
+            display,
+            verbatim,
+            final_component,
+        },
+        handle: Some(opened.handle),
+    })
 }
 
 /// Canonicalises policy roots at load time the same way request paths are (13.4 step 5:
@@ -262,16 +278,22 @@ impl RootResolver for WinRootResolver {
     fn resolve(&self, root: &str) -> Result<CanonicalRoot, String> {
         let normalised = pathrules::syntactic_check(root).map_err(|e| e.message)?;
         let final_path = {
-            let _guard = impersonate::begin(&self.token).map_err(|e| format!("impersonation failed: {e}"))?;
+            let _guard = impersonate::begin(&self.token)
+                .map_err(|e| format!("impersonation failed: {e}"))?;
             let h = paths::open_for_canonicalise(&normalised, false)
                 .map_err(|e| format!("cannot open root {normalised}: {e}"))?;
-            if !paths::is_disk_file(h.as_win32()).map_err(|e| format!("cannot query root {normalised}: {e}"))? {
+            if !paths::is_disk_file(h.as_win32())
+                .map_err(|e| format!("cannot query root {normalised}: {e}"))?
+            {
                 return Err(format!("root {normalised} is not a disk directory"));
             }
-            if !paths::handle_is_directory(h.as_win32()).map_err(|e| format!("cannot query root {normalised}: {e}"))? {
+            if !paths::handle_is_directory(h.as_win32())
+                .map_err(|e| format!("cannot query root {normalised}: {e}"))?
+            {
                 return Err(format!("root {normalised} is not a directory"));
             }
-            paths::final_path(h.as_win32()).map_err(|e| format!("cannot resolve root {normalised}: {e}"))?
+            paths::final_path(h.as_win32())
+                .map_err(|e| format!("cannot resolve root {normalised}: {e}"))?
         };
         let mut display = pathrules::strip_verbatim(&final_path);
         while display.len() > 2 && display.ends_with('\\') {
@@ -301,14 +323,35 @@ mod tests {
     #[test]
     fn open_errors_map_per_13_4() {
         let code = |e: OpenStep| e.into_error().code;
-        assert_eq!(code(OpenStep::Open(io::Error::from_raw_os_error(2))), ErrorCode::NotFound);
-        assert_eq!(code(OpenStep::Open(io::Error::from_raw_os_error(3))), ErrorCode::NotFound);
-        assert_eq!(code(OpenStep::Open(io::Error::from_raw_os_error(5))), ErrorCode::PathDenied);
-        assert_eq!(code(OpenStep::Open(io::Error::from_raw_os_error(32))), ErrorCode::Internal);
-        assert_eq!(code(OpenStep::Resolve(io::Error::other("x"))), ErrorCode::PathDenied);
+        assert_eq!(
+            code(OpenStep::Open(io::Error::from_raw_os_error(2))),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            code(OpenStep::Open(io::Error::from_raw_os_error(3))),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            code(OpenStep::Open(io::Error::from_raw_os_error(5))),
+            ErrorCode::PathDenied
+        );
+        assert_eq!(
+            code(OpenStep::Open(io::Error::from_raw_os_error(32))),
+            ErrorCode::Internal
+        );
+        assert_eq!(
+            code(OpenStep::Resolve(io::Error::other("x"))),
+            ErrorCode::PathDenied
+        );
         assert_eq!(code(OpenStep::NotDisk), ErrorCode::PathDenied);
-        assert_eq!(code(OpenStep::WrongType("cwd is not a directory")), ErrorCode::NotFound);
-        assert_eq!(code(OpenStep::Internal(io::Error::other("x"))), ErrorCode::Internal);
+        assert_eq!(
+            code(OpenStep::WrongType("cwd is not a directory")),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            code(OpenStep::Internal(io::Error::other("x"))),
+            ErrorCode::Internal
+        );
     }
 
     #[cfg(windows)]
@@ -318,13 +361,21 @@ mod tests {
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("sub\\a.txt"), b"hello").unwrap();
         let token = Arc::new(Token::current_process().expect("process token"));
-        let root = WinRootResolver { token: Arc::clone(&token) }.resolve(&d.to_string_lossy()).expect("root");
+        let root = WinRootResolver {
+            token: Arc::clone(&token),
+        }
+        .resolve(&d.to_string_lossy())
+        .expect("root");
         (d, root, token)
     }
 
     #[cfg(windows)]
     fn run<T>(f: impl std::future::Future<Output = T>) -> T {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
     }
 
     #[cfg(windows)]
@@ -332,10 +383,24 @@ mod tests {
     fn read_file_under_root_resolves_to_final_path() {
         let (d, root, token) = setup("read");
         let other: Vec<CanonicalRoot> = Vec::new();
-        let roots = Roots { read: std::slice::from_ref(&root), write: &other, scratch: &root };
+        let roots = Roots {
+            read: std::slice::from_ref(&root),
+            write: &other,
+            scratch: &root,
+        };
         let req = format!(r"{}\sub\..\SUB\a.txt", d.display());
-        let r = run(canonicalize(&req, PathUse::ReadFile, roots, Arc::clone(&token))).expect("resolves");
-        assert!(r.path.display.ends_with(r"\sub\a.txt"), "{}", r.path.display);
+        let r = run(canonicalize(
+            &req,
+            PathUse::ReadFile,
+            roots,
+            Arc::clone(&token),
+        ))
+        .expect("resolves");
+        assert!(
+            r.path.display.ends_with(r"\sub\a.txt"),
+            "{}",
+            r.path.display
+        );
         assert!(r.path.verbatim.to_string_lossy().starts_with(r"\\?\"));
         assert!(r.path.final_component.is_none());
         assert!(r.handle.is_some());
@@ -347,20 +412,53 @@ mod tests {
     fn outside_roots_is_path_denied_without_an_oracle() {
         let (d, root, token) = setup("oracle");
         let other: Vec<CanonicalRoot> = Vec::new();
-        let roots = Roots { read: std::slice::from_ref(&root), write: &other, scratch: &root };
+        let roots = Roots {
+            read: std::slice::from_ref(&root),
+            write: &other,
+            scratch: &root,
+        };
         // Exists, but outside the roots: path_denied, never not_found.
-        let e = run(canonicalize(r"C:\Windows\notepad.exe", PathUse::ReadFile, roots, Arc::clone(&token))).unwrap_err();
+        let e = run(canonicalize(
+            r"C:\Windows\notepad.exe",
+            PathUse::ReadFile,
+            roots,
+            Arc::clone(&token),
+        ))
+        .unwrap_err();
         assert_eq!(e.code, ErrorCode::PathDenied);
         // Does not exist, outside the roots: still path_denied (13.4 step 1).
-        let e = run(canonicalize(r"C:\wrap-nowhere\x.txt", PathUse::ReadFile, roots, Arc::clone(&token))).unwrap_err();
+        let e = run(canonicalize(
+            r"C:\wrap-nowhere\x.txt",
+            PathUse::ReadFile,
+            roots,
+            Arc::clone(&token),
+        ))
+        .unwrap_err();
         assert_eq!(e.code, ErrorCode::PathDenied);
         // Does not exist, under a root: not_found.
         let req = format!(r"{}\sub\missing.txt", d.display());
-        let e = run(canonicalize(&req, PathUse::ReadFile, roots, Arc::clone(&token))).unwrap_err();
+        let e = run(canonicalize(
+            &req,
+            PathUse::ReadFile,
+            roots,
+            Arc::clone(&token),
+        ))
+        .unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);
         // Relative and UNC forms are rejected before any open.
-        for bad in [r"sub\a.txt", r"\\server\share\a.txt", r"\\?\C:\x", r"C:\x:stream"] {
-            let e = run(canonicalize(bad, PathUse::ReadFile, roots, Arc::clone(&token))).unwrap_err();
+        for bad in [
+            r"sub\a.txt",
+            r"\\server\share\a.txt",
+            r"\\?\C:\x",
+            r"C:\x:stream",
+        ] {
+            let e = run(canonicalize(
+                bad,
+                PathUse::ReadFile,
+                roots,
+                Arc::clone(&token),
+            ))
+            .unwrap_err();
             assert_eq!(e.code, ErrorCode::PathDenied, "{bad}");
         }
         let _ = std::fs::remove_dir_all(&d);
@@ -370,14 +468,35 @@ mod tests {
     #[test]
     fn device_names_and_directories_are_rejected() {
         let (d, root, token) = setup("device");
-        let roots = Roots { read: std::slice::from_ref(&root), write: std::slice::from_ref(&root), scratch: &root };
+        let roots = Roots {
+            read: std::slice::from_ref(&root),
+            write: std::slice::from_ref(&root),
+            scratch: &root,
+        };
         let nul = format!(r"{}\sub\NUL", d.display());
-        let e = run(canonicalize(&nul, PathUse::ReadFile, roots, Arc::clone(&token))).unwrap_err();
-        assert_eq!(e.code, ErrorCode::PathDenied, "13.4 step 3: NUL is not a disk file");
+        let e = run(canonicalize(
+            &nul,
+            PathUse::ReadFile,
+            roots,
+            Arc::clone(&token),
+        ))
+        .unwrap_err();
+        assert_eq!(
+            e.code,
+            ErrorCode::PathDenied,
+            "13.4 step 3: NUL is not a disk file"
+        );
         let dir = format!(r"{}\sub", d.display());
-        let e = run(canonicalize(&dir, PathUse::ReadFile, roots, Arc::clone(&token))).unwrap_err();
+        let e = run(canonicalize(
+            &dir,
+            PathUse::ReadFile,
+            roots,
+            Arc::clone(&token),
+        ))
+        .unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);
-        let r = run(canonicalize(&dir, PathUse::Cwd, roots, Arc::clone(&token))).expect("a directory is a valid cwd");
+        let r = run(canonicalize(&dir, PathUse::Cwd, roots, Arc::clone(&token)))
+            .expect("a directory is a valid cwd");
         assert!(r.path.display.ends_with(r"\sub"));
         let file = format!(r"{}\sub\a.txt", d.display());
         let e = run(canonicalize(&file, PathUse::Cwd, roots, Arc::clone(&token))).unwrap_err();
@@ -390,24 +509,52 @@ mod tests {
     fn write_target_validates_parent_and_final_component() {
         let (d, root, token) = setup("write");
         let other: Vec<CanonicalRoot> = Vec::new();
-        let roots = Roots { read: &other, write: std::slice::from_ref(&root), scratch: &root };
+        let roots = Roots {
+            read: &other,
+            write: std::slice::from_ref(&root),
+            scratch: &root,
+        };
         let req = format!(r"{}\sub\new.txt", d.display());
-        let r = run(canonicalize(&req, PathUse::WriteFileTarget, roots, Arc::clone(&token))).expect("resolves");
+        let r = run(canonicalize(
+            &req,
+            PathUse::WriteFileTarget,
+            roots,
+            Arc::clone(&token),
+        ))
+        .expect("resolves");
         assert_eq!(r.path.final_component.as_deref(), Some("new.txt"));
         assert!(r.path.display.ends_with(r"\sub\new.txt"));
         assert!(r.handle.is_some(), "the parent directory handle");
         for bad in ["con", "x.", "x ", "COM1.txt"] {
             let req = format!(r"{}\sub\{bad}", d.display());
-            let e = run(canonicalize(&req, PathUse::WriteFileTarget, roots, Arc::clone(&token))).unwrap_err();
+            let e = run(canonicalize(
+                &req,
+                PathUse::WriteFileTarget,
+                roots,
+                Arc::clone(&token),
+            ))
+            .unwrap_err();
             assert_eq!(e.code, ErrorCode::BadRequest, "{bad}");
         }
         // A colon after the drive letter is an alternate-data-stream marker: 13.4 step 1 rejects
         // the whole request string with path_denied before any final-component rule runs.
         let req = format!(r"{}\sub\a:b", d.display());
-        let e = run(canonicalize(&req, PathUse::WriteFileTarget, roots, Arc::clone(&token))).unwrap_err();
+        let e = run(canonicalize(
+            &req,
+            PathUse::WriteFileTarget,
+            roots,
+            Arc::clone(&token),
+        ))
+        .unwrap_err();
         assert_eq!(e.code, ErrorCode::PathDenied, "a:b");
         let req = format!(r"{}\nosuchdir\new.txt", d.display());
-        let e = run(canonicalize(&req, PathUse::WriteFileTarget, roots, Arc::clone(&token))).unwrap_err();
+        let e = run(canonicalize(
+            &req,
+            PathUse::WriteFileTarget,
+            roots,
+            Arc::clone(&token),
+        ))
+        .unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -417,10 +564,30 @@ mod tests {
     fn program_needs_no_root_but_must_be_a_file() {
         let (d, root, token) = setup("program");
         let other: Vec<CanonicalRoot> = Vec::new();
-        let roots = Roots { read: &other, write: &other, scratch: &root };
-        let r = run(canonicalize(r"C:\Windows\System32\cmd.exe", PathUse::Program, roots, Arc::clone(&token))).expect("program");
-        assert!(r.path.display.to_ascii_lowercase().ends_with(r"\system32\cmd.exe"));
-        let e = run(canonicalize(r"C:\Windows\System32", PathUse::Program, roots, Arc::clone(&token))).unwrap_err();
+        let roots = Roots {
+            read: &other,
+            write: &other,
+            scratch: &root,
+        };
+        let r = run(canonicalize(
+            r"C:\Windows\System32\cmd.exe",
+            PathUse::Program,
+            roots,
+            Arc::clone(&token),
+        ))
+        .expect("program");
+        assert!(r
+            .path
+            .display
+            .to_ascii_lowercase()
+            .ends_with(r"\system32\cmd.exe"));
+        let e = run(canonicalize(
+            r"C:\Windows\System32",
+            PathUse::Program,
+            roots,
+            Arc::clone(&token),
+        ))
+        .unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);
         let _ = std::fs::remove_dir_all(&d);
     }

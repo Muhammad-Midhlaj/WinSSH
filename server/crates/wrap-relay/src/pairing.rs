@@ -89,7 +89,10 @@ impl RateLimiter {
     pub fn allow(&mut self, key: &str, now: Instant) -> bool {
         let window = self.window;
         let q = self.events.entry(key.to_owned()).or_default();
-        while q.front().is_some_and(|t| now.saturating_duration_since(*t) >= window) {
+        while q
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+        {
             q.pop_front();
         }
         if q.len() >= usize::try_from(self.max).unwrap_or(usize::MAX) {
@@ -98,8 +101,10 @@ impl RateLimiter {
         q.push_back(now);
         // Keep the map from growing without bound: drop keys whose windows have drained.
         if self.events.len() > 1024 {
-            self.events
-                .retain(|_, q| q.back().is_some_and(|t| now.saturating_duration_since(*t) < window));
+            self.events.retain(|_, q| {
+                q.back()
+                    .is_some_and(|t| now.saturating_duration_since(*t) < window)
+            });
         }
         true
     }
@@ -121,7 +126,12 @@ pub struct ControlHandle {
 
 impl ControlHandle {
     /// A handle over a connection's outbox and close token.
-    pub fn new(conn_id: String, peer: PeerAddr, outbox: mpsc::Sender<Envelope>, close: CancellationToken) -> Self {
+    pub fn new(
+        conn_id: String,
+        peer: PeerAddr,
+        outbox: mpsc::Sender<Envelope>,
+        close: CancellationToken,
+    ) -> Self {
         ControlHandle {
             conn_id,
             peer,
@@ -140,14 +150,23 @@ impl ControlHandle {
         self.pending.lock().insert(id, tx);
         if self.outbox.send(env).await.is_err() {
             self.pending.lock().remove(&id);
-            return Err(ErrorObject::new(ErrorCode::NotFound, "host control connection closed"));
+            return Err(ErrorObject::new(
+                ErrorCode::NotFound,
+                "host control connection closed",
+            ));
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => Ok(res),
-            Ok(Err(_)) => Err(ErrorObject::new(ErrorCode::NotFound, "host control connection closed")),
+            Ok(Err(_)) => Err(ErrorObject::new(
+                ErrorCode::NotFound,
+                "host control connection closed",
+            )),
             Err(_) => {
                 self.pending.lock().remove(&id);
-                Err(ErrorObject::new(ErrorCode::Timeout, "host did not answer relay_open in time"))
+                Err(ErrorObject::new(
+                    ErrorCode::Timeout,
+                    "host did not answer relay_open in time",
+                ))
             }
         }
     }
@@ -356,9 +375,17 @@ impl Registry {
     /// Registers `host_id` on a control connection (14.4). `Ok(Some(old))` names the control
     /// connection that was superseded (newest wins, 14.5); re-registering on the same
     /// connection is a refresh. `limit_exceeded` past `register_per_host` per window.
-    pub fn register(&self, host_id: &WrapUri, host_fp: &str, ctl: ControlHandle) -> Result<Option<ControlHandle>, ErrorObject> {
+    pub fn register(
+        &self,
+        host_id: &WrapUri,
+        host_fp: &str,
+        ctl: ControlHandle,
+    ) -> Result<Option<ControlHandle>, ErrorObject> {
         let mut inner = self.inner.lock();
-        if !inner.register_rate.allow(&host_id.to_string(), Instant::now()) {
+        if !inner
+            .register_rate
+            .allow(&host_id.to_string(), Instant::now())
+        {
             return Err(ErrorObject::new(
                 ErrorCode::LimitExceeded,
                 "relay_register rate exceeded for this host_id (14.5)",
@@ -377,7 +404,11 @@ impl Registry {
     /// Removes the registration of `host_id` if it is still held by `conn_id`.
     pub fn deregister(&self, host_id: &WrapUri, conn_id: &str) -> bool {
         let mut inner = self.inner.lock();
-        if inner.registrations.get(host_id).is_some_and(|r| r.ctl.conn_id == conn_id) {
+        if inner
+            .registrations
+            .get(host_id)
+            .is_some_and(|r| r.ctl.conn_id == conn_id)
+        {
             inner.registrations.remove(host_id);
             return true;
         }
@@ -395,7 +426,12 @@ impl Registry {
 
     /// Processes the admission part of a `relay_connect` (14.4, 14.6): rate, registration, ACL,
     /// pending and splice caps, then mints a `PENDING` pairing.
-    pub fn begin_connect(&self, agent_uri: &WrapUri, host_id: &WrapUri, acl: &AclState) -> Result<Minted, Refusal> {
+    pub fn begin_connect(
+        &self,
+        agent_uri: &WrapUri,
+        host_id: &WrapUri,
+        acl: &AclState,
+    ) -> Result<Minted, Refusal> {
         let now = Instant::now();
         let mut inner = self.inner.lock();
         if !inner.connect_rate.allow(&agent_uri.to_string(), now) {
@@ -406,7 +442,11 @@ impl Registry {
             ));
         }
         let Some(reg) = inner.registrations.get(host_id) else {
-            return Err(Refusal::new(ConnectResult::NotFound, ErrorCode::NotFound, "host is not registered"));
+            return Err(Refusal::new(
+                ConnectResult::NotFound,
+                ErrorCode::NotFound,
+                "host is not registered",
+            ));
         };
         let host = reg.ctl.clone();
         let host_fp = reg.host_fp.clone();
@@ -490,7 +530,13 @@ impl Registry {
     /// the one recorded for `role` → `auth_failed`; role already present or pairing already
     /// spliced → `bad_request`; otherwise the stream is parked, and the second arrival returns
     /// both streams.
-    pub fn arrive(&self, pairing_id: &str, role: RelayRole, principal: &WrapUri, parked: Parked) -> Arrival {
+    pub fn arrive(
+        &self,
+        pairing_id: &str,
+        role: RelayRole,
+        principal: &WrapUri,
+        parked: Parked,
+    ) -> Arrival {
         let mut inner = self.inner.lock();
         let Some(p) = inner.pairings.get_mut(pairing_id) else {
             return Arrival::Rejected(
@@ -512,7 +558,10 @@ impl Registry {
             );
         }
         if p.paired {
-            return Arrival::Rejected(Box::new(parked), ErrorObject::new(ErrorCode::BadRequest, "pairing already spliced"));
+            return Arrival::Rejected(
+                Box::new(parked),
+                ErrorObject::new(ErrorCode::BadRequest, "pairing already spliced"),
+            );
         }
         let slot = match role {
             RelayRole::Host => &mut p.host,
@@ -521,7 +570,10 @@ impl Registry {
         if slot.is_some() {
             return Arrival::Rejected(
                 Box::new(parked),
-                ErrorObject::new(ErrorCode::BadRequest, "role already present for this pairing (14.5)"),
+                ErrorObject::new(
+                    ErrorCode::BadRequest,
+                    "role already present for this pairing (14.5)",
+                ),
             );
         }
         *slot = Some(parked);
@@ -578,7 +630,12 @@ impl Registry {
 
     /// The control connections of every registration (shutdown).
     pub fn control_handles(&self) -> Vec<ControlHandle> {
-        self.inner.lock().registrations.values().map(|r| r.ctl.clone()).collect()
+        self.inner
+            .lock()
+            .registrations
+            .values()
+            .map(|r| r.ctl.clone())
+            .collect()
     }
 
     /// Counts for tests and logs.
@@ -619,7 +676,10 @@ mod tests {
             ip: "127.0.0.1".into(),
             port: 1,
         };
-        (ControlHandle::new(id.to_owned(), peer, tx, CancellationToken::new()), rx)
+        (
+            ControlHandle::new(id.to_owned(), peer, tx, CancellationToken::new()),
+            rx,
+        )
     }
 
     #[test]
@@ -642,9 +702,15 @@ mod tests {
         assert!(reg.register(&host, "fp", a.clone()).unwrap().is_none());
         let old = reg.register(&host, "fp", b.clone()).unwrap().unwrap();
         assert_eq!(old.conn_id, "rc-a");
-        assert!(!reg.deregister(&host, "rc-a"), "the superseded connection cannot drop the new one");
+        assert!(
+            !reg.deregister(&host, "rc-a"),
+            "the superseded connection cannot drop the new one"
+        );
         assert!(reg.is_registered_on(&host, "rc-b"));
-        assert_eq!(reg.register(&host, "fp", b).unwrap_err().code, ErrorCode::LimitExceeded);
+        assert_eq!(
+            reg.register(&host, "fp", b).unwrap_err().code,
+            ErrorCode::LimitExceeded
+        );
         assert!(reg.deregister(&host, "rc-b"));
         assert_eq!(reg.snapshot().registrations, 0);
     }
@@ -655,7 +721,10 @@ mod tests {
         let host = uri("wrap://host/build-07");
         let agent = uri("wrap://agent/ci-07");
         let allow = AclState::fixed(Acl::allow_all());
-        assert_eq!(reg.begin_connect(&agent, &host, &allow).unwrap_err().result, ConnectResult::NotFound);
+        assert_eq!(
+            reg.begin_connect(&agent, &host, &allow).unwrap_err().result,
+            ConnectResult::NotFound
+        );
         let (c, _rx) = ctl("rc-a");
         reg.register(&host, "fp", c).unwrap();
         let deny = AclState::fixed(Acl {
@@ -667,7 +736,10 @@ mod tests {
             }],
         });
         let r = reg.begin_connect(&agent, &host, &deny).unwrap_err();
-        assert_eq!((r.result, r.error.code), (ConnectResult::PolicyDenied, ErrorCode::PolicyDenied));
+        assert_eq!(
+            (r.result, r.error.code),
+            (ConnectResult::PolicyDenied, ErrorCode::PolicyDenied)
+        );
         // That was attempt 2 of 3 for ci-07: pending_per_agent (2) is hit before the rate.
         let other = uri("wrap://agent/ci-08");
         let m1 = reg.begin_connect(&other, &host, &allow).unwrap();
@@ -677,7 +749,11 @@ mod tests {
         assert_eq!(r.result, ConnectResult::LimitExceeded, "pending per agent");
         reg.begin_connect(&agent, &host, &allow).unwrap();
         let r = reg.begin_connect(&agent, &host, &allow).unwrap_err();
-        assert_eq!(r.error.code, ErrorCode::LimitExceeded, "pending per host (3) / rate");
+        assert_eq!(
+            r.error.code,
+            ErrorCode::LimitExceeded,
+            "pending per host (3) / rate"
+        );
         assert_eq!(reg.snapshot().pending, 3);
         assert!(reg.expire(&m1.pairing_id).is_some());
         assert!(reg.expire(&m1.pairing_id).is_none());

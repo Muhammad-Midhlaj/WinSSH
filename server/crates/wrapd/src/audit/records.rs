@@ -755,7 +755,10 @@ impl Record {
             Record::Rotate(r) => fields(r),
             Record::ScratchTamper(r) => fields(r),
         };
-        map.insert("type".to_owned(), Value::String(self.type_name().to_owned()));
+        map.insert(
+            "type".to_owned(),
+            Value::String(self.type_name().to_owned()),
+        );
         map
     }
 

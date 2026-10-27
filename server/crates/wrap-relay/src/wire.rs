@@ -36,7 +36,11 @@ pub fn req_id(env: &Envelope) -> RequestId {
 }
 
 /// Writes one frame with the given outbound `seq` and a fresh `ts`, then flushes (6.3, 6.4).
-pub async fn write_seq<W: AsyncWrite + Unpin>(w: &mut W, mut env: Envelope, seq: u64) -> Result<(), FrameError> {
+pub async fn write_seq<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    mut env: Envelope,
+    seq: u64,
+) -> Result<(), FrameError> {
     env.seq = seq;
     env.ts = wrap_proto::now_ms();
     env.pay = 0;

@@ -338,7 +338,12 @@ impl Config {
 
     /// The table-18 range checks (a startup error when violated, 16.14).
     pub fn validate(&self) -> Result<(), ConfigError> {
-        fn range(key: &'static str, value: u64, min: u64, max: Option<u64>) -> Result<(), ConfigError> {
+        fn range(
+            key: &'static str,
+            value: u64,
+            min: u64,
+            max: Option<u64>,
+        ) -> Result<(), ConfigError> {
             let ok_max = max.is_none_or(|m| value <= m);
             if value < min || !ok_max {
                 let bound = match max {
@@ -364,29 +369,84 @@ impl Config {
             PAIRING_TTL_MIN_MS,
             Some(PAIRING_TTL_MAX_MS),
         )?;
-        range("relay.register_drop_ms", self.relay.register_drop_ms, REGISTER_DROP_MIN_MS, None)?;
-        range("relay.relay_idle_ms", self.relay.relay_idle_ms, RELAY_IDLE_MIN_MS, None)?;
+        range(
+            "relay.register_drop_ms",
+            self.relay.register_drop_ms,
+            REGISTER_DROP_MIN_MS,
+            None,
+        )?;
+        range(
+            "relay.relay_idle_ms",
+            self.relay.relay_idle_ms,
+            RELAY_IDLE_MIN_MS,
+            None,
+        )?;
         range(
             "tls.handshake_timeout_ms",
             self.tls.handshake_timeout_ms,
             HANDSHAKE_TIMEOUT_MIN_MS,
             Some(HANDSHAKE_TIMEOUT_MAX_MS),
         )?;
-        range("limits.connect_per_agent", u64::from(self.limits.connect_per_agent), 1, None)?;
-        range("limits.register_per_host", u64::from(self.limits.register_per_host), 1, None)?;
-        range("limits.rate_window_ms", self.limits.rate_window_ms, 1_000, None)?;
-        range("limits.pending_per_host", u64::from(self.limits.pending_per_host), 1, None)?;
-        range("limits.pending_per_agent", u64::from(self.limits.pending_per_agent), 1, None)?;
-        range("limits.spliced_per_host", u64::from(self.limits.spliced_per_host), 1, None)?;
-        range("limits.max_connections", u64::from(self.limits.max_connections), 1, None)?;
+        range(
+            "limits.connect_per_agent",
+            u64::from(self.limits.connect_per_agent),
+            1,
+            None,
+        )?;
+        range(
+            "limits.register_per_host",
+            u64::from(self.limits.register_per_host),
+            1,
+            None,
+        )?;
+        range(
+            "limits.rate_window_ms",
+            self.limits.rate_window_ms,
+            1_000,
+            None,
+        )?;
+        range(
+            "limits.pending_per_host",
+            u64::from(self.limits.pending_per_host),
+            1,
+            None,
+        )?;
+        range(
+            "limits.pending_per_agent",
+            u64::from(self.limits.pending_per_agent),
+            1,
+            None,
+        )?;
+        range(
+            "limits.spliced_per_host",
+            u64::from(self.limits.spliced_per_host),
+            1,
+            None,
+        )?;
+        range(
+            "limits.max_connections",
+            u64::from(self.limits.max_connections),
+            1,
+            None,
+        )?;
         range(
             "limits.first_frame_ms",
             self.limits.first_frame_ms,
             FIRST_FRAME_MIN_MS,
             Some(FIRST_FRAME_MAX_MS),
         )?;
-        range("audit.rotate_bytes", self.audit.rotate_bytes, ROTATE_BYTES_MIN, None)?;
-        range("audit.retention_days", u64::from(self.audit.retention_days), 1, None)?;
+        range(
+            "audit.rotate_bytes",
+            self.audit.rotate_bytes,
+            ROTATE_BYTES_MIN,
+            None,
+        )?;
+        range(
+            "audit.retention_days",
+            u64::from(self.audit.retention_days),
+            1,
+            None,
+        )?;
         Ok(())
     }
 
@@ -474,21 +534,33 @@ agents_ca = "pki/agents-ca.crt"
         assert_eq!(cfg.relay.register_drop_ms, limits::RELAY_REGISTER_DROP_MS);
         assert_eq!(cfg.relay.relay_idle_ms, limits::RELAY_IDLE_MS);
         assert_eq!(cfg.tls.min_version, TlsVersion::V1_2);
-        assert_eq!(cfg.tls.handshake_timeout_ms, limits::TLS_HANDSHAKE_TIMEOUT_MS);
+        assert_eq!(
+            cfg.tls.handshake_timeout_ms,
+            limits::TLS_HANDSHAKE_TIMEOUT_MS
+        );
         assert_eq!(cfg.limits, LimitsSection::default());
         assert_eq!(cfg.audit, AuditSection::default());
         assert_eq!(cfg.relay.data_dir, PathBuf::from(DEFAULT_DATA_DIR_UNIX));
-        assert_eq!(cfg.tls.cert, PathBuf::from(DEFAULT_DATA_DIR_UNIX).join("pki/relay.crt"));
+        assert_eq!(
+            cfg.tls.cert,
+            PathBuf::from(DEFAULT_DATA_DIR_UNIX).join("pki/relay.crt")
+        );
         assert!(cfg.relay.pairing_acl.is_none());
         assert!(cfg.tls.hosts_crl.is_none() && cfg.tls.agents_crl.is_none());
-        assert_eq!(cfg.audit_dir(), PathBuf::from(DEFAULT_DATA_DIR_UNIX).join("audit"));
+        assert_eq!(
+            cfg.audit_dir(),
+            PathBuf::from(DEFAULT_DATA_DIR_UNIX).join("audit")
+        );
     }
 
     #[test]
     fn minimal_file_gets_every_default_and_resolves_relative_paths() {
         let cfg = parse(MINIMAL).unwrap();
         assert_eq!(cfg.relay, RelaySection::default());
-        assert_eq!(cfg.tls.hosts_ca, default_data_dir().join("pki/hosts-ca.crt"));
+        assert_eq!(
+            cfg.tls.hosts_ca,
+            default_data_dir().join("pki/hosts-ca.crt")
+        );
         // A relative data_dir resolves against the file's directory.
         let cfg = parse(&format!("[relay]\ndata_dir = \"state\"\n{MINIMAL}")).unwrap();
         assert_eq!(cfg.relay.data_dir, PathBuf::from("/etc/state"));
@@ -515,11 +587,17 @@ agents_ca = "pki/agents-ca.crt"
         let cases: [(&str, &str); 9] = [
             ("[relay]\npairing_ttl_ms = 4999\n", "relay.pairing_ttl_ms"),
             ("[relay]\npairing_ttl_ms = 120001\n", "relay.pairing_ttl_ms"),
-            ("[relay]\nregister_drop_ms = 19999\n", "relay.register_drop_ms"),
+            (
+                "[relay]\nregister_drop_ms = 19999\n",
+                "relay.register_drop_ms",
+            ),
             ("[relay]\nrelay_idle_ms = 59999\n", "relay.relay_idle_ms"),
             ("[relay]\nbind = \"0.0.0.0:0\"\n", "relay.bind"),
             ("[limits]\nfirst_frame_ms = 999\n", "limits.first_frame_ms"),
-            ("[limits]\nfirst_frame_ms = 30001\n", "limits.first_frame_ms"),
+            (
+                "[limits]\nfirst_frame_ms = 30001\n",
+                "limits.first_frame_ms",
+            ),
             ("[audit]\nrotate_bytes = 16777215\n", "audit.rotate_bytes"),
             ("[limits]\nmax_connections = 0\n", "limits.max_connections"),
         ];
@@ -531,7 +609,13 @@ agents_ca = "pki/agents-ca.crt"
             }
         }
         let handshake = parse(&format!("{MINIMAL}\nhandshake_timeout_ms = 999\n")).unwrap_err();
-        assert!(matches!(handshake, ConfigError::Range { key: "tls.handshake_timeout_ms", .. }));
+        assert!(matches!(
+            handshake,
+            ConfigError::Range {
+                key: "tls.handshake_timeout_ms",
+                ..
+            }
+        ));
         let ok = parse(&format!("[relay]\npairing_ttl_ms = 5000\nregister_drop_ms = 20000\nrelay_idle_ms = 60000\n{MINIMAL}\nhandshake_timeout_ms = 60000\n")).unwrap();
         assert_eq!(ok.relay.pairing_ttl_ms, 5000);
     }
@@ -539,15 +623,25 @@ agents_ca = "pki/agents-ca.crt"
     #[test]
     fn tls_1_3_floor_and_crls_round_trip() {
         // An absolute path on the platform the test runs on (a Unix-style path is relative on Windows).
-        let abs = if cfg!(windows) { r"C:\abs\agents.crl" } else { "/abs/agents.crl" };
+        let abs = if cfg!(windows) {
+            r"C:\abs\agents.crl"
+        } else {
+            "/abs/agents.crl"
+        };
         let cfg = parse(&format!(
             "{MINIMAL}\nhosts_crl = \"pki/hosts.crl\"\nagents_crl = '{abs}'\nmin_version = \"1.3\"\n[relay]\npairing_acl = \"acl.toml\"\n"
         ))
         .unwrap();
         assert_eq!(cfg.tls.min_version, TlsVersion::V1_3);
-        assert_eq!(cfg.tls.hosts_crl, Some(default_data_dir().join("pki/hosts.crl")));
+        assert_eq!(
+            cfg.tls.hosts_crl,
+            Some(default_data_dir().join("pki/hosts.crl"))
+        );
         assert_eq!(cfg.tls.agents_crl, Some(PathBuf::from(abs)));
-        assert_eq!(cfg.relay.pairing_acl, Some(default_data_dir().join("acl.toml")));
+        assert_eq!(
+            cfg.relay.pairing_acl,
+            Some(default_data_dir().join("acl.toml"))
+        );
         // Serialising and re-parsing yields the same config.
         let text = toml::to_string(&cfg).unwrap();
         let again: Config = toml::from_str(&text).unwrap();
@@ -561,6 +655,9 @@ agents_ca = "pki/agents-ca.crt"
         fs::write(&path, format!("[relay]\ndata_dir = \".\"\n{MINIMAL}")).unwrap();
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.relay.data_dir, dir.path().join("."));
-        assert!(matches!(Config::load(&dir.path().join("missing.toml")), Err(ConfigError::Io { .. })));
+        assert!(matches!(
+            Config::load(&dir.path().join("missing.toml")),
+            Err(ConfigError::Io { .. })
+        ));
     }
 }

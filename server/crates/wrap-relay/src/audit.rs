@@ -310,7 +310,9 @@ pub fn countersigns_for(dir: &Path, host_id: &str) -> Result<Vec<Map<String, Val
 
 /// The last accepted `(seal_seq, cumulative_hash)` per host, rebuilt from the chain at start so
 /// that regression refusal survives a relay restart (14.7).
-pub fn last_countersigns(records: &[Map<String, Value>]) -> std::collections::HashMap<String, (u64, String)> {
+pub fn last_countersigns(
+    records: &[Map<String, Value>],
+) -> std::collections::HashMap<String, (u64, String)> {
     let mut last = std::collections::HashMap::new();
     for r in records {
         if r.get("type").and_then(Value::as_str) != Some("countersign") {
@@ -426,17 +428,23 @@ impl RelayAudit {
             Err(e) => return Err(AuditError::Encode(e.to_string())),
         };
         map.insert("ts".to_owned(), Value::from(ts));
-        map.insert("relay_uri".to_owned(), Value::String(self.relay_uri.clone()));
+        map.insert(
+            "relay_uri".to_owned(),
+            Value::String(self.relay_uri.clone()),
+        );
 
         let mut w = self.writer.lock();
         let mut chain = w.chain.clone();
         let line_map = chain.append(map);
-        let mut line = serde_json::to_vec(&Value::Object(line_map)).map_err(|e| AuditError::Encode(e.to_string()))?;
+        let mut line = serde_json::to_vec(&Value::Object(line_map))
+            .map_err(|e| AuditError::Encode(e.to_string()))?;
         line.push(b'\n');
 
         let day = day_of(ts);
         let line_len = u64::try_from(line.len()).unwrap_or(u64::MAX);
-        let rotate = w.file.is_none() || w.day != day || w.bytes.saturating_add(line_len) > self.rotate_bytes;
+        let rotate = w.file.is_none()
+            || w.day != day
+            || w.bytes.saturating_add(line_len) > self.rotate_bytes;
         if rotate {
             let (next_day, next_index) = if w.file.is_none() && w.day == day {
                 // First write of this run: continue the newest file of today (it may be full).
@@ -512,7 +520,8 @@ mod tests {
     #[test]
     fn records_have_the_14_7_shape() {
         let dir = tempfile::tempdir().unwrap();
-        let (audit, existing) = RelayAudit::open(dir.path(), "wrap://relay/edge-01", 1 << 24).unwrap();
+        let (audit, existing) =
+            RelayAudit::open(dir.path(), "wrap://relay/edge-01", 1 << 24).unwrap();
         assert!(existing.is_empty());
         assert_eq!(audit.append(&register(1)).unwrap(), 1);
         let rec = RelayRecord::Connect {
@@ -549,7 +558,10 @@ mod tests {
             }
         }
         let files = list_files(dir.path()).unwrap();
-        assert!(files.len() >= 2, "size rotation produced several files: {files:?}");
+        assert!(
+            files.len() >= 2,
+            "size rotation produced several files: {files:?}"
+        );
         let (audit, existing) = RelayAudit::open(dir.path(), "wrap://relay/edge-01", 400).unwrap();
         assert_eq!(existing.len(), 5);
         assert_eq!(audit.current_seq(), 5);
@@ -569,8 +581,14 @@ mod tests {
     fn file_names_sort_in_chain_order() {
         assert_eq!(file_name("20261026", 0), "relay-20261026.jsonl");
         assert_eq!(file_name("20261026", 2), "relay-20261026.2.jsonl");
-        assert_eq!(parse_file_name("relay-20261026.jsonl"), Some(("20261026".to_owned(), 0)));
-        assert_eq!(parse_file_name("relay-20261026.12.jsonl"), Some(("20261026".to_owned(), 12)));
+        assert_eq!(
+            parse_file_name("relay-20261026.jsonl"),
+            Some(("20261026".to_owned(), 0))
+        );
+        assert_eq!(
+            parse_file_name("relay-20261026.12.jsonl"),
+            Some(("20261026".to_owned(), 12))
+        );
         assert_eq!(parse_file_name("relay-2026102.jsonl"), None);
         assert_eq!(parse_file_name("wrap-20261026.jsonl"), None);
         assert_eq!(day_of(1_792_944_000_000), "20261025");
@@ -591,7 +609,14 @@ mod tests {
         audit.append(&cs(2, true)).unwrap();
         let last = last_countersigns(&read_all(dir.path()).unwrap());
         assert_eq!(last["wrap://host/build-07"], (4, format!("{:064x}", 4)));
-        assert_eq!(countersigns_for(dir.path(), "wrap://host/build-07").unwrap().len(), 2);
-        assert!(countersigns_for(dir.path(), "wrap://host/other").unwrap().is_empty());
+        assert_eq!(
+            countersigns_for(dir.path(), "wrap://host/build-07")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(countersigns_for(dir.path(), "wrap://host/other")
+            .unwrap()
+            .is_empty());
     }
 }

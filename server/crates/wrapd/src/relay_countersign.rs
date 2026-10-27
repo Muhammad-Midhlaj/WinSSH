@@ -49,7 +49,9 @@ impl EventLogSink for SealTap {
             Some(seal) => {
                 self.tx.send_replace(Some(seal));
             }
-            None => tracing::error!(strings = ?event.strings, "malformed seal event; not countersigned"),
+            None => {
+                tracing::error!(strings = ?event.strings, "malformed seal event; not countersigned")
+            }
         }
     }
 }
@@ -253,7 +255,13 @@ impl Countersigning {
 
 /// The message the relay signs (14.7): `host_id || seq (u64 BE) || cumulative_hash (32 bytes)
 /// || relay_ts (i64 BE) || relay_audit_seq (u64 BE)`.
-pub fn message(host_id: &str, seq: u64, cumulative_hash: &[u8; 32], relay_ts: i64, relay_audit_seq: u64) -> Vec<u8> {
+pub fn message(
+    host_id: &str,
+    seq: u64,
+    cumulative_hash: &[u8; 32],
+    relay_ts: i64,
+    relay_audit_seq: u64,
+) -> Vec<u8> {
     let mut m = Vec::with_capacity(host_id.len() + 8 + 32 + 8 + 8);
     m.extend_from_slice(host_id.as_bytes());
     m.extend_from_slice(&seq.to_be_bytes());
@@ -283,7 +291,8 @@ pub fn verify(
         .map_err(|e| format!("signature is not base64: {e}"))?;
     let msg = message(host_id, req.seq, &hash, res.relay_ts, res.relay_audit_seq);
     let der = rustls_pki_types::CertificateDer::from(relay_leaf);
-    let ee = webpki::EndEntityCert::try_from(&der).map_err(|e| format!("relay certificate: {e}"))?;
+    let ee =
+        webpki::EndEntityCert::try_from(&der).map_err(|e| format!("relay certificate: {e}"))?;
     ee.verify_signature(webpki::aws_lc_rs::ECDSA_P256_SHA256, &msg, &sig)
         .map_err(|e| format!("signature: {e}"))
 }
@@ -328,7 +337,10 @@ mod tests {
         assert!(cs.next_request(RequestId::new_now()).is_none());
         // The connection drops before the answer: the seal goes again after re-registering.
         cs.on_registered();
-        assert_eq!(cs.next_request(RequestId::new_now()).map(|r| r.seq), Some(9));
+        assert_eq!(
+            cs.next_request(RequestId::new_now()).map(|r| r.seq),
+            Some(9)
+        );
     }
 
     #[test]

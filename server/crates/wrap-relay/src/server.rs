@@ -80,11 +80,15 @@ pub struct RelayState {
 
 impl RelayState {
     /// Loads everything named by the configuration. Any failure is a startup error.
-    pub fn open(config: Config, shutdown: CancellationToken) -> Result<Arc<RelayState>, StartError> {
+    pub fn open(
+        config: Config,
+        shutdown: CancellationToken,
+    ) -> Result<Arc<RelayState>, StartError> {
         let tls = RelayTls::load(&config.tls)?;
         let acl = AclState::open(config.relay.pairing_acl.as_deref())?;
         let relay_uri = tls.identity().uri.to_string();
-        let (audit, records) = RelayAudit::open(&config.audit_dir(), &relay_uri, config.audit.rotate_bytes)?;
+        let (audit, records) =
+            RelayAudit::open(&config.audit_dir(), &relay_uri, config.audit.rotate_bytes)?;
         let last = audit::last_countersigns(&records);
         let signer = Countersigner::new(&tls.private_key(), tls.identity().fp.clone(), last)?;
         let registry = Registry::new(PairingLimits::from(&config));
@@ -147,13 +151,18 @@ pub async fn start(config: Config) -> Result<RelayHandle, StartError> {
 
 /// Starts a relay: loads the state, binds `relay.bind` and spawns the accept and maintenance
 /// tasks. `shutdown` stops it.
-pub async fn start_with(config: Config, shutdown: CancellationToken) -> Result<RelayHandle, StartError> {
+pub async fn start_with(
+    config: Config,
+    shutdown: CancellationToken,
+) -> Result<RelayHandle, StartError> {
     let bind = config.relay.bind;
     let state = RelayState::open(config, shutdown)?;
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|source| StartError::Bind { addr: bind, source })?;
-    let local_addr = listener.local_addr().map_err(|source| StartError::Bind { addr: bind, source })?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|source| StartError::Bind { addr: bind, source })?;
     tracing::info!(addr = %local_addr, "relay listening");
     let accept = tokio::spawn(accept_loop(Arc::clone(&state), listener));
     let maintenance = tokio::spawn(maintenance_loop(Arc::clone(&state)));
@@ -201,23 +210,29 @@ async fn accept_loop(state: Arc<RelayState>, listener: TcpListener) {
     // shutting_down` (control.rs); splices observe it and close with `relay_stop`.
 }
 
-async fn handle_conn(state: Arc<RelayState>, tcp: TcpStream, addr: SocketAddr, _permit: OwnedSemaphorePermit) {
+async fn handle_conn(
+    state: Arc<RelayState>,
+    tcp: TcpStream,
+    addr: SocketAddr,
+    _permit: OwnedSemaphorePermit,
+) {
     let peer = PeerAddr::from(addr);
     if let Err(e) = tcp.set_nodelay(true) {
         tracing::debug!(error = %e, "set_nodelay failed");
     }
     let acceptor = state.tls.acceptor();
-    let mut stream = match tokio::time::timeout(state.tls.handshake_timeout(), acceptor.accept(tcp)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            tracing::info!(peer = %peer, error = %e, "outer handshake rejected");
-            return;
-        }
-        Err(_) => {
-            tracing::info!(peer = %peer, "outer handshake timed out");
-            return;
-        }
-    };
+    let mut stream =
+        match tokio::time::timeout(state.tls.handshake_timeout(), acceptor.accept(tcp)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                tracing::info!(peer = %peer, error = %e, "outer handshake rejected");
+                return;
+            }
+            Err(_) => {
+                tracing::info!(peer = %peer, "outer handshake timed out");
+                return;
+            }
+        };
     let id = match state.tls.peer_identity(stream.get_ref().1) {
         Ok(id) => id,
         Err(e) => {
@@ -226,7 +241,9 @@ async fn handle_conn(state: Arc<RelayState>, tcp: TcpStream, addr: SocketAddr, _
         }
     };
     let first_frame = Duration::from_millis(state.config.limits.first_frame_ms);
-    let first = match tokio::time::timeout(first_frame, read_frame(&mut stream, &Caps::default())).await {
+    let first = match tokio::time::timeout(first_frame, read_frame(&mut stream, &Caps::default()))
+        .await
+    {
         Ok(Ok(f)) => f,
         Ok(Err(e)) => {
             tracing::info!(peer = %peer, principal = %id.uri, error = %e, "bad first frame");

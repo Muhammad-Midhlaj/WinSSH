@@ -16,27 +16,27 @@ use windows::core::{PCWSTR, PSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, LUID, NTSTATUS};
 use windows::Win32::Security::Authentication::Identity::{
     LsaDeregisterLogonProcess, LsaFreeReturnBuffer, LsaLogonUser, LsaLookupAuthenticationPackage,
-    LsaNtStatusToWinError, LsaRegisterLogonProcess, LSA_STRING, LSA_UNICODE_STRING,
-    MSV1_0_S4U_LOGON, MsV1_0S4ULogon, SECURITY_LOGON_TYPE,
-};
-use windows::Win32::Security::{
-    AllocateLocallyUniqueId, CheckTokenMembership, CreateRestrictedToken, DISABLE_MAX_PRIVILEGE,
-    DuplicateTokenEx, GetTokenInformation, LUA_TOKEN, LogonUserW, LOGON32_LOGON_BATCH,
-    LOGON32_PROVIDER_DEFAULT, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_GROUPS,
-    TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_SOURCE,
-    TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenElevationType, TokenElevationTypeFull,
-    TokenElevationTypeLimited, TokenGroups, TokenImpersonation, TokenIntegrityLevel,
-    TokenLinkedToken, TokenPrimary, TokenUser, QUOTA_LIMITS,
+    LsaNtStatusToWinError, LsaRegisterLogonProcess, MsV1_0S4ULogon, LSA_STRING, LSA_UNICODE_STRING,
+    MSV1_0_S4U_LOGON, SECURITY_LOGON_TYPE,
 };
 use windows::Win32::Security::ACL;
+use windows::Win32::Security::{
+    AllocateLocallyUniqueId, CheckTokenMembership, CreateRestrictedToken, DuplicateTokenEx,
+    GetTokenInformation, LogonUserW, SecurityImpersonation, SetTokenInformation, TokenDefaultDacl,
+    TokenElevation, TokenElevationType, TokenElevationTypeFull, TokenElevationTypeLimited,
+    TokenGroups, TokenImpersonation, TokenIntegrityLevel, TokenLinkedToken, TokenPrimary,
+    TokenUser, DISABLE_MAX_PRIVILEGE, LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, LUA_TOKEN,
+    QUOTA_LIMITS, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+    TOKEN_ELEVATION_TYPE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_SOURCE, TOKEN_USER,
+};
 use windows::Win32::System::SystemInformation::{ComputerNameNetBIOS, GetComputerNameExW};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::handle::{HandleExt, OwnedHandle, from_win32};
-use super::sid::{self, Sid};
 use super::acl;
+use super::handle::{from_win32, HandleExt, OwnedHandle};
+use super::sid::{self, Sid};
 
 /// `SE_GROUP_LOGON_ID`: the token group attribute that marks the logon SID. Not exported by the
 /// `windows` crate, so defined here (PROTOCOL.md 16.3).
@@ -451,7 +451,10 @@ impl Token {
                 }
             }
         }
-        Err(io::Error::new(io::ErrorKind::NotFound, "token has no logon SID"))
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "token has no logon SID",
+        ))
     }
 
     /// Whether `sid` is an enabled member of this token (`CheckTokenMembership`).
@@ -751,7 +754,10 @@ impl S4uBuffer {
             };
             (base as *mut MSV1_0_S4U_LOGON).write(s4u);
         }
-        S4uBuffer { backing, len: total }
+        S4uBuffer {
+            backing,
+            len: total,
+        }
     }
 
     fn as_ptr(&self) -> *const c_void {

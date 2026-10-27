@@ -21,7 +21,10 @@ use arc_swap::ArcSwap;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig, SignatureScheme};
+use rustls::{
+    CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
+    SignatureScheme,
+};
 use rustls_pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, UnixTime};
 use tokio_rustls::TlsAcceptor;
 use wrap_proto::envelope::{ErrorCode, ErrorObject};
@@ -146,7 +149,9 @@ pub fn wrap_san_uris(cert: &X509Certificate<'_>) -> Result<Vec<String>, String> 
                 .general_names
                 .iter()
                 .filter_map(|g| match g {
-                    GeneralName::URI(u) if u.starts_with(wrap_proto::uri::SCHEME) => Some((*u).to_owned()),
+                    GeneralName::URI(u) if u.starts_with(wrap_proto::uri::SCHEME) => {
+                        Some((*u).to_owned())
+                    }
                     _ => None,
                 })
                 .collect()
@@ -158,7 +163,9 @@ pub fn wrap_san_uris(cert: &X509Certificate<'_>) -> Result<Vec<String>, String> 
 pub fn single_wrap_uri(cert: &X509Certificate<'_>) -> Result<WrapUri, String> {
     let uris = wrap_san_uris(cert)?;
     match uris.as_slice() {
-        [one] => one.parse::<WrapUri>().map_err(|e| format!("SAN URI {one:?}: {e}")),
+        [one] => one
+            .parse::<WrapUri>()
+            .map_err(|e| format!("SAN URI {one:?}: {e}")),
         [] => Err("no wrap:// URI SAN".to_owned()),
         many => Err(format!("{} wrap:// URI SANs", many.len())),
     }
@@ -293,7 +300,9 @@ impl RelayClientVerifier {
     fn stale(class: &ClassVerifier, now: UnixTime) -> bool {
         match class.crl_next_update_ms {
             Some(next) => {
-                let now_ms = i64::try_from(now.as_secs()).unwrap_or(i64::MAX).saturating_mul(1000);
+                let now_ms = i64::try_from(now.as_secs())
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(1000);
                 let staleness = i64::try_from(limits::CRL_MAX_STALENESS_MS).unwrap_or(i64::MAX);
                 now_ms > next.saturating_add(staleness)
             }
@@ -317,10 +326,14 @@ impl ClientCertVerifier for RelayClientVerifier {
         for class in self.classify(end_entity) {
             if Self::stale(class, now) {
                 tracing::warn!(class = %class.class, "CRL stale: refusing handshake (5.7 crl_stale)");
-                last_err = rustls::Error::InvalidCertificate(CertificateError::ExpiredRevocationList);
+                last_err =
+                    rustls::Error::InvalidCertificate(CertificateError::ExpiredRevocationList);
                 continue;
             }
-            match class.verifier.verify_client_cert(end_entity, intermediates, now) {
+            match class
+                .verifier
+                .verify_client_cert(end_entity, intermediates, now)
+            {
                 Ok(v) => return Ok(v),
                 Err(e) => last_err = e,
             }
@@ -400,7 +413,8 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 /// The protocol versions for a `min_version` (5.11).
 pub fn protocol_versions(min: TlsVersion) -> &'static [&'static rustls::SupportedProtocolVersion] {
-    static TLS12_UP: [&rustls::SupportedProtocolVersion; 2] = [&rustls::version::TLS13, &rustls::version::TLS12];
+    static TLS12_UP: [&rustls::SupportedProtocolVersion; 2] =
+        [&rustls::version::TLS13, &rustls::version::TLS12];
     static TLS13_ONLY: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
     match min {
         TlsVersion::V1_2 => &TLS12_UP,
@@ -417,13 +431,16 @@ impl RelayTls {
         let hosts_ca = read_certs(&cfg.hosts_ca)?.swap_remove(0);
         let agents_ca = read_certs(&cfg.agents_ca)?.swap_remove(0);
 
-        let (_, leaf) = X509Certificate::from_der(chain[0].as_ref()).map_err(|e| TlsError::Parse {
-            path: cfg.cert.clone(),
-            reason: format!("not an X.509 certificate: {e}"),
-        })?;
+        let (_, leaf) =
+            X509Certificate::from_der(chain[0].as_ref()).map_err(|e| TlsError::Parse {
+                path: cfg.cert.clone(),
+                reason: format!("not an X.509 certificate: {e}"),
+            })?;
         let uri = single_wrap_uri(&leaf).map_err(TlsError::Identity)?;
         if uri.class != Class::Relay {
-            return Err(TlsError::Identity(format!("SAN URI {uri} is not a wrap://relay/ URI (5.2)")));
+            return Err(TlsError::Identity(format!(
+                "SAN URI {uri} is not a wrap://relay/ URI (5.2)"
+            )));
         }
         let identity = RelayIdentity {
             uri,
@@ -432,10 +449,12 @@ impl RelayTls {
         };
 
         let tls = RelayTls {
-            config: ArcSwap::from_pointee(ServerConfig::builder_with_provider(provider())
-                .with_protocol_versions(protocol_versions(cfg.min_version))?
-                .with_no_client_auth()
-                .with_single_cert(chain.clone(), key.clone_key())?),
+            config: ArcSwap::from_pointee(
+                ServerConfig::builder_with_provider(provider())
+                    .with_protocol_versions(protocol_versions(cfg.min_version))?
+                    .with_no_client_auth()
+                    .with_single_cert(chain.clone(), key.clone_key())?,
+            ),
             identity,
             chain,
             key,
@@ -465,17 +484,19 @@ impl RelayTls {
                 Some(path) => Some(load_crl(path, ca, now_ms)?),
                 None => None,
             };
-            let mut builder = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider());
+            let mut builder =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider());
             if let Some(crl) = &crl {
                 // Default UnknownStatusPolicy::Deny and RevocationCheckDepth::Chain are kept (5.5).
                 builder = builder.with_crls([crl.der.clone()]);
                 report.loaded.push((class, crl.revoked, crl.next_update_ms));
             }
             let verifier = builder.build()?;
-            let (_, parsed) = X509Certificate::from_der(ca.as_ref()).map_err(|e| TlsError::Parse {
-                path: PathBuf::from(format!("{class} CA")),
-                reason: format!("not an X.509 certificate: {e}"),
-            })?;
+            let (_, parsed) =
+                X509Certificate::from_der(ca.as_ref()).map_err(|e| TlsError::Parse {
+                    path: PathBuf::from(format!("{class} CA")),
+                    reason: format!("not an X.509 certificate: {e}"),
+                })?;
             classes.push(ClassVerifier {
                 class,
                 subject_raw: parsed.subject().as_raw().to_vec(),
@@ -554,13 +575,18 @@ impl RelayTls {
         leaf: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
     ) -> Result<PeerIdentity, ErrorObject> {
-        let class = self
-            .class_of(leaf, intermediates)
-            .ok_or_else(|| ErrorObject::new(ErrorCode::AuthFailed, "leaf chains to neither Hosts-CA nor Agents-CA"))?;
-        let (_, parsed) = X509Certificate::from_der(leaf.as_ref())
-            .map_err(|e| ErrorObject::new(ErrorCode::AuthFailed, format!("leaf does not parse: {e}")))?;
-        let uri = single_wrap_uri(&parsed)
-            .map_err(|reason| ErrorObject::new(ErrorCode::AuthFailed, format!("no_san: {reason}")))?;
+        let class = self.class_of(leaf, intermediates).ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::AuthFailed,
+                "leaf chains to neither Hosts-CA nor Agents-CA",
+            )
+        })?;
+        let (_, parsed) = X509Certificate::from_der(leaf.as_ref()).map_err(|e| {
+            ErrorObject::new(ErrorCode::AuthFailed, format!("leaf does not parse: {e}"))
+        })?;
+        let uri = single_wrap_uri(&parsed).map_err(|reason| {
+            ErrorObject::new(ErrorCode::AuthFailed, format!("no_san: {reason}"))
+        })?;
         if uri.class != class {
             return Err(ErrorObject::new(
                 ErrorCode::AuthFailed,
@@ -577,10 +603,17 @@ impl RelayTls {
 
     /// The class of the intermediate `leaf` chains to, decided by building the path to each
     /// intermediate alone with webpki (never by the subject or the SAN: 5.1).
-    pub fn class_of(&self, leaf: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>]) -> Option<Class> {
+    pub fn class_of(
+        &self,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+    ) -> Option<Class> {
         let ee = webpki::EndEntityCert::try_from(leaf).ok()?;
         let now = UnixTime::now();
-        for (class, ca) in [(Class::Host, &self.hosts_ca), (Class::Agent, &self.agents_ca)] {
+        for (class, ca) in [
+            (Class::Host, &self.hosts_ca),
+            (Class::Agent, &self.agents_ca),
+        ] {
             let Ok(anchor) = webpki::anchor_from_trusted_cert(ca) else {
                 continue;
             };
@@ -632,7 +665,10 @@ mod tests {
         let tls = RelayTls::load(&section()).unwrap();
         assert_eq!(tls.identity().uri.to_string(), "wrap://relay/edge-01");
         assert_eq!(tls.identity().fp.len(), 64);
-        assert_eq!(tls.handshake_timeout(), Duration::from_millis(limits::TLS_HANDSHAKE_TIMEOUT_MS));
+        assert_eq!(
+            tls.handshake_timeout(),
+            Duration::from_millis(limits::TLS_HANDSHAKE_TIMEOUT_MS)
+        );
         assert!(!tls.has_crls());
     }
 
@@ -645,12 +681,21 @@ mod tests {
         assert!(matches!(err, TlsError::Identity(_)), "{err}");
         s.cert = fixture("hosts-ca.crt");
         s.key = fixture("hosts-ca.key");
-        assert!(matches!(RelayTls::load(&s).unwrap_err(), TlsError::Identity(_)), "no SAN at all");
+        assert!(
+            matches!(RelayTls::load(&s).unwrap_err(), TlsError::Identity(_)),
+            "no SAN at all"
+        );
         s.cert = fixture("edge-01.crt");
         s.key = fixture("build-07.key");
-        assert!(matches!(RelayTls::load(&s).unwrap_err(), TlsError::Rustls(_)), "key/cert mismatch");
+        assert!(
+            matches!(RelayTls::load(&s).unwrap_err(), TlsError::Rustls(_)),
+            "key/cert mismatch"
+        );
         s.key = fixture("nope.key");
-        assert!(matches!(RelayTls::load(&s).unwrap_err(), TlsError::Io { .. }));
+        assert!(matches!(
+            RelayTls::load(&s).unwrap_err(),
+            TlsError::Io { .. }
+        ));
     }
 
     #[test]
@@ -677,7 +722,10 @@ mod tests {
         assert_eq!(err.code, ErrorCode::AuthFailed);
         // A CA certificate has no SAN.
         let ca = read_certs(&fixture("hosts-ca.crt")).unwrap();
-        assert_eq!(tls.identity_of(&ca[0], &[]).unwrap_err().code, ErrorCode::AuthFailed);
+        assert_eq!(
+            tls.identity_of(&ca[0], &[]).unwrap_err().code,
+            ErrorCode::AuthFailed
+        );
     }
 
     #[test]
@@ -686,9 +734,15 @@ mod tests {
         let mut s = section();
         // A CRL "for agents" that is actually missing is a startup error (fail closed, 5.7).
         s.agents_crl = Some(dir.path().join("agents.crl"));
-        assert!(matches!(RelayTls::load(&s).unwrap_err(), TlsError::Io { .. }));
+        assert!(matches!(
+            RelayTls::load(&s).unwrap_err(),
+            TlsError::Io { .. }
+        ));
         fs::write(dir.path().join("agents.crl"), "not a crl").unwrap();
-        assert!(matches!(RelayTls::load(&s).unwrap_err(), TlsError::Crl { .. }));
+        assert!(matches!(
+            RelayTls::load(&s).unwrap_err(),
+            TlsError::Crl { .. }
+        ));
     }
 
     #[test]

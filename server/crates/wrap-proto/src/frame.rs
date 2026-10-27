@@ -390,14 +390,10 @@ pub fn encode_frame(env: &Envelope, payload: &[u8], caps: &Caps) -> Result<Vec<u
         )));
     }
     if env.seq == 0 {
-        return Err(FrameError::Json(
-            "seq must be at least 1 (6.4)".to_owned(),
-        ));
+        return Err(FrameError::Json("seq must be at least 1 (6.4)".to_owned()));
     }
     if env.evt == Some(Evt::Unknown) {
-        return Err(FrameError::Json(
-            "an unknown evt is never sent".to_owned(),
-        ));
+        return Err(FrameError::Json("an unknown evt is never sent".to_owned()));
     }
     if let Some(field) = env.missing_field() {
         return Err(FrameError::MissingField(field));
@@ -962,7 +958,8 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_evt_is_not_a_framing_error() {
-        let future = ENVELOPE_6_8.replace("\"kind\":\"req\"", "\"kind\":\"evt\",\"evt\":\"progress\"");
+        let future =
+            ENVELOPE_6_8.replace("\"kind\":\"req\"", "\"kind\":\"evt\",\"evt\":\"progress\"");
         let frame = read(&frame_bytes(&future, b""))
             .await
             .expect("7.5 rule 6 / 19: an unknown evt is ignored, not a framing error");
@@ -1082,10 +1079,22 @@ mod tests {
     #[tokio::test]
     async fn mistyped_common_fields_are_framing_errors() {
         for (what, mutated) in [
-            ("seq string", ENVELOPE_6_8.replace("\"seq\":7", "\"seq\":\"7\"")),
-            ("seq negative", ENVELOPE_6_8.replace("\"seq\":7", "\"seq\":-7")),
-            ("pay negative", ENVELOPE_6_8.replace("\"pay\":0", "\"pay\":-1")),
-            ("pay string", ENVELOPE_6_8.replace("\"pay\":0", "\"pay\":\"0\"")),
+            (
+                "seq string",
+                ENVELOPE_6_8.replace("\"seq\":7", "\"seq\":\"7\""),
+            ),
+            (
+                "seq negative",
+                ENVELOPE_6_8.replace("\"seq\":7", "\"seq\":-7"),
+            ),
+            (
+                "pay negative",
+                ENVELOPE_6_8.replace("\"pay\":0", "\"pay\":-1"),
+            ),
+            (
+                "pay string",
+                ENVELOPE_6_8.replace("\"pay\":0", "\"pay\":\"0\""),
+            ),
             ("v string", ENVELOPE_6_8.replace("\"v\":1", "\"v\":\"1\"")),
             (
                 "op number",
@@ -1104,7 +1113,10 @@ mod tests {
             ),
         ] {
             assert!(
-                matches!(read(&frame_bytes(&mutated, b"")).await, Err(FrameError::Json(_))),
+                matches!(
+                    read(&frame_bytes(&mutated, b"")).await,
+                    Err(FrameError::Json(_))
+                ),
                 "{what}"
             );
         }
@@ -1125,8 +1137,10 @@ mod tests {
         ));
         // Inside `body` a duplicate is a body matter (6.5: malformed bodies are not framing
         // errors); the frame layer keeps the last value.
-        let dup_body =
-            ENVELOPE_6_8.replace("\"body\":{}", "\"body\":{\"program\":\"a\",\"program\":\"b\"}");
+        let dup_body = ENVELOPE_6_8.replace(
+            "\"body\":{}",
+            "\"body\":{\"program\":\"a\",\"program\":\"b\"}",
+        );
         let frame = read(&frame_bytes(&dup_body, b"")).await.unwrap();
         assert_eq!(frame.envelope.body, json!({"program": "b"}));
     }
@@ -1139,8 +1153,13 @@ mod tests {
             read_frame_detailed(&mut cursor, &Caps::default()).await
         };
         // pay ≠ pay_len after a fully decoded envelope.
-        let f = detailed(frame_bytes(&env_with_pay(3), b"")).await.unwrap_err();
-        assert!(matches!(f.error, FrameError::PayMismatch { pay: 3, pay_len: 0 }));
+        let f = detailed(frame_bytes(&env_with_pay(3), b""))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            f.error,
+            FrameError::PayMismatch { pay: 3, pay_len: 0 }
+        ));
         assert_eq!(f.id, Some(id));
         // Missing common field.
         let f = detailed(frame_bytes(&ENVELOPE_6_8.replace("\"seq\":7,", ""), b""))
@@ -1157,15 +1176,21 @@ mod tests {
         assert!(matches!(f.error, FrameError::Depth));
         assert_eq!(f.id, Some(id));
         // Mistyped field.
-        let f = detailed(frame_bytes(&ENVELOPE_6_8.replace("\"seq\":7", "\"seq\":\"7\""), b""))
-            .await
-            .unwrap_err();
+        let f = detailed(frame_bytes(
+            &ENVELOPE_6_8.replace("\"seq\":7", "\"seq\":\"7\""),
+            b"",
+        ))
+        .await
+        .unwrap_err();
         assert!(matches!(f.error, FrameError::Json(_)));
         assert_eq!(f.id, Some(id));
         // No usable id: a malformed id, unparseable JSON, a bad header.
-        let f = detailed(frame_bytes(&ENVELOPE_6_8.replace("01a173ca9ffc0f0e0d0c0b0a09080706", "XYZ"), b""))
-            .await
-            .unwrap_err();
+        let f = detailed(frame_bytes(
+            &ENVELOPE_6_8.replace("01a173ca9ffc0f0e0d0c0b0a09080706", "XYZ"),
+            b"",
+        ))
+        .await
+        .unwrap_err();
         assert!(f.id.is_none());
         let f = detailed(frame_bytes("{\"id\":", b"")).await.unwrap_err();
         assert!(matches!(f.error, FrameError::Json(_)));

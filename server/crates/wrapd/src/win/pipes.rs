@@ -229,7 +229,11 @@ mod tests {
         let n = reader.read_blocking(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"hello");
         p.stdin_w.close();
-        assert_eq!(reader.read_blocking(&mut buf).unwrap(), 0, "EOF after the writer closes");
+        assert_eq!(
+            reader.read_blocking(&mut buf).unwrap(),
+            0,
+            "EOF after the writer closes"
+        );
     }
 
     #[cfg(windows)]

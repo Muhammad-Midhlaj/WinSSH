@@ -25,8 +25,8 @@ use wrap_proto::frame::{read_frame, Caps, Frame, SeqTracker};
 use wrap_proto::ids::RequestId;
 use wrap_proto::limits;
 use wrap_proto::messages::{
-    GoodbyeEvt, GoodbyeReason, GoodbyeRes, HeartbeatRes, RelayConnectReq, RelayConnectRes, RelayOpenReq,
-    RelayRegisterReq, RelayRegisterRes, RelaySealReq,
+    GoodbyeEvt, GoodbyeReason, GoodbyeRes, HeartbeatRes, RelayConnectReq, RelayConnectRes,
+    RelayOpenReq, RelayRegisterReq, RelayRegisterRes, RelaySealReq,
 };
 use wrap_proto::uri::{Class, WrapUri};
 
@@ -58,7 +58,16 @@ pub mod ops {
 
 /// The relay's `goodbye` event (14.3): no `id`, no `sid`, `grace_ms` 0.
 pub fn goodbye_event(reason: GoodbyeReason) -> Envelope {
-    Envelope::evt(ops::GOODBYE, None, None, Evt::Goodbye, wire::body(&GoodbyeEvt { reason, grace_ms: 0 }))
+    Envelope::evt(
+        ops::GOODBYE,
+        None,
+        None,
+        Evt::Goodbye,
+        wire::body(&GoodbyeEvt {
+            reason,
+            grace_ms: 0,
+        }),
+    )
 }
 
 fn ms_i64(d: Duration) -> i64 {
@@ -97,7 +106,13 @@ struct ControlConn {
 }
 
 /// Serves a control connection whose first frame is `first` (already read, `seq` 1).
-pub async fn serve_control(state: Arc<RelayState>, stream: DataStream, id: PeerIdentity, peer: PeerAddr, first: Frame) {
+pub async fn serve_control(
+    state: Arc<RelayState>,
+    stream: DataStream,
+    id: PeerIdentity,
+    peer: PeerAddr,
+    first: Frame,
+) {
     let conn_id = format!("rc-{}", wrap_proto::random_hex(4));
     let (reader, writer) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel(OUTBOX_DEPTH);
@@ -118,8 +133,12 @@ pub async fn serve_control(state: Arc<RelayState>, stream: DataStream, id: PeerI
     };
     let exit = conn.run(first).await;
     match &exit {
-        Exit::Frame(e) => tracing::info!(conn_id = %conn_id, error = %e, "control connection closed on a framing error (6.5)"),
-        Exit::Expired => tracing::info!(conn_id = %conn_id, "control connection dropped: no frame within its lifetime (14.5)"),
+        Exit::Frame(e) => {
+            tracing::info!(conn_id = %conn_id, error = %e, "control connection closed on a framing error (6.5)")
+        }
+        Exit::Expired => {
+            tracing::info!(conn_id = %conn_id, "control connection dropped: no frame within its lifetime (14.5)")
+        }
         other => tracing::debug!(conn_id = %conn_id, exit = ?other, "control connection ending"),
     }
     if matches!(exit, Exit::Shutdown) {
@@ -140,7 +159,11 @@ pub async fn serve_control(state: Arc<RelayState>, stream: DataStream, id: PeerI
 
 /// Numbers and writes every queued frame (6.4); on close, flushes what is queued (a `goodbye`
 /// event in particular) and shuts the stream down with `close_notify`.
-async fn writer_loop(mut w: WriteHalf<DataStream>, mut rx: mpsc::Receiver<Envelope>, close: CancellationToken) {
+async fn writer_loop(
+    mut w: WriteHalf<DataStream>,
+    mut rx: mpsc::Receiver<Envelope>,
+    close: CancellationToken,
+) {
     let mut seq = SeqTracker::new();
     loop {
         tokio::select! {
@@ -250,7 +273,12 @@ impl ControlConn {
                 ops::SEAL => self.seal(&env).await,
                 ops::HEARTBEAT => self.heartbeat(&env).await,
                 ops::GOODBYE => {
-                    self.reply(wire::ok(wire::req_id(&env), ops::GOODBYE, wire::body(&GoodbyeRes {}))).await;
+                    self.reply(wire::ok(
+                        wire::req_id(&env),
+                        ops::GOODBYE,
+                        wire::body(&GoodbyeRes {}),
+                    ))
+                    .await;
                     Flow::Close
                 }
                 splice::OP_RELAY_DATA => {
@@ -261,7 +289,10 @@ impl ControlConn {
                     self.fail(&env, e, true).await
                 }
                 other => {
-                    let e = ErrorObject::new(ErrorCode::BadRequest, format!("unknown relay op {other:?}"));
+                    let e = ErrorObject::new(
+                        ErrorCode::BadRequest,
+                        format!("unknown relay op {other:?}"),
+                    );
                     self.fail(&env, e, false).await
                 }
             },
@@ -280,11 +311,18 @@ impl ControlConn {
             );
             return self.fail(env, e, true).await;
         }
-        let ttl_ms = body.ttl_ms.clamp(limits::RELAY_TTL_MIN_MS, limits::RELAY_TTL_MAX_MS);
-        let superseded = match self.state.registry.register(&body.host_id, &self.id.fp, self.ctl.clone()) {
-            Ok(s) => s,
-            Err(e) => return self.fail(env, e, false).await,
-        };
+        let ttl_ms = body
+            .ttl_ms
+            .clamp(limits::RELAY_TTL_MIN_MS, limits::RELAY_TTL_MAX_MS);
+        let superseded =
+            match self
+                .state
+                .registry
+                .register(&body.host_id, &self.id.fp, self.ctl.clone())
+            {
+                Ok(s) => s,
+                Err(e) => return self.fail(env, e, false).await,
+            };
         if let Some(old) = &superseded {
             tracing::warn!(
                 host = %body.host_id,
@@ -309,9 +347,15 @@ impl ControlConn {
         };
         if let Err(e) = self.state.audit.append_async(record).await {
             tracing::error!(error = %e, "audit write failed; registration refused");
-            self.state.registry.deregister(&body.host_id, &self.ctl.conn_id);
+            self.state
+                .registry
+                .deregister(&body.host_id, &self.ctl.conn_id);
             return self
-                .fail(env, ErrorObject::new(ErrorCode::Internal, "relay audit write failed"), true)
+                .fail(
+                    env,
+                    ErrorObject::new(ErrorCode::Internal, "relay audit write failed"),
+                    true,
+                )
                 .await;
         }
         self.registered = Some(Registered {
@@ -323,11 +367,17 @@ impl ControlConn {
             relay_id: format!("rl-{}", wrap_proto::random_hex(4)),
             expires_ms: wrap_proto::now_ms().saturating_add(ms_i64(self.lifetime())),
         };
-        self.reply(wire::ok(wire::req_id(env), ops::REGISTER, wire::body(&res))).await;
+        self.reply(wire::ok(wire::req_id(env), ops::REGISTER, wire::body(&res)))
+            .await;
         Flow::Continue
     }
 
-    async fn audit_connect(&self, host_id: &WrapUri, pairing_id: Option<String>, result: ConnectResult) -> bool {
+    async fn audit_connect(
+        &self,
+        host_id: &WrapUri,
+        pairing_id: Option<String>,
+        result: ConnectResult,
+    ) -> bool {
         let record = RelayRecord::Connect {
             agent_uri: self.id.uri.to_string(),
             agent_fp: self.id.fp.clone(),
@@ -358,10 +408,14 @@ impl ControlConn {
             return self.fail(env, e, true).await;
         }
         let state = Arc::clone(&self.state);
-        let minted = match state.registry.begin_connect(&self.id.uri, &body.host_id, &state.acl) {
+        let minted = match state
+            .registry
+            .begin_connect(&self.id.uri, &body.host_id, &state.acl)
+        {
             Ok(m) => m,
             Err(refusal) => {
-                self.audit_connect(&body.host_id, None, refusal.result).await;
+                self.audit_connect(&body.host_id, None, refusal.result)
+                    .await;
                 return self.fail(env, refusal.error, false).await;
             }
         };
@@ -382,7 +436,9 @@ impl ControlConn {
                 ErrorCode::NotFound,
                 format!(
                     "host refused relay_open: {}",
-                    res.err.map(|e| e.code.as_str().to_owned()).unwrap_or_else(|| "no error object".to_owned())
+                    res.err
+                        .map(|e| e.code.as_str().to_owned())
+                        .unwrap_or_else(|| "no error object".to_owned())
                 ),
             )),
             Err(e) => Some(e),
@@ -390,19 +446,32 @@ impl ControlConn {
         if let Some(e) = refused {
             for mut p in state.registry.abandon(&minted.pairing_id) {
                 let gone = ErrorObject::new(ErrorCode::NotFound, "pairing abandoned");
-                wire::answer_and_close(&mut p.stream, wire::err(p.req_id, splice::OP_RELAY_DATA, gone)).await;
+                wire::answer_and_close(
+                    &mut p.stream,
+                    wire::err(p.req_id, splice::OP_RELAY_DATA, gone),
+                )
+                .await;
             }
-            self.audit_connect(&body.host_id, None, ConnectResult::NotFound).await;
+            self.audit_connect(&body.host_id, None, ConnectResult::NotFound)
+                .await;
             return self.fail(env, e, false).await;
         }
         splice::spawn_expiry(Arc::clone(&state), minted.pairing_id.clone(), deadline);
         if !self
-            .audit_connect(&body.host_id, Some(minted.pairing_id.clone()), ConnectResult::Pending)
+            .audit_connect(
+                &body.host_id,
+                Some(minted.pairing_id.clone()),
+                ConnectResult::Pending,
+            )
             .await
         {
             state.registry.abandon(&minted.pairing_id);
             return self
-                .fail(env, ErrorObject::new(ErrorCode::Internal, "relay audit write failed"), false)
+                .fail(
+                    env,
+                    ErrorObject::new(ErrorCode::Internal, "relay audit write failed"),
+                    false,
+                )
                 .await;
         }
         tracing::info!(
@@ -415,26 +484,39 @@ impl ControlConn {
             pairing_id: minted.pairing_id,
             expires_ms: minted.expires_ms,
         };
-        self.reply(wire::ok(wire::req_id(env), ops::CONNECT, wire::body(&res))).await;
+        self.reply(wire::ok(wire::req_id(env), ops::CONNECT, wire::body(&res)))
+            .await;
         Flow::Continue
     }
 
     async fn seal(&mut self, env: &Envelope) -> Flow {
         if self.id.class != Class::Host {
-            let e = ErrorObject::new(ErrorCode::AuthFailed, "relay_seal is accepted from hosts only (14.3)");
+            let e = ErrorObject::new(
+                ErrorCode::AuthFailed,
+                "relay_seal is accepted from hosts only (14.3)",
+            );
             return self.fail(env, e, true).await;
         }
         let Some(host_id) = self.registered.as_ref().map(|r| r.host_id.clone()) else {
-            let e = ErrorObject::new(ErrorCode::BadRequest, "relay_seal requires a registration on this connection");
+            let e = ErrorObject::new(
+                ErrorCode::BadRequest,
+                "relay_seal requires a registration on this connection",
+            );
             return self.fail(env, e, false).await;
         };
         let body: RelaySealReq = match env.body_as() {
             Ok(b) => b,
             Err(e) => return self.fail(env, e, false).await,
         };
-        match self.state.signer.seal_async(&self.state.audit, host_id, body).await {
+        match self
+            .state
+            .signer
+            .seal_async(&self.state.audit, host_id, body)
+            .await
+        {
             Ok(res) => {
-                self.reply(wire::ok(wire::req_id(env), ops::SEAL, wire::body(&res))).await;
+                self.reply(wire::ok(wire::req_id(env), ops::SEAL, wire::body(&res)))
+                    .await;
                 Flow::Continue
             }
             Err(e) => self.fail(env, e, false).await,
@@ -452,7 +534,12 @@ impl ControlConn {
                 .as_ref()
                 .map(|_| ms_i64(self.deadline().saturating_duration_since(now))),
         };
-        self.reply(wire::ok(wire::req_id(env), ops::HEARTBEAT, wire::body(&res))).await;
+        self.reply(wire::ok(
+            wire::req_id(env),
+            ops::HEARTBEAT,
+            wire::body(&res),
+        ))
+        .await;
         Flow::Continue
     }
 }

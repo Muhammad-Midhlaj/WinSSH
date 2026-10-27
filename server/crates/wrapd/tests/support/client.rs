@@ -103,7 +103,10 @@ impl Client {
         agent: &Issued,
     ) -> Client {
         let tls = connector(agent)
-            .connect(ServerName::try_from("wrap-host").expect("server name"), stream)
+            .connect(
+                ServerName::try_from("wrap-host").expect("server name"),
+                stream,
+            )
             .await
             .expect("tls handshake");
         let io: Io = Box::new(tls);

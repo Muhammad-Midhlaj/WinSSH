@@ -64,13 +64,19 @@ Where-Object { $_ -like '\\\\?\\Volume*' } | Select-Object -First 1; \
 pub fn mount_fixed(path: &Path, size: u64, mount_point: &Path) -> io::Result<()> {
     let key = mount_key(mount_point);
     if MOUNTS.lock().as_ref().is_some_and(|m| m.contains_key(&key)) {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "mount point already in use"));
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "mount point already in use",
+        ));
     }
     let _privilege = privileges::enable_thread(SE_MANAGE_VOLUME)?;
     let disk = create_and_attach(path, size)?;
     match format_and_mount(&disk, mount_point) {
         Ok(()) => {
-            MOUNTS.lock().get_or_insert_with(HashMap::new).insert(key, disk);
+            MOUNTS
+                .lock()
+                .get_or_insert_with(HashMap::new)
+                .insert(key, disk);
             Ok(())
         }
         Err(e) => {
@@ -96,7 +102,8 @@ pub fn unmount(mount_point: &Path) -> io::Result<()> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no VHDX mounted there"))?;
     let wide = wide_dir(mount_point);
     // SAFETY: `wide` is a NUL-terminated directory path with a trailing backslash.
-    let removed = unsafe { DeleteVolumeMountPointW(PCWSTR(wide.as_ptr())) }.map_err(io::Error::other);
+    let removed =
+        unsafe { DeleteVolumeMountPointW(PCWSTR(wide.as_ptr())) }.map_err(io::Error::other);
     detach(disk);
     removed
 }
@@ -112,7 +119,11 @@ fn create_and_attach(path: &Path, size: u64) -> io::Result<OwnedHandle> {
         ..Default::default()
     };
     params.Anonymous.Version2.MaximumSize = size;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     let mut raw = HANDLE::default();
     // SAFETY: every pointer is valid for the call; V2 parameters require VIRTUAL_DISK_ACCESS_NONE.
     let rc = unsafe {
@@ -172,7 +183,8 @@ fn physical_disk_number(disk: &OwnedHandle) -> io::Result<u32> {
     let mut buf = vec![0u16; 260];
     let mut bytes = (buf.len() * 2) as u32;
     // SAFETY: `buf` holds `bytes` bytes.
-    let rc = unsafe { GetVirtualDiskPhysicalPath(disk.as_win32(), &mut bytes, PWSTR(buf.as_mut_ptr())) };
+    let rc =
+        unsafe { GetVirtualDiskPhysicalPath(disk.as_win32(), &mut bytes, PWSTR(buf.as_mut_ptr())) };
     win32(rc)?;
     let s = String::from_utf16_lossy(&buf[..(bytes as usize / 2)]);
     parse_physical_drive(s.trim_end_matches('\0'))
@@ -189,17 +201,34 @@ fn format_disk(number: u32) -> io::Result<String> {
     let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let exe = PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let out = Command::new(exe)
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", FORMAT_SCRIPT])
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            FORMAT_SCRIPT,
+        ])
         .env("WRAP_VHDX_DISK", number.to_string())
         .stdin(Stdio::null())
         .output()?;
     let volume = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if !out.status.success() || !volume.starts_with(r"\\?\Volume") {
         let err = String::from_utf8_lossy(&out.stderr);
-        let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("no output");
-        return Err(io::Error::other(format!("formatting the VHDX failed: {first}")));
+        let first = err
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("no output");
+        return Err(io::Error::other(format!(
+            "formatting the VHDX failed: {first}"
+        )));
     }
-    Ok(if volume.ends_with('\\') { volume } else { format!("{volume}\\") })
+    Ok(if volume.ends_with('\\') {
+        volume
+    } else {
+        format!("{volume}\\")
+    })
 }
 
 /// Detaches and closes a disk (errors ignored: closing the handle detaches a non-permanent disk).
@@ -221,7 +250,10 @@ fn mount_key(mount_point: &Path) -> PathBuf {
 
 /// NUL-terminated UTF-16 of a directory path with exactly one trailing backslash.
 fn wide_dir(dir: &Path) -> Vec<u16> {
-    let mut s = dir.to_string_lossy().trim_end_matches(['\\', '/']).to_owned();
+    let mut s = dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_owned();
     s.push('\\');
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }

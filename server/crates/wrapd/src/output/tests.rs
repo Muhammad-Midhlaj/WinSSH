@@ -120,7 +120,10 @@ fn flush_by_bytes_and_chunk_cap() {
     assert_eq!(replay.available, Available::default());
 
     out.push(Channel::Stdout, b"123456789");
-    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)), "9 < flush_bytes");
+    assert!(
+        matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+        "9 < flush_bytes"
+    );
     out.push(Channel::Stdout, b"0");
     let c = rx.try_recv().unwrap();
     assert_eq!((c.channel, c.seq, c.codepage), (Channel::Stdout, 1, 437));
@@ -128,12 +131,19 @@ fn flush_by_bytes_and_chunk_cap() {
 
     out.push(Channel::Stdout, &[b'a'; 25]);
     let got = drain(&mut rx);
-    assert_eq!(got.len(), 2, "25 pending: two events of chunk_bytes, 5 wait");
+    assert_eq!(
+        got.len(),
+        2,
+        "25 pending: two events of chunk_bytes, 5 wait"
+    );
     assert_eq!(got[0].seq, 2);
     assert_eq!(got[1].seq, 3);
     assert!(got.iter().all(|c| c.bytes.len() == 10));
     out.tick();
-    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)), "flush_ms not elapsed");
+    assert!(
+        matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+        "flush_ms not elapsed"
+    );
     assert_eq!(
         out.available(Channel::Stdout),
         Available {
@@ -152,7 +162,10 @@ fn flush_by_bytes_and_chunk_cap() {
     assert!(out.is_closed(Channel::Stdout));
     // Subscribing after close still yields the ring and a closed receiver.
     let (replay, mut rx2) = out.subscribe(Channel::Stdout, 2);
-    assert_eq!(replay.chunks.iter().map(|c| c.seq).collect::<Vec<_>>(), [3, 4]);
+    assert_eq!(
+        replay.chunks.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        [3, 4]
+    );
     assert!(matches!(rx2.try_recv(), Err(TryRecvError::Closed)));
     // Output after close is ignored (not hashed, not counted).
     out.push(Channel::Stdout, b"late");
@@ -162,7 +175,12 @@ fn flush_by_bytes_and_chunk_cap() {
 #[test]
 fn flush_by_time_via_tick() {
     let (_d, store) = store();
-    let out = JobOutput::new(Sid::random(), RequestId::new_now(), store, cfg(BIG, BIG, 10, 0, 10));
+    let out = JobOutput::new(
+        Sid::random(),
+        RequestId::new_now(),
+        store,
+        cfg(BIG, BIG, 10, 0, 10),
+    );
     let (_, mut rx) = out.subscribe(Channel::Stderr, 0);
     out.push(Channel::Stderr, b"abc");
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
@@ -171,13 +189,21 @@ fn flush_by_time_via_tick() {
     assert_eq!((c.channel, c.seq), (Channel::Stderr, 1));
     assert_eq!(&c.bytes[..], b"abc");
     out.tick();
-    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)), "nothing pending");
+    assert!(
+        matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+        "nothing pending"
+    );
 }
 
 #[test]
 fn ring_eviction_and_gap_detection() {
     let (_d, store) = store();
-    let out = JobOutput::new(Sid::random(), RequestId::new_now(), store, cfg(100, BIG, 10, NEVER, 10));
+    let out = JobOutput::new(
+        Sid::random(),
+        RequestId::new_now(),
+        store,
+        cfg(100, BIG, 10, NEVER, 10),
+    );
     for _ in 0..20 {
         out.push(Channel::Stdout, &[b'x'; 10]);
     }
@@ -199,12 +225,20 @@ fn ring_eviction_and_gap_detection() {
     assert_eq!(r.chunks.len(), 10);
     let (r, _) = out.subscribe(Channel::Stdout, 12);
     assert!(!r.gap);
-    assert_eq!(r.chunks.iter().map(|c| c.seq).collect::<Vec<_>>(), (13..=20).collect::<Vec<_>>());
+    assert_eq!(
+        r.chunks.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        (13..=20).collect::<Vec<_>>()
+    );
     let (r, _) = out.subscribe(Channel::Stdout, 20);
     assert!(!r.gap);
     assert!(r.chunks.is_empty());
     // An event larger than the whole ring is broadcast but not retained.
-    let out = JobOutput::new(Sid::random(), RequestId::new_now(), out.store.clone(), cfg(5, BIG, 10, NEVER, 10));
+    let out = JobOutput::new(
+        Sid::random(),
+        RequestId::new_now(),
+        out.store.clone(),
+        cfg(5, BIG, 10, NEVER, 10),
+    );
     let (_, mut rx) = out.subscribe(Channel::Stdout, 0);
     out.push(Channel::Stdout, &[b'x'; 10]);
     assert_eq!(rx.try_recv().unwrap().seq, 1);
@@ -266,7 +300,10 @@ fn replay_from_files_reproduces_the_original_boundaries() {
     assert!(!none.gap);
 
     let from_files = store.summary_from_files(sid, job).unwrap();
-    assert_eq!(from_files, live, "no truncation: the files hold the full streams");
+    assert_eq!(
+        from_files, live,
+        "no truncation: the files hold the full streams"
+    );
     assert_eq!(from_files.stdout_sha256, sha256_hex(b"abcdefghijklmnop"));
 }
 
@@ -283,7 +320,11 @@ fn truncation_flags_and_full_stream_hashes() {
     out.close(Channel::Stderr);
     let s = out.summary();
     assert_eq!(s.stdout_bytes, 10);
-    assert_eq!(s.stdout_sha256, sha256_hex(b"helloworld"), "hash over the full stream");
+    assert_eq!(
+        s.stdout_sha256,
+        sha256_hex(b"helloworld"),
+        "hash over the full stream"
+    );
     assert_eq!(s.stderr_bytes, 3);
     assert_eq!(s.stderr_sha256, sha256_hex(b"err"));
     assert!(s.truncated);
@@ -292,7 +333,11 @@ fn truncation_flags_and_full_stream_hashes() {
     drop(out);
 
     let paths = store.job_paths(sid, job);
-    assert_eq!(std::fs::read(&paths.stdout).unwrap(), b"hello", "retained prefix only");
+    assert_eq!(
+        std::fs::read(&paths.stdout).unwrap(),
+        b"hello",
+        "retained prefix only"
+    );
     let f = store.summary_from_files(sid, job).unwrap();
     assert_eq!(f.stdout_bytes, 5);
     assert_eq!(f.stdout_sha256, sha256_hex(b"hello"));
@@ -312,7 +357,10 @@ fn truncation_flags_and_full_stream_hashes() {
         }
     );
     assert!(!r.gap);
-    assert_eq!(store.session_bytes(sid), 5 + 3 + idx::HEADER_LEN as u64 + 3 * idx::RECORD_LEN as u64);
+    assert_eq!(
+        store.session_bytes(sid),
+        5 + 3 + idx::HEADER_LEN as u64 + 3 * idx::RECORD_LEN as u64
+    );
 }
 
 #[test]
@@ -364,7 +412,10 @@ fn evict_and_not_retained() {
         Err(OutputError::NotRetained { .. })
     ));
     assert_eq!(store.session_bytes(sid), 0);
-    assert!(!store.root().join(sid.to_string()).exists(), "empty <sid> directory removed");
+    assert!(
+        !store.root().join(sid.to_string()).exists(),
+        "empty <sid> directory removed"
+    );
     store.evict(sid, job).unwrap();
     let err: ErrorObject = OutputError::NotRetained { sid, job_id: job }.into();
     assert_eq!(err.code, ErrorCode::NotFound);
@@ -399,9 +450,20 @@ fn session_cap_evicts_oldest_completed_first_and_never_running_jobs() {
         o.close(Channel::Stderr);
     }
     let per_job = store.session_bytes(sid) / 4;
-    assert_eq!(store.enforce_session_cap(sid, 4 * per_job), Vec::<RequestId>::new());
-    assert_eq!(store.enforce_session_cap(sid, 3 * per_job), vec![b], "oldest completed first");
-    assert_eq!(store.enforce_session_cap(sid, 0), vec![a, c], "then the rest in order; the running job stays");
+    assert_eq!(
+        store.enforce_session_cap(sid, 4 * per_job),
+        Vec::<RequestId>::new()
+    );
+    assert_eq!(
+        store.enforce_session_cap(sid, 3 * per_job),
+        vec![b],
+        "oldest completed first"
+    );
+    assert_eq!(
+        store.enforce_session_cap(sid, 0),
+        vec![a, c],
+        "then the rest in order; the running job stays"
+    );
     assert_eq!(store.session_bytes(sid), per_job);
     assert!(store.is_running(sid, running.job_id()));
     assert!(matches!(
@@ -438,7 +500,12 @@ impl ByteSink for Recorder {
 #[test]
 fn sinks_receive_exactly_the_retained_bytes() {
     let (_d, store) = store();
-    let out = JobOutput::new(Sid::random(), RequestId::new_now(), store, cfg(BIG, 5, 1, NEVER, BIG));
+    let out = JobOutput::new(
+        Sid::random(),
+        RequestId::new_now(),
+        store,
+        cfg(BIG, 5, 1, NEVER, BIG),
+    );
     let seen = Arc::new(Mutex::new(Vec::new()));
     out.add_sink(Box::new(Recorder(seen.clone())));
     out.push(Channel::Stdout, b"hello world");
@@ -481,7 +548,10 @@ fn index_parser_ignores_a_torn_tail_and_rejects_bad_headers() {
     let mut r = rec.encode();
     r[0] = 9;
     bad.extend_from_slice(&r);
-    assert!(matches!(idx::parse(path, &bad), Err(OutputError::Corrupt { .. })));
+    assert!(matches!(
+        idx::parse(path, &bad),
+        Err(OutputError::Corrupt { .. })
+    ));
 }
 
 #[test]
@@ -551,13 +621,29 @@ fn a_closed_channel_replays_from_the_capture_merged_with_the_ring() {
         out.push(Channel::Stdout, &[b'0' + i; 10]);
     }
     let running = out.available(Channel::Stdout);
-    assert_eq!(running, Available { first_seq: 6, last_seq: 8 }, "ring only while open");
+    assert_eq!(
+        running,
+        Available {
+            first_seq: 6,
+            last_seq: 8
+        },
+        "ring only while open"
+    );
     out.close(Channel::Stdout);
     out.close(Channel::Stderr);
-    assert_eq!(out.available(Channel::Stdout), Available { first_seq: 1, last_seq: 8 });
+    assert_eq!(
+        out.available(Channel::Stdout),
+        Available {
+            first_seq: 1,
+            last_seq: 8
+        }
+    );
 
     let (r, _) = out.subscribe(Channel::Stdout, 0);
-    assert_eq!(r.chunks.iter().map(|c| c.seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(
+        r.chunks.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6, 7, 8]
+    );
     assert!(r.chunks.iter().all(|c| c.bytes.len() == 10));
     assert!(!r.gap);
     let (r, _) = out.subscribe(Channel::Stdout, 3);
@@ -573,8 +659,15 @@ fn a_closed_channel_replays_from_the_capture_merged_with_the_ring() {
     out.close(Channel::Stdout);
     out.close(Channel::Stderr);
     let (r, _) = out.subscribe(Channel::Stdout, 0);
-    assert_eq!(r.chunks.iter().map(|c| c.seq).collect::<Vec<_>>(), [1, 2, 3, 6, 7, 8]);
-    assert_eq!(r.chunks[2].bytes.len(), 5, "the capture copy of the event crossing the cap");
+    assert_eq!(
+        r.chunks.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        [1, 2, 3, 6, 7, 8]
+    );
+    assert_eq!(
+        r.chunks[2].bytes.len(),
+        5,
+        "the capture copy of the event crossing the cap"
+    );
     assert!(!r.gap, "delivery continues at cursor + 1");
     let (r, _) = out.subscribe(Channel::Stdout, 3);
     assert!(r.gap, "events 4 and 5 are lost");

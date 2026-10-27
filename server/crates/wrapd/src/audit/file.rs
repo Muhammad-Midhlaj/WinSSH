@@ -219,9 +219,14 @@ impl ReverseLines {
             self.file.read_exact(&mut block)?;
             self.pos = start;
             block.extend_from_slice(&self.carry);
-            let mut parts: Vec<Vec<u8>> = block.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect();
+            let mut parts: Vec<Vec<u8>> =
+                block.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect();
             // The first part may continue into the previous block.
-            self.carry = if parts.is_empty() { Vec::new() } else { parts.remove(0) };
+            self.carry = if parts.is_empty() {
+                Vec::new()
+            } else {
+                parts.remove(0)
+            };
             self.ready = parts;
         }
     }

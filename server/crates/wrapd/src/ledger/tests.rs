@@ -29,7 +29,16 @@ fn cfg() -> LedgerCfg {
 
 fn admit(ledger: &Ledger, id: RequestId, op: &str, digest: &str, now: i64) -> Admission {
     ledger
-        .admit(&principal(), id, op, digest, sid(), "b367bf881dc31d7d", now, &cfg())
+        .admit(
+            &principal(),
+            id,
+            op,
+            digest,
+            sid(),
+            "b367bf881dc31d7d",
+            now,
+            &cfg(),
+        )
         .unwrap()
 }
 
@@ -58,7 +67,10 @@ fn fresh_then_retry_then_conflict() {
         Admission::Retry(e) => assert_eq!(e, entry),
         other => panic!("expected Retry, got {other:?}"),
     }
-    assert_eq!(admit(&ledger, id, "execute", "d2", NOW + 10), Admission::Conflict);
+    assert_eq!(
+        admit(&ledger, id, "execute", "d2", NOW + 10),
+        Admission::Conflict
+    );
     // Another principal with the same id is a different key.
     let other: WrapUri = "wrap://agent/ci-08".parse().unwrap();
     assert_eq!(
@@ -76,25 +88,52 @@ fn time_window_applies_only_without_an_entry() {
     let behind = i64::try_from(limits::ID_TOO_OLD_MS).unwrap();
     let ahead = i64::try_from(limits::SKEW_ALLOWANCE_MS).unwrap();
     assert_eq!(
-        admit(&ledger, RequestId::with_time(NOW - behind - 1), "execute", "d", NOW),
+        admit(
+            &ledger,
+            RequestId::with_time(NOW - behind - 1),
+            "execute",
+            "d",
+            NOW
+        ),
         Admission::TooOld
     );
     assert_eq!(
-        admit(&ledger, RequestId::with_time(NOW - behind), "execute", "d", NOW),
+        admit(
+            &ledger,
+            RequestId::with_time(NOW - behind),
+            "execute",
+            "d",
+            NOW
+        ),
         Admission::Fresh,
         "the window boundary is inclusive"
     );
     assert_eq!(
-        admit(&ledger, RequestId::with_time(NOW + ahead + 1), "execute", "d", NOW),
+        admit(
+            &ledger,
+            RequestId::with_time(NOW + ahead + 1),
+            "execute",
+            "d",
+            NOW
+        ),
         Admission::InFuture
     );
     assert_eq!(
-        admit(&ledger, RequestId::with_time(NOW + ahead), "execute", "d", NOW),
+        admit(
+            &ledger,
+            RequestId::with_time(NOW + ahead),
+            "execute",
+            "d",
+            NOW
+        ),
         Admission::Fresh
     );
     // Lookup first: an entry answers however old its embedded time (10.5).
     let id = RequestId::with_time(NOW);
-    assert_eq!(admit(&ledger, id, "kill_process", "k", NOW), Admission::Fresh);
+    assert_eq!(
+        admit(&ledger, id, "kill_process", "k", NOW),
+        Admission::Fresh
+    );
     let ttl = i64::try_from(limits::LEDGER_TTL_MS).unwrap();
     assert!(matches!(
         admit(&ledger, id, "kill_process", "k", NOW + ttl - 1),
@@ -115,13 +154,31 @@ fn time_window_applies_only_without_an_entry() {
     };
     assert_eq!(
         ledger
-            .admit(&principal(), RequestId::with_time(NOW - 9_001), "x", "d", sid(), "c", NOW, &tight)
+            .admit(
+                &principal(),
+                RequestId::with_time(NOW - 9_001),
+                "x",
+                "d",
+                sid(),
+                "c",
+                NOW,
+                &tight
+            )
             .unwrap(),
         Admission::TooOld
     );
     assert_eq!(
         ledger
-            .admit(&principal(), RequestId::with_time(NOW + 1_001), "x", "d", sid(), "c", NOW, &tight)
+            .admit(
+                &principal(),
+                RequestId::with_time(NOW + 1_001),
+                "x",
+                "d",
+                sid(),
+                "c",
+                NOW,
+                &tight
+            )
             .unwrap(),
         Admission::InFuture
     );
@@ -149,7 +206,10 @@ fn execute_state_transitions() {
     }
 
     let failed = RequestId::with_time(NOW + 1);
-    assert_eq!(admit(&ledger, failed, "execute", "d", NOW), Admission::Fresh);
+    assert_eq!(
+        admit(&ledger, failed, "execute", "d", NOW),
+        Admission::Fresh
+    );
     ledger
         .fail(
             &principal(),
@@ -192,7 +252,10 @@ fn entries_survive_reopen_and_schema_is_checked() {
     let id = RequestId::with_time(NOW);
     {
         let ledger = Ledger::open(dir.path()).unwrap();
-        assert_eq!(admit(&ledger, id, "write_stdin", "d", NOW), Admission::Fresh);
+        assert_eq!(
+            admit(&ledger, id, "write_stdin", "d", NOW),
+            Admission::Fresh
+        );
         assert_eq!(ledger.clean_stop().unwrap(), None);
         ledger.set_clean_stop(true).unwrap();
     }
@@ -210,33 +273,60 @@ fn gc_removes_expired_entries_and_reports_output_to_evict() {
     let exec = RequestId::with_time(NOW);
     let stdin = RequestId::with_time(NOW + 1);
     assert_eq!(admit(&ledger, exec, "execute", "d", NOW), Admission::Fresh);
-    assert_eq!(admit(&ledger, stdin, "write_stdin", "d", NOW), Admission::Fresh);
+    assert_eq!(
+        admit(&ledger, stdin, "write_stdin", "d", NOW),
+        Admission::Fresh
+    );
     let later = RequestId::with_time(NOW + 2);
-    assert_eq!(admit(&ledger, later, "execute", "d", NOW + 5_000), Admission::Fresh);
+    assert_eq!(
+        admit(&ledger, later, "execute", "d", NOW + 5_000),
+        Admission::Fresh
+    );
     ledger
         .complete(&principal(), later, success(json!({})), NOW + 6_000)
         .unwrap();
     let ttl = i64::try_from(limits::LEDGER_TTL_MS).unwrap();
 
-    let r = ledger.gc(NOW + 6_000 + i64::try_from(limits::OUTPUT_RETENTION_MS).unwrap() - 1, &cfg()).unwrap();
+    let r = ledger
+        .gc(
+            NOW + 6_000 + i64::try_from(limits::OUTPUT_RETENTION_MS).unwrap() - 1,
+            &cfg(),
+        )
+        .unwrap();
     assert_eq!(r.entries_removed, 0);
-    assert!(r.expired.is_empty(), "output retention of `later` has not lapsed yet");
+    assert!(
+        r.expired.is_empty(),
+        "output retention of `later` has not lapsed yet"
+    );
 
     let retention = i64::try_from(limits::OUTPUT_RETENTION_MS).unwrap();
     let r = ledger.gc(NOW + 6_000 + retention, &cfg()).unwrap();
     assert_eq!(r.entries_removed, 0);
-    assert_eq!(r.expired, vec![(sid(), later)], "completed_at + output_retention_ms lapsed");
+    assert_eq!(
+        r.expired,
+        vec![(sid(), later)],
+        "completed_at + output_retention_ms lapsed"
+    );
 
     let r = ledger.gc(NOW + ttl, &cfg()).unwrap();
-    assert_eq!(r.entries_removed, 2, "exec and stdin received at NOW expire together");
+    assert_eq!(
+        r.entries_removed, 2,
+        "exec and stdin received at NOW expire together"
+    );
     assert!(r.expired.contains(&(sid(), exec)));
     assert!(r.expired.contains(&(sid(), later)));
-    assert!(!r.expired.contains(&(sid(), stdin)), "only execute entries reference output");
+    assert!(
+        !r.expired.contains(&(sid(), stdin)),
+        "only execute entries reference output"
+    );
     assert!(ledger.get(&principal(), exec).unwrap().is_none());
     assert!(ledger.get(&principal(), stdin).unwrap().is_none());
     assert!(ledger.get(&principal(), later).unwrap().is_some());
     // After GC the old id is a fresh admission decision again: outside the window it is TooOld.
-    assert_eq!(admit(&ledger, exec, "execute", "d", NOW + ttl), Admission::TooOld);
+    assert_eq!(
+        admit(&ledger, exec, "execute", "d", NOW + ttl),
+        Admission::TooOld
+    );
     let r = ledger.gc(NOW + 5_000 + ttl, &cfg()).unwrap();
     assert_eq!(r.entries_removed, 1);
 }
@@ -256,7 +346,10 @@ fn gc_removes_old_transfer_rows() {
     let r = ledger.gc(now, &cfg()).unwrap();
     assert_eq!(r.transfers_removed, 0);
     let r = ledger
-        .gc(now + i64::try_from(limits::LEDGER_TTL_MS).unwrap() + 1, &cfg())
+        .gc(
+            now + i64::try_from(limits::LEDGER_TTL_MS).unwrap() + 1,
+            &cfg(),
+        )
         .unwrap();
     assert_eq!(r.transfers_removed, 1);
     assert!(ledger.transfers_of_session(sid()).unwrap().is_empty());
@@ -292,7 +385,10 @@ fn seed_transfer(ledger: &Ledger, write_id: RequestId) -> (RequestId, RequestId,
             NOW + 3,
         )
         .unwrap();
-    assert_eq!(admit(ledger, c1, "write_file", "b", NOW + 4), Admission::Fresh);
+    assert_eq!(
+        admit(ledger, c1, "write_file", "b", NOW + 4),
+        Admission::Fresh
+    );
     ledger
         .set_chunk(
             &p,
@@ -307,7 +403,10 @@ fn seed_transfer(ledger: &Ledger, write_id: RequestId) -> (RequestId, RequestId,
             },
         )
         .unwrap();
-    assert_eq!(admit(ledger, fin, "write_file", "c", NOW + 5), Admission::Fresh);
+    assert_eq!(
+        admit(ledger, fin, "write_file", "c", NOW + 5),
+        Admission::Fresh
+    );
     ledger
         .set_chunk(
             &p,
@@ -343,7 +442,10 @@ fn discard_transfer_rewrites_non_committed_chunks_and_keeps_a_committed_final() 
         .unwrap();
     let (c0, c1, fin) = seed_transfer(&ledger, write_id);
     let unrelated = RequestId::with_time(NOW + 7);
-    assert_eq!(admit(&ledger, unrelated, "write_file", "z", NOW), Admission::Fresh);
+    assert_eq!(
+        admit(&ledger, unrelated, "write_file", "z", NOW),
+        Admission::Fresh
+    );
 
     let temp = ledger.discard_transfer(&p, write_id).unwrap();
     assert_eq!(temp, vec!["C:\\ci\\out\\f.txt.wid.wrap-part".to_owned()]);
@@ -409,7 +511,10 @@ fn reconcile_clean_and_unclean_running_entries() {
         assert_eq!(admit(&ledger, job, "execute", "d", NOW), Admission::Fresh);
         ledger.mark_running(&p, job, 4820).unwrap();
         let waiting = RequestId::with_time(NOW + 1);
-        assert_eq!(admit(&ledger, waiting, "kill_process", "k", NOW), Admission::Fresh);
+        assert_eq!(
+            admit(&ledger, waiting, "kill_process", "k", NOW),
+            Admission::Fresh
+        );
         let done = RequestId::with_time(NOW + 2);
         assert_eq!(admit(&ledger, done, "execute", "e", NOW), Admission::Fresh);
         ledger
@@ -452,7 +557,10 @@ fn reconcile_clean_and_unclean_running_entries() {
         assert_eq!(body["job_id"], json!(job));
         assert_eq!(body["output_evicted"], json!(false));
         let exit = &body["exit"];
-        assert_eq!(exit["reason"], json!(if clean { "service_stop" } else { "unknown" }));
+        assert_eq!(
+            exit["reason"],
+            json!(if clean { "service_stop" } else { "unknown" })
+        );
         assert_eq!(exit["exit_code"], json!(HOST_TERMINATED_EXIT_CODE));
         assert_eq!(exit["exit_code"], json!(3_221_225_786_u32));
         assert_eq!(exit["duration_ms"], json!(5_000));
@@ -469,14 +577,20 @@ fn reconcile_clean_and_unclean_running_entries() {
         // A retry is answered with the terminal result, never re-run.
         assert!(matches!(
             admit(&ledger, job, "execute", "d", NOW + 6_000),
-            Admission::Retry(Entry { state: State::Completed, .. })
+            Admission::Retry(Entry {
+                state: State::Completed,
+                ..
+            })
         ));
         assert_eq!(
             ledger.get(&p, waiting).unwrap().unwrap().state,
             State::Received,
             "received stays received: unknown_outcome on retry"
         );
-        assert_eq!(ledger.get(&p, done).unwrap().unwrap().state, State::Completed);
+        assert_eq!(
+            ledger.get(&p, done).unwrap().unwrap().state,
+            State::Completed
+        );
         // The capture is still replayable after the restart (11.7).
         let replay = store.replay(sid(), job, Channel::Stdout, 0).unwrap();
         assert_eq!(&replay.chunks[0].bytes[..], b"hello\r\n");
@@ -499,7 +613,10 @@ fn reconcile_without_retained_output_uses_an_empty_summary() {
         .result
         .unwrap()
         .body;
-    assert_eq!(body["exit"]["stdout_sha256"], json!(crate::output::EMPTY_SHA256));
+    assert_eq!(
+        body["exit"]["stdout_sha256"],
+        json!(crate::output::EMPTY_SHA256)
+    );
     assert_eq!(body["exit"]["reason"], json!("unknown"));
 }
 
@@ -540,12 +657,21 @@ fn reconcile_discards_inflight_transfers_but_not_committed_ones() {
 
     let report = ledger.reconcile_on_start(true, NOW + 100, &store).unwrap();
     assert_eq!(report.write_ids, 1);
-    assert_eq!(report.temp_paths, vec!["C:\\ci\\out\\f.txt.wid.wrap-part".to_owned()]);
+    assert_eq!(
+        report.temp_paths,
+        vec!["C:\\ci\\out\\f.txt.wid.wrap-part".to_owned()]
+    );
     assert_eq!(report.running, 0);
-    assert_eq!(report.received, 0, "chunk c1 was received but its transfer was discarded first");
+    assert_eq!(
+        report.received, 0,
+        "chunk c1 was received but its transfer was discarded first"
+    );
     assert_eq!(ledger.get(&p, c0).unwrap().unwrap().state, State::Failed);
     assert_eq!(ledger.get(&p, c1).unwrap().unwrap().state, State::Failed);
-    assert_eq!(ledger.get(&p, fin).unwrap().unwrap().state, State::Completed);
+    assert_eq!(
+        ledger.get(&p, fin).unwrap().unwrap().state,
+        State::Completed
+    );
     assert_eq!(ledger.get(&p, g).unwrap().unwrap().state, State::Completed);
     assert!(ledger.transfers_of_session(sid()).unwrap().is_empty());
     // Running it again finds nothing in flight.
@@ -598,7 +724,10 @@ fn chunks_of_transfer_lists_accepted_chunks_until_discard() {
     seed_transfer(&ledger, write_id);
     let chunks = ledger.chunks_of_transfer(&p, write_id).unwrap();
     assert_eq!(
-        chunks.iter().map(|c| (c.offset, c.length)).collect::<Vec<_>>(),
+        chunks
+            .iter()
+            .map(|c| (c.offset, c.length))
+            .collect::<Vec<_>>(),
         [(0, 10), (10, 5), (15, 5)]
     );
     assert_eq!(chunks[1].sha256, sha256_hex(b"abcde"));
@@ -616,7 +745,10 @@ fn a_received_final_chunk_survives_a_discard_as_unknown_outcome() {
         .open_transfer(&p, write_id, sid(), r"C:\ci\out\f.txt.wid.wrap-part")
         .unwrap();
     let fin = RequestId::with_time(NOW);
-    assert_eq!(admit(&ledger, fin, "write_file", "f", NOW), Admission::Fresh);
+    assert_eq!(
+        admit(&ledger, fin, "write_file", "f", NOW),
+        Admission::Fresh
+    );
     ledger
         .set_chunk(
             &p,

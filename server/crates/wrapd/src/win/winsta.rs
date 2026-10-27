@@ -16,8 +16,8 @@ use std::io;
 use std::ptr;
 
 use parking_lot::Mutex;
-use windows::core::PCWSTR;
 use windows::core::BOOL;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{
     GetSecurityDescriptorDacl, GetUserObjectSecurity, InitializeSecurityDescriptor,
@@ -157,7 +157,10 @@ fn names() -> io::Result<(String, String)> {
     let winsta = unsafe { GetProcessWindowStation() }.map_err(io::Error::other)?;
     // SAFETY: as above.
     let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.map_err(io::Error::other)?;
-    Ok((object_name(HANDLE(winsta.0))?, object_name(HANDLE(desktop.0))?))
+    Ok((
+        object_name(HANDLE(winsta.0))?,
+        object_name(HANDLE(desktop.0))?,
+    ))
 }
 
 /// `GetUserObjectInformationW(UOI_NAME)`.

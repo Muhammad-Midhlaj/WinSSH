@@ -181,12 +181,20 @@ mod tests {
     use super::*;
 
     fn v(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs.iter().map(|(n, x)| (n.to_string(), x.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(n, x)| (n.to_string(), x.to_string()))
+            .collect()
     }
 
     #[test]
     fn block_round_trips_and_is_sorted_case_insensitively() {
-        let vars = v(&[("Path", r"C:\Windows"), ("a", "1"), ("B", "2"), ("WRAP_SID", "x")]);
+        let vars = v(&[
+            ("Path", r"C:\Windows"),
+            ("a", "1"),
+            ("B", "2"),
+            ("WRAP_SID", "x"),
+        ]);
         let block = to_block(&vars);
         assert_eq!(&block[block.len() - 2..], &[0, 0]);
         let parsed = parse_block(&block);
@@ -204,7 +212,13 @@ mod tests {
 
     #[test]
     fn invalid_entries_are_dropped() {
-        let vars = v(&[("", "1"), ("A=B", "2"), ("NUL\0", "3"), ("V", "a\0b"), ("OK", "4")]);
+        let vars = v(&[
+            ("", "1"),
+            ("A=B", "2"),
+            ("NUL\0", "3"),
+            ("V", "a\0b"),
+            ("OK", "4"),
+        ]);
         assert_eq!(parse_block(&to_block(&vars)), v(&[("OK", "4")]));
     }
 
@@ -219,13 +233,22 @@ mod tests {
         let mut vars = v(&[("Temp", r"C:\a"), ("X", "1")]);
         set_var(&mut vars, "TEMP", r"C:\scratch\tmp");
         set_var(&mut vars, "WRAP_SID", "abc");
-        assert_eq!(vars, v(&[("Temp", r"C:\scratch\tmp"), ("X", "1"), ("WRAP_SID", "abc")]));
+        assert_eq!(
+            vars,
+            v(&[("Temp", r"C:\scratch\tmp"), ("X", "1"), ("WRAP_SID", "abc")])
+        );
     }
 
     #[test]
     fn drive_letter_entries_keep_leading_equals_in_name() {
-        assert_eq!(split_entry("=C:=C:\\x"), Some(("=C:".to_string(), "C:\\x".to_string())));
-        assert_eq!(split_entry("A=b=c"), Some(("A".to_string(), "b=c".to_string())));
+        assert_eq!(
+            split_entry("=C:=C:\\x"),
+            Some(("=C:".to_string(), "C:\\x".to_string()))
+        );
+        assert_eq!(
+            split_entry("A=b=c"),
+            Some(("A".to_string(), "b=c".to_string()))
+        );
         assert_eq!(split_entry("novalue"), None);
     }
 
@@ -234,7 +257,9 @@ mod tests {
     fn base_block_of_current_token_has_systemroot() {
         let token = Token::current_process().expect("process token");
         let vars = block_for_token(&token).expect("CreateEnvironmentBlock");
-        assert!(vars.iter().any(|(n, _)| n.eq_ignore_ascii_case("SystemRoot")));
+        assert!(vars
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("SystemRoot")));
         assert!(vars.iter().all(|(n, _)| valid_name(n)));
     }
 }

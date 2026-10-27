@@ -18,15 +18,16 @@ use std::path::Path;
 use std::ptr;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW, SetSecurityInfo,
+    GetNamedSecurityInfoW, SetNamedSecurityInfoW, SetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    ACE_FLAGS, ACE_HEADER, ACE_REVISION, ACL, ACL_REVISION, AddAccessAllowedAceEx,
-    AddAccessDeniedAceEx, AddAce, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl,
-    INHERITED_ACE, InitializeAcl, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    AddAccessAllowedAceEx, AddAccessDeniedAceEx, AddAce, GetAce, GetSecurityDescriptorControl,
+    InitializeAcl, ACE_FLAGS, ACE_HEADER, ACE_REVISION, ACL, ACL_REVISION,
+    DACL_SECURITY_INFORMATION, INHERITED_ACE, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows::Win32::System::Memory::{LocalAlloc, LPTR};
 
@@ -81,13 +82,23 @@ impl Ace {
     /// An allow ACE.
     #[must_use]
     pub fn allow(sid: Sid, mask: u32, flags: u8) -> Ace {
-        Ace { sid, mask, flags, deny: false }
+        Ace {
+            sid,
+            mask,
+            flags,
+            deny: false,
+        }
     }
 
     /// A deny ACE.
     #[must_use]
     pub fn deny(sid: Sid, mask: u32, flags: u8) -> Ace {
-        Ace { sid, mask, flags, deny: true }
+        Ace {
+            sid,
+            mask,
+            flags,
+            deny: true,
+        }
     }
 }
 
@@ -110,11 +121,16 @@ impl AclBuffer {
     /// Allocates and initialises an empty ACL of `size` bytes and `revision`.
     fn with_capacity(size: usize, revision: u32) -> io::Result<AclBuffer> {
         if size > usize::from(u16::MAX) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "ACL exceeds 64 KiB"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ACL exceeds 64 KiB",
+            ));
         }
         // SAFETY: plain allocation of a zero-initialised block that the buffer then owns.
         let block = unsafe { LocalAlloc(LPTR, size) }.map_err(io::Error::other)?;
-        let buf = AclBuffer { acl: block.0 as *mut ACL };
+        let buf = AclBuffer {
+            acl: block.0 as *mut ACL,
+        };
         // SAFETY: `buf.acl` points to `size` writable bytes with LocalAlloc (≥ 8-byte) alignment.
         unsafe { InitializeAcl(buf.acl, size as u32, ACE_REVISION(revision)) }
             .map_err(io::Error::other)?;
@@ -151,8 +167,16 @@ impl AclBuffer {
     fn push_raw(&mut self, ace: *const c_void, size: u16, revision: u32) -> io::Result<()> {
         // SAFETY: `ace` points at a complete ACE of `size` bytes inside a live ACL; the destination
         // was sized to hold it. `u32::MAX` (MAXDWORD) appends at the end.
-        unsafe { AddAce(self.acl, ACE_REVISION(revision), u32::MAX, ace, u32::from(size)) }
-            .map_err(io::Error::other)
+        unsafe {
+            AddAce(
+                self.acl,
+                ACE_REVISION(revision),
+                u32::MAX,
+                ace,
+                u32::from(size),
+            )
+        }
+        .map_err(io::Error::other)
     }
 }
 
@@ -216,7 +240,9 @@ pub(crate) unsafe fn rebuild_acl(
     if !old.is_null() {
         // SAFETY: the caller guarantees `old` is a valid ACL.
         let header = unsafe { &*old };
-        revision = revision.max(u32::from(header.AclRevision)).min(ACL_REVISION_DS);
+        revision = revision
+            .max(u32::from(header.AclRevision))
+            .min(ACL_REVISION_DS);
         for i in 0..u32::from(header.AceCount) {
             let mut ace: *mut c_void = ptr::null_mut();
             // SAFETY: `i` is below AceCount; `ace` receives a pointer into `old`.
@@ -232,7 +258,10 @@ pub(crate) unsafe fn rebuild_acl(
                     // SAFETY: a basic ACE carries its SID at offset 8, and `avail` bytes of it lie
                     // within AceSize.
                     let have = unsafe {
-                        std::slice::from_raw_parts((ace as *const u8).add(ACE_FIXED_BYTES), want.len())
+                        std::slice::from_raw_parts(
+                            (ace as *const u8).add(ACE_FIXED_BYTES),
+                            want.len(),
+                        )
                     };
                     if have == want {
                         continue;
@@ -403,7 +432,10 @@ pub fn set_file_dacl_by_handle(h: HANDLE, aces: &[Ace]) -> io::Result<()> {
 
 /// NUL-terminated UTF-16 of a path for a `*W` Win32 call.
 fn to_wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 #[cfg(test)]
@@ -433,11 +465,14 @@ mod tests {
         // SAFETY: index 0 exists.
         unsafe { GetAce(acl.as_ptr(), 0, &mut first) }.expect("GetAce");
         // SAFETY: an ACE begins with ACE_HEADER.
-        assert_eq!(unsafe { (*(first as *const ACE_HEADER)).AceType }, ACCESS_DENIED_ACE_TYPE);
+        assert_eq!(
+            unsafe { (*(first as *const ACE_HEADER)).AceType },
+            ACCESS_DENIED_ACE_TYPE
+        );
         // Removing OWNER RIGHTS and adding nothing leaves two ACEs.
         // SAFETY: `acl` is valid for the call.
-        let rebuilt = unsafe { rebuild_acl(acl.as_ptr(), &[], Some(&Sid::owner_rights())) }
-            .expect("rebuild");
+        let rebuilt =
+            unsafe { rebuild_acl(acl.as_ptr(), &[], Some(&Sid::owner_rights())) }.expect("rebuild");
         // SAFETY: header of the ACL just built.
         assert_eq!(unsafe { (*rebuilt.as_ptr()).AceCount }, 2);
     }

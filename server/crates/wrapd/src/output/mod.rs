@@ -313,8 +313,7 @@ impl JobOutput {
         let capacity = usize::try_from(cfg.ring_bytes / cfg.flush_bytes.max(1))
             .unwrap_or(BROADCAST_MAX)
             .clamp(BROADCAST_MIN, BROADCAST_MAX);
-        let files = match store.create_job_files(sid, job_id, cfg.codepage, cfg.max_output_bytes)
-        {
+        let files = match store.create_job_files(sid, job_id, cfg.codepage, cfg.max_output_bytes) {
             Ok(JobFiles {
                 stdout,
                 stderr,
@@ -399,7 +398,10 @@ impl JobOutput {
         let limit = Duration::from_millis(self.cfg.flush_ms);
         for ch in [Channel::Stdout, Channel::Stderr] {
             let mut st = self.channels[channel_index(ch)].lock();
-            if st.pending_since.is_some_and(|since| since.elapsed() >= limit) {
+            if st
+                .pending_since
+                .is_some_and(|since| since.elapsed() >= limit)
+            {
                 self.drain(ch, &mut st, true);
             }
         }
@@ -422,7 +424,10 @@ impl JobOutput {
             files.closed[channel_index(ch)] = true;
             if files.closed == [true, true] {
                 let Files {
-                    stdout, stderr, idx, ..
+                    stdout,
+                    stderr,
+                    idx,
+                    ..
                 } = &mut *files;
                 for f in [stdout.as_mut(), stderr.as_mut(), idx.as_mut()]
                     .into_iter()

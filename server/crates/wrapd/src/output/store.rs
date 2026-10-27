@@ -219,10 +219,17 @@ impl RetentionStore {
 
     /// Whether the job's output is still open in this process.
     pub fn is_running(&self, sid: Sid, job_id: RequestId) -> bool {
-        self.jobs.lock().get(&(sid, job_id)).is_some_and(Option::is_none)
+        self.jobs
+            .lock()
+            .get(&(sid, job_id))
+            .is_some_and(Option::is_none)
     }
 
-    fn read_index(&self, sid: Sid, job_id: RequestId) -> Result<(JobPaths, IdxHeader, Vec<IdxRecord>), OutputError> {
+    fn read_index(
+        &self,
+        sid: Sid,
+        job_id: RequestId,
+    ) -> Result<(JobPaths, IdxHeader, Vec<IdxRecord>), OutputError> {
         let paths = self.job_paths(sid, job_id);
         let mut file = match open_no_reparse(&paths.idx, false, false) {
             Ok(f) => f,
@@ -305,7 +312,10 @@ impl RetentionStore {
         }
         self.jobs.lock().remove(&(sid, job_id));
         let dir = self.root.join(sid.to_string());
-        if fs::read_dir(&dir).map(|mut d| d.next().is_none()).unwrap_or(false) {
+        if fs::read_dir(&dir)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false)
+        {
             if let Err(e) = fs::remove_dir(&dir) {
                 tracing::debug!(dir = %dir.display(), error = %e, "empty retention directory not removed");
             }
@@ -324,14 +334,20 @@ impl RetentionStore {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let Some((stem, ext)) = name.rsplit_once('.') else { continue };
+            let Some((stem, ext)) = name.rsplit_once('.') else {
+                continue;
+            };
             if ext != EXT_STDOUT && ext != EXT_STDERR && ext != EXT_IDX {
                 continue;
             }
-            let Ok(id) = stem.parse::<RequestId>() else { continue };
+            let Ok(id) = stem.parse::<RequestId>() else {
+                continue;
+            };
             // Query the file itself: on Windows `DirEntry::metadata` returns the size cached in the
             // directory entry, which NTFS updates lazily while a running job's capture is open.
-            let Ok(meta) = std::fs::metadata(entry.path()) else { continue };
+            let Ok(meta) = std::fs::metadata(entry.path()) else {
+                continue;
+            };
             let job = by_id.entry(id).or_insert(JobOnDisk {
                 id,
                 bytes: 0,

@@ -15,7 +15,7 @@ use std::io;
 use std::str::FromStr;
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::{
     CreateWellKnownSid, GetLengthSid, IsValidSid, LookupAccountNameW, LookupAccountSidW, PSID,
@@ -162,7 +162,12 @@ impl Sid {
         let mut len = buf.len() as u32;
         // SAFETY: `buf`/`len` are a valid out-buffer and its length for the call.
         unsafe {
-            CreateWellKnownSid(kind, None, Some(PSID(buf.as_mut_ptr() as *mut c_void)), &mut len)?;
+            CreateWellKnownSid(
+                kind,
+                None,
+                Some(PSID(buf.as_mut_ptr() as *mut c_void)),
+                &mut len,
+            )?;
         }
         buf.truncate(len as usize);
         Ok(Sid(buf))
@@ -236,7 +241,9 @@ impl FromStr for Sid {
         {
             u64::from_str_radix(hex, 16).map_err(|_| SidParseError::BadNumber)?
         } else {
-            authority_str.parse().map_err(|_| SidParseError::BadNumber)?
+            authority_str
+                .parse()
+                .map_err(|_| SidParseError::BadNumber)?
         };
         let mut subs = Vec::new();
         for token in parts {
@@ -395,7 +402,13 @@ fn to_wide(s: &str) -> Vec<u16> {
 /// so that `win::sid` needs no extra crate. Not constant-time; it hashes only a public service
 /// name, never a secret.
 pub(crate) fn sha1(message: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let ml = (message.len() as u64) * 8;
 
     let mut padded = message.to_vec();
@@ -457,7 +470,10 @@ mod tests {
 
     #[test]
     fn sha1_known_vectors() {
-        assert_eq!(hex(&sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            hex(&sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
         assert_eq!(hex(&sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
     }
 
@@ -501,7 +517,10 @@ mod tests {
         assert_eq!("".parse::<Sid>(), Err(SidParseError::Malformed));
         assert_eq!("X-1-5".parse::<Sid>(), Err(SidParseError::Malformed));
         assert_eq!("S-1".parse::<Sid>(), Err(SidParseError::Malformed));
-        assert_eq!("S-1-5-notanumber".parse::<Sid>(), Err(SidParseError::BadNumber));
+        assert_eq!(
+            "S-1-5-notanumber".parse::<Sid>(),
+            Err(SidParseError::BadNumber)
+        );
     }
 
     #[test]

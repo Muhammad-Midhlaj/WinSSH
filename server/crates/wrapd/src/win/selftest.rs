@@ -68,8 +68,18 @@ pub struct Result {
 impl Result {
     fn new(name: &str, outcome: io::Result<String>, fatal: bool) -> Result {
         match outcome {
-            Ok(detail) => Result { name: name.into(), ok: true, detail, fatal },
-            Err(e) => Result { name: name.into(), ok: false, detail: e.to_string(), fatal },
+            Ok(detail) => Result {
+                name: name.into(),
+                ok: true,
+                detail,
+                fatal,
+            },
+            Err(e) => Result {
+                name: name.into(),
+                ok: false,
+                detail: e.to_string(),
+                fatal,
+            },
         }
     }
 }
@@ -93,7 +103,11 @@ pub fn run(ctx: &RunContext) -> Vec<Result> {
         // to the service, which starts from the SCM with nothing inherited).
         Result::new("handle_inheritance", check_handle_inheritance(), !dev),
         Result::new("service_sid", check_service_sid(ctx), !dev),
-        Result::new("audit_flush", check_append_flush(&probe_dir(&ctx.data_dir)), true),
+        Result::new(
+            "audit_flush",
+            check_append_flush(&probe_dir(&ctx.data_dir)),
+            true,
+        ),
         Result::new("job_nesting", check_job_nesting(), false),
     ]
 }
@@ -133,7 +147,10 @@ fn check_handle_inheritance() -> io::Result<String> {
         ))
     } else {
         let list: Vec<String> = inheritable.iter().map(|v| format!("0x{v:x}")).collect();
-        Err(io::Error::other(format!("inheritable handles: {}", list.join(", "))))
+        Err(io::Error::other(format!(
+            "inheritable handles: {}",
+            list.join(", ")
+        )))
     }
 }
 
@@ -149,10 +166,14 @@ fn check_service_sid(ctx: &RunContext) -> io::Result<String> {
         Ok(format!("{sid} present as {role}"))
     } else {
         let hint = match ctx.profile {
-            ServiceProfile::System => "set the service SID type to unrestricted (sc sidtype wrapd unrestricted)",
+            ServiceProfile::System => {
+                "set the service SID type to unrestricted (sc sidtype wrapd unrestricted)"
+            }
             ServiceProfile::Virtual => "the service must run as NT SERVICE\\wrapd",
         };
-        Err(io::Error::other(format!("process token lacks {sid}: {hint}")))
+        Err(io::Error::other(format!(
+            "process token lacks {sid}: {hint}"
+        )))
     }
 }
 
@@ -173,9 +194,7 @@ fn probe_dir(data_dir: &Path) -> PathBuf {
 /// Returns the failing step's error.
 pub fn check_append_flush(dir: &Path) -> io::Result<String> {
     let path = dir.join(format!(".wrapd-flush-probe-{}", std::process::id()));
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide_nul();
+    let wide: Vec<u16> = path.as_os_str().encode_wide_nul();
     // DELETE is needed only for FILE_FLAG_DELETE_ON_CLOSE; it grants no write access.
     // SAFETY: `wide` is NUL-terminated; the handle is owned below and non-inheritable (no SA).
     let raw = unsafe {
@@ -198,7 +217,9 @@ pub fn check_append_flush(dir: &Path) -> io::Result<String> {
         .map_err(io::Error::other)?;
     // SAFETY: `file` is open.
     unsafe { FlushFileBuffers(file.as_win32()) }.map_err(|e| {
-        io::Error::other(format!("FlushFileBuffers on an append-only handle failed: {e}"))
+        io::Error::other(format!(
+            "FlushFileBuffers on an append-only handle failed: {e}"
+        ))
     })?;
     drop(file);
     Ok(format!("append + flush ok in {}", dir.display()))
@@ -240,7 +261,9 @@ fn check_job_nesting() -> io::Result<String> {
             .map_err(io::Error::other)?;
         // SAFETY: `probe_a` is a process handle we own.
         if unsafe { WaitForSingleObject(probe_a.as_win32(), PROBE_WAIT_MS) } != WAIT_OBJECT_0 {
-            return Err(io::Error::other("execute-job termination did not end its probe"));
+            return Err(io::Error::other(
+                "execute-job termination did not end its probe",
+            ));
         }
         let mut code = 0u32;
         // SAFETY: `probe_b` is a process handle we own; `code` is a valid out-pointer.
@@ -253,9 +276,8 @@ fn check_job_nesting() -> io::Result<String> {
         Ok("job list [session, execute] nests correctly; execute termination is isolated".into())
     })();
     terminate(&session);
-    outcome.map_err(|e| {
-        io::Error::other(format!("{e}; execute will fail with internal on this host"))
-    })
+    outcome
+        .map_err(|e| io::Error::other(format!("{e}; execute will fail with internal on this host")))
 }
 
 /// A fresh unnamed Job Object with `KILL_ON_JOB_CLOSE`, so a failed test leaks nothing.
@@ -303,7 +325,10 @@ fn spawn_probe(jobs: &[HANDLE]) -> io::Result<OwnedHandle> {
     }
     let app = format!("{}\\cmd.exe", String::from_utf16_lossy(&sysdir[..n]));
     let app_w: Vec<u16> = app.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut cmd_w: Vec<u16> = "cmd.exe /c exit 0".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut cmd_w: Vec<u16> = "cmd.exe /c exit 0"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     let mut size = 0usize;
     // SAFETY: sizing probe with a null list.

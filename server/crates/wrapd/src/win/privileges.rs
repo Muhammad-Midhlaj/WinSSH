@@ -194,8 +194,14 @@ impl Drop for ThreadPrivilege {
 fn open_process_token() -> io::Result<OwnedHandle> {
     let mut h = HANDLE::default();
     // SAFETY: pseudo-handle for the current process; `h` is a valid out-pointer.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &mut h) }
-        .map_err(io::Error::other)?;
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
+            &mut h,
+        )
+    }
+    .map_err(io::Error::other)?;
     // SAFETY: `h` is a token handle we now own.
     Ok(unsafe { from_win32(h) })
 }
@@ -224,8 +230,7 @@ fn adjust(token: HANDLE, entries: &[LUID_AND_ATTRIBUTES]) -> io::Result<()> {
     }
     // TOKEN_PRIVILEGES is a DWORD count followed by a variable array; build it in a u64 buffer so
     // the LUIDs inside are aligned.
-    let bytes = size_of::<u32>().next_multiple_of(4)
-        + std::mem::size_of_val(entries);
+    let bytes = size_of::<u32>().next_multiple_of(4) + std::mem::size_of_val(entries);
     let bytes = bytes.max(size_of::<TOKEN_PRIVILEGES>());
     let mut buf = vec![0u64; bytes.div_ceil(8)];
     let tp = buf.as_mut_ptr() as *mut TOKEN_PRIVILEGES;
@@ -239,16 +244,16 @@ fn adjust(token: HANDLE, entries: &[LUID_AND_ATTRIBUTES]) -> io::Result<()> {
         AdjustTokenPrivileges(token, false, Some(tp), 0, None, None).map_err(io::Error::other)?;
         // AdjustTokenPrivileges succeeds with ERROR_NOT_ALL_ASSIGNED when a privilege is not held.
         if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
-            return Err(io::Error::from_raw_os_error(ERROR_NOT_ALL_ASSIGNED.0 as i32));
+            return Err(io::Error::from_raw_os_error(
+                ERROR_NOT_ALL_ASSIGNED.0 as i32,
+            ));
         }
     }
     Ok(())
 }
 
 /// Every privilege in `token`: `(luid, name, attributes)`.
-fn list_privileges(
-    token: HANDLE,
-) -> io::Result<Vec<(LUID, String, TOKEN_PRIVILEGES_ATTRIBUTES)>> {
+fn list_privileges(token: HANDLE) -> io::Result<Vec<(LUID, String, TOKEN_PRIVILEGES_ATTRIBUTES)>> {
     let mut len = 0u32;
     // SAFETY: sizing probe.
     let _ = unsafe { GetTokenInformation(token, TokenPrivileges, None, 0, &mut len) };
@@ -297,14 +302,24 @@ fn lookup_name(luid: &LUID) -> io::Result<String> {
     let mut len = buf.len() as u32;
     // SAFETY: `buf` has `len` units; `len` receives the length written (or required).
     let first = unsafe {
-        LookupPrivilegeNameW(PCWSTR::null(), luid, Some(PWSTR(buf.as_mut_ptr())), &mut len)
+        LookupPrivilegeNameW(
+            PCWSTR::null(),
+            luid,
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
     };
     if first.is_err() {
         buf = vec![0u16; len as usize + 1];
         len = buf.len() as u32;
         // SAFETY: as above with the larger buffer.
         unsafe {
-            LookupPrivilegeNameW(PCWSTR::null(), luid, Some(PWSTR(buf.as_mut_ptr())), &mut len)
+            LookupPrivilegeNameW(
+                PCWSTR::null(),
+                luid,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+            )
         }
         .map_err(io::Error::other)?;
     }

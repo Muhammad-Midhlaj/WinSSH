@@ -20,7 +20,9 @@ use wrap_proto::frame::{read_frame, write_frame, Caps, SeqTracker};
 use wrap_proto::ids::RequestId;
 use wrap_proto::limits;
 use wrap_proto::messages::{RelaySealReq, RelaySealRes};
-use wrap_relay::config::{AuditSection, Config, LimitsSection, RelaySection, TlsSection, TlsVersion};
+use wrap_relay::config::{
+    AuditSection, Config, LimitsSection, RelaySection, TlsSection, TlsVersion,
+};
 use wrapd::app::{self, StopRequest};
 use wrapd::cert::{Issued, TestPki};
 use wrapd::identity::RunMode;
@@ -61,7 +63,9 @@ struct Outer {
 
 impl Outer {
     async fn dial(addr: SocketAddr, agent: &Issued) -> Outer {
-        let tcp = TcpStream::connect(addr).await.expect("tcp connect to the relay");
+        let tcp = TcpStream::connect(addr)
+            .await
+            .expect("tcp connect to the relay");
         let stream = connector(agent)
             .connect(ServerName::try_from("edge-01").expect("server name"), tcp)
             .await
@@ -151,7 +155,10 @@ async fn execute_through_the_relay_and_countersign_a_seal() {
         .to_owned();
     let mut data_conn = Outer::dial(relay_addr, &pki.agent).await;
     let paired = data_conn
-        .call("relay_data", json!({"pairing_id": pairing_id, "role": "agent"}))
+        .call(
+            "relay_data",
+            json!({"pairing_id": pairing_id, "role": "agent"}),
+        )
         .await;
     assert_eq!(paired.ok, Some(true), "relay_data: {:?}", paired.err);
     assert_eq!(paired.body["paired"], json!(true));
@@ -212,22 +219,30 @@ async fn execute_through_the_relay_and_countersign_a_seal() {
     let relay_leaf = CertificateDer::from(pki.relay.cert_der.clone());
     wrap_relay::countersign::verify(&relay_leaf, &host_uri.to_string(), &req, &res)
         .expect("the countersignature verifies");
-    let relay_side = wrap_relay::audit::countersigns_for(&relay_dir.join("audit"), &host_uri.to_string())
-        .expect("relay countersign export");
+    let relay_side =
+        wrap_relay::audit::countersigns_for(&relay_dir.join("audit"), &host_uri.to_string())
+            .expect("relay countersign export");
     assert!(
-        relay_side.iter().any(|r| r.get("seal_seq") == Some(&json!(seal.seq))
-            && r.get("seq") == Some(&json!(res.relay_audit_seq))
-            && r.get("refused") == Some(&json!(false))),
+        relay_side
+            .iter()
+            .any(|r| r.get("seal_seq") == Some(&json!(seal.seq))
+                && r.get("seq") == Some(&json!(res.relay_audit_seq))
+                && r.get("refused") == Some(&json!(false))),
         "relay countersign records: {relay_side:?}"
     );
 
     // Requests that came through the relay say so in their audit peer (15.5).
     let request = host_records(&data.join("audit"))
         .into_iter()
-        .find(|r| r.get("type") == Some(&json!("request")) && r.get("op") == Some(&json!("execute")))
+        .find(|r| {
+            r.get("type") == Some(&json!("request")) && r.get("op") == Some(&json!("execute"))
+        })
         .expect("request record");
     assert!(request["peer"]["relay_id"].is_string(), "{request:?}");
-    assert_eq!(request["peer"]["relay_peer"], json!(pki.agent.uri.as_ref().expect("agent URI").to_string()));
+    assert_eq!(
+        request["peer"]["relay_peer"],
+        json!(pki.agent.uri.as_ref().expect("agent URI").to_string())
+    );
 
     let gid = c.request("goodbye", json!({"reason": "done"}), &[]).await;
     assert_eq!(c.response(gid).await.ok, Some(true));

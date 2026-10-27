@@ -26,12 +26,12 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_BAD_EXE_FORMAT, ERROR_ELEVATION_REQUIRED, ERROR_FILE_NOT_FOUND,
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
-    ERROR_PRIVILEGE_NOT_HELD, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_INFO_LENGTH_MISMATCH,
-    STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_PRIVILEGE_NOT_HELD, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
+    STATUS_INFO_LENGTH_MISMATCH, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, LookupAccountSidW, RevertToSelf, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    GetTokenInformation, LookupAccountSidW, RevertToSelf, TokenUser, SID_NAME_USE, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -41,12 +41,14 @@ use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY
 use windows::Win32::System::Threading::{
     CreateProcessAsUserW, DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessTimes,
     InitializeProcThreadAttributeList, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    RegisterWaitForSingleObject, ResumeThread, TerminateProcess, UnregisterWaitEx, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_ACCESS_RIGHTS,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, STARTF_USESTDHANDLES, STARTUPINFOEXW, WT_EXECUTEONLYONCE,
+    RegisterWaitForSingleObject, ResumeThread, TerminateProcess, UnregisterWaitEx,
+    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, WT_EXECUTEONLYONCE,
 };
 use wrap_proto::envelope::{ErrorCode, ErrorObject};
 use wrap_proto::limits;
@@ -190,10 +192,25 @@ impl AttributeList {
     }
 
     /// `UpdateProcThreadAttribute`; `value` must outlive the `CreateProcess` call.
-    fn add(&mut self, attribute: u32, value: *const c_void, size: usize) -> Result<(), windows::core::Error> {
+    fn add(
+        &mut self,
+        attribute: u32,
+        value: *const c_void,
+        size: usize,
+    ) -> Result<(), windows::core::Error> {
         // SAFETY: the list was initialised with room for this attribute; the caller keeps
         // `value` alive until the process is created.
-        unsafe { UpdateProcThreadAttribute(self.list, 0, attribute as usize, Some(value), size, None, None) }
+        unsafe {
+            UpdateProcThreadAttribute(
+                self.list,
+                0,
+                attribute as usize,
+                Some(value),
+                size,
+                None,
+                None,
+            )
+        }
     }
 }
 
@@ -217,8 +234,25 @@ fn wide_nul(s: &OsStr) -> Vec<u16> {
 /// The three child pipe ends are closed before returning, whatever the outcome, so the
 /// parent's read ends see EOF when the child exits.
 pub fn spawn(spec: SpawnSpec) -> Result<Child, SpawnError> {
-    let SpawnSpec { application, command_line, cwd, env, token, desktop, jobs, stdio, prefer_system32 } = spec;
-    let StdioPipes { child_stdin, child_stdout, child_stderr, stdin_w, stdout_r, stderr_r } = stdio;
+    let SpawnSpec {
+        application,
+        command_line,
+        cwd,
+        env,
+        token,
+        desktop,
+        jobs,
+        stdio,
+        prefer_system32,
+    } = spec;
+    let StdioPipes {
+        child_stdin,
+        child_stdout,
+        child_stderr,
+        stdin_w,
+        stdout_r,
+        stderr_r,
+    } = stdio;
 
     // 16.4: `CreateProcessAsUserW` runs with the service's own token on this thread. On a thread
     // that is not impersonating this is a no-op.
@@ -232,7 +266,11 @@ pub fn spawn(spec: SpawnSpec) -> Result<Child, SpawnError> {
     let cwd_w = wide_nul(cwd.as_os_str());
     let mut desktop_w = wide_nul(OsStr::new(&desktop));
     let env_block = env::to_block(&env);
-    let inherit = [child_stdin.as_win32(), child_stdout.as_win32(), child_stderr.as_win32()];
+    let inherit = [
+        child_stdin.as_win32(),
+        child_stdout.as_win32(),
+        child_stderr.as_win32(),
+    ];
     let mitigation: u64 = MITIGATION_PREFER_SYSTEM32_ALWAYS_ON;
 
     let mut use_job_list = !jobs.is_empty();
@@ -253,11 +291,19 @@ pub fn spawn(spec: SpawnSpec) -> Result<Child, SpawnError> {
             }
         }
         attrs
-            .add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit.as_ptr().cast::<c_void>(), inherit.len() * size_of::<HANDLE>())
+            .add(
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherit.as_ptr().cast::<c_void>(),
+                inherit.len() * size_of::<HANDLE>(),
+            )
             .map_err(|e| SpawnError::from_code(win32_code(&e)))?;
         if prefer_system32 {
             attrs
-                .add(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, (&mitigation as *const u64).cast::<c_void>(), size_of::<u64>())
+                .add(
+                    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+                    (&mitigation as *const u64).cast::<c_void>(),
+                    size_of::<u64>(),
+                )
                 .map_err(|e| SpawnError::from_code(win32_code(&e)))?;
         }
 
@@ -302,7 +348,8 @@ pub fn spawn(spec: SpawnSpec) -> Result<Child, SpawnError> {
         };
         if let Err(e) = created {
             let code = win32_code(&e);
-            if use_job_list && (code == ERROR_NOT_SUPPORTED.0 || code == ERROR_INVALID_PARAMETER.0) {
+            if use_job_list && (code == ERROR_NOT_SUPPORTED.0 || code == ERROR_INVALID_PARAMETER.0)
+            {
                 tracing::warn!(code, "CreateProcessAsUserW rejected the job list; using the suspended-assign fallback (12.3)");
                 use_job_list = false;
                 continue;
@@ -319,9 +366,14 @@ pub fn spawn(spec: SpawnSpec) -> Result<Child, SpawnError> {
                 // SAFETY: both handles are valid; the process is suspended.
                 if let Err(e) = unsafe { AssignProcessToJobObject(*job, process.as_win32()) } {
                     let code = win32_code(&e);
-                    tracing::error!(code, "AssignProcessToJobObject failed; terminating the suspended child");
+                    tracing::error!(
+                        code,
+                        "AssignProcessToJobObject failed; terminating the suspended child"
+                    );
                     // SAFETY: our own suspended child; it never ran.
-                    let _ = unsafe { TerminateProcess(process.as_win32(), crate::win::job::TERMINATE_EXIT_CODE) };
+                    let _ = unsafe {
+                        TerminateProcess(process.as_win32(), crate::win::job::TERMINATE_EXIT_CODE)
+                    };
                     return Err(SpawnError::Other(code));
                 }
             }
@@ -329,7 +381,9 @@ pub fn spawn(spec: SpawnSpec) -> Result<Child, SpawnError> {
             if unsafe { ResumeThread(thread.as_win32()) } == u32::MAX {
                 let code = io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
                 // SAFETY: our own child; it never ran.
-                let _ = unsafe { TerminateProcess(process.as_win32(), crate::win::job::TERMINATE_EXIT_CODE) };
+                let _ = unsafe {
+                    TerminateProcess(process.as_win32(), crate::win::job::TERMINATE_EXIT_CODE)
+                };
                 return Err(SpawnError::Other(code));
             }
         }
@@ -337,7 +391,13 @@ pub fn spawn(spec: SpawnSpec) -> Result<Child, SpawnError> {
         drop(attrs);
         // The child ends are dropped here (end of scope) so that the parent's read ends
         // observe EOF when the child exits.
-        return Ok(Child { pid: pi.dwProcessId, process, stdin_w, stdout_r, stderr_r });
+        return Ok(Child {
+            pid: pi.dwProcessId,
+            process,
+            stdin_w,
+            stdout_r,
+            stderr_r,
+        });
     }
 }
 
@@ -376,7 +436,9 @@ pub fn quote_arg(arg: &str, out: &mut String) {
 /// [`quote_arg`]. `program_display` is the plain canonical path without the `\\?\` prefix
 /// (13.4 step 7). The caller enforces the length rule with [`command_line_utf16_len`].
 pub fn build_command_line(program_display: &str, args: &[String]) -> String {
-    let mut out = String::with_capacity(program_display.len() + 2 + args.iter().map(|a| a.len() + 3).sum::<usize>());
+    let mut out = String::with_capacity(
+        program_display.len() + 2 + args.iter().map(|a| a.len() + 3).sum::<usize>(),
+    );
     quote_arg(program_display, &mut out);
     for arg in args {
         out.push(' ');
@@ -470,7 +532,9 @@ const FALLBACK_POLL_MS: u64 = 50;
 /// wait.
 pub async fn wait(process: &OwnedHandle) {
     let (tx, rx) = oneshot::channel::<()>();
-    let ctx = Box::into_raw(Box::new(WaitCtx { tx: Mutex::new(Some(tx)) }));
+    let ctx = Box::into_raw(Box::new(WaitCtx {
+        tx: Mutex::new(Some(tx)),
+    }));
     let mut wait_handle = HANDLE::default();
     // SAFETY: `wait_handle` is a valid out-pointer; `ctx` stays allocated until the
     // registration guard frees it; the process handle is borrowed for the whole future.
@@ -486,7 +550,10 @@ pub async fn wait(process: &OwnedHandle) {
     };
     match registered {
         Ok(()) => {
-            let _registration = WaitRegistration { handle: wait_handle, ctx };
+            let _registration = WaitRegistration {
+                handle: wait_handle,
+                ctx,
+            };
             let _ = rx.await;
         }
         Err(e) => {
@@ -523,8 +590,13 @@ fn process_times(process: HANDLE) -> io::Result<(u64, u64, u64)> {
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
     // SAFETY: four valid out-pointers; the caller owns the process handle.
-    unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) }.map_err(to_io)?;
-    Ok((filetime_u64(creation), filetime_u64(kernel), filetime_u64(user)))
+    unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) }
+        .map_err(to_io)?;
+    Ok((
+        filetime_u64(creation),
+        filetime_u64(kernel),
+        filetime_u64(user),
+    ))
 }
 
 /// Creation time as a Windows `FILETIME` value (9.7 `start_ft`, the 9.8 kill guard).
@@ -558,9 +630,18 @@ pub fn image_path(process: HANDLE) -> io::Result<String> {
         let mut buf = vec![0u16; capacity as usize];
         let mut len = capacity;
         // SAFETY: `buf` holds `len` code units; `len` is updated to the written length.
-        match unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) } {
+        match unsafe {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        } {
             Ok(()) => return Ok(String::from_utf16_lossy(&buf[..len as usize])),
-            Err(e) if win32_code(&e) == ERROR_INSUFFICIENT_BUFFER.0 && capacity < MAX_IMAGE_PATH => {
+            Err(e)
+                if win32_code(&e) == ERROR_INSUFFICIENT_BUFFER.0 && capacity < MAX_IMAGE_PATH =>
+            {
                 capacity = (capacity * 2).min(MAX_IMAGE_PATH);
             }
             Err(e) => return Err(to_io(e)),
@@ -585,8 +666,16 @@ pub fn user_of(process: HANDLE) -> io::Result<String> {
     }
     let mut buf = vec![0u64; (len as usize).div_ceil(size_of::<u64>())];
     // SAFETY: `buf` is at least `len` bytes and 8-byte aligned.
-    unsafe { GetTokenInformation(token.as_win32(), TokenUser, Some(buf.as_mut_ptr().cast::<c_void>()), len, &mut len) }
-        .map_err(to_io)?;
+    unsafe {
+        GetTokenInformation(
+            token.as_win32(),
+            TokenUser,
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            len,
+            &mut len,
+        )
+    }
+    .map_err(to_io)?;
     // SAFETY: the kernel filled a TOKEN_USER at the start of `buf`; its SID pointer points into
     // the same buffer, which outlives the lookups below.
     let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
@@ -595,7 +684,17 @@ pub fn user_of(process: HANDLE) -> io::Result<String> {
     let mut domain_len = 0u32;
     let mut use_ = SID_NAME_USE::default();
     // SAFETY: a size query with no buffers.
-    let _ = unsafe { LookupAccountSidW(PCWSTR::null(), sid, None, &mut name_len, None, &mut domain_len, &mut use_) };
+    let _ = unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            None,
+            &mut name_len,
+            None,
+            &mut domain_len,
+            &mut use_,
+        )
+    };
     if name_len == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -616,7 +715,11 @@ pub fn user_of(process: HANDLE) -> io::Result<String> {
     .map_err(to_io)?;
     let name = String::from_utf16_lossy(&name[..name_len as usize]);
     let domain = String::from_utf16_lossy(&domain[..domain_len as usize]);
-    Ok(if domain.is_empty() { name } else { format!("{domain}\\{name}") })
+    Ok(if domain.is_empty() {
+        name
+    } else {
+        format!("{domain}\\{name}")
+    })
 }
 
 /// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION [| PROCESS_TERMINATE])`, non-inheritable
@@ -655,12 +758,19 @@ pub fn snapshot() -> io::Result<Vec<RawProcess>> {
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(to_io)?;
     // SAFETY: a handle just returned by `CreateToolhelp32Snapshot`.
     let snap = unsafe { from_win32(snap) };
-    let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
     let mut out = Vec::new();
     // SAFETY: `entry` is a valid, sized out-struct.
     let mut r = unsafe { Process32FirstW(snap.as_win32(), &mut entry) };
     while r.is_ok() {
-        let end = entry.szExeFile.iter().position(|&u| u == 0).unwrap_or(entry.szExeFile.len());
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&u| u == 0)
+            .unwrap_or(entry.szExeFile.len());
         out.push(RawProcess {
             pid: entry.th32ProcessID,
             ppid: entry.th32ParentProcessID,
@@ -704,7 +814,13 @@ pub fn command_line(process: HANDLE) -> io::Result<Option<String>> {
         let mut ret = 0u32;
         // SAFETY: `buf` is at least `len` bytes and 8-byte aligned; `ret` is a valid out-pointer.
         let status = unsafe {
-            NtQueryInformationProcess(process, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr().cast::<c_void>(), len, &mut ret)
+            NtQueryInformationProcess(
+                process,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr().cast::<c_void>(),
+                len,
+                &mut ret,
+            )
         };
         if status == STATUS_INFO_LENGTH_MISMATCH {
             if ret <= len {
@@ -788,9 +904,15 @@ mod tests {
 
     #[test]
     fn command_line_is_program_then_quoted_args() {
-        assert_eq!(build_command_line(r"C:\Windows\System32\cmd.exe", &[]), r"C:\Windows\System32\cmd.exe");
         assert_eq!(
-            build_command_line(r"C:\Program Files\Git\bin\git.exe", &s(&["log", "--format=%H %s", ""])),
+            build_command_line(r"C:\Windows\System32\cmd.exe", &[]),
+            r"C:\Windows\System32\cmd.exe"
+        );
+        assert_eq!(
+            build_command_line(
+                r"C:\Program Files\Git\bin\git.exe",
+                &s(&["log", "--format=%H %s", ""])
+            ),
             "\"C:\\Program Files\\Git\\bin\\git.exe\" log \"--format=%H %s\" \"\""
         );
         assert_eq!(
@@ -805,7 +927,11 @@ mod tests {
         let long = "x".repeat(limits::MAX_CMDLINE_UTF16);
         assert!(command_line_fits(&long));
         assert!(!command_line_fits(&(long + "y")));
-        assert_eq!(command_line_utf16_len("𝄞"), 2, "surrogate pairs count twice");
+        assert_eq!(
+            command_line_utf16_len("𝄞"),
+            2,
+            "surrogate pairs count twice"
+        );
     }
 
     #[test]
@@ -817,10 +943,22 @@ mod tests {
         assert_eq!(SpawnError::from_code(193), SpawnError::BadExeFormat);
         assert_eq!(SpawnError::from_code(1314), SpawnError::PrivilegeNotHeld);
         assert_eq!(SpawnError::from_code(1816), SpawnError::Other(1816));
-        assert_eq!(ErrorObject::from(SpawnError::ElevationRequired).code, ErrorCode::ElevationRequired);
-        assert_eq!(ErrorObject::from(SpawnError::PathNotFound).code, ErrorCode::NotFound);
-        assert_eq!(ErrorObject::from(SpawnError::AccessDenied).code, ErrorCode::PathDenied);
-        assert_eq!(ErrorObject::from(SpawnError::Other(1)).code, ErrorCode::Internal);
+        assert_eq!(
+            ErrorObject::from(SpawnError::ElevationRequired).code,
+            ErrorCode::ElevationRequired
+        );
+        assert_eq!(
+            ErrorObject::from(SpawnError::PathNotFound).code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            ErrorObject::from(SpawnError::AccessDenied).code,
+            ErrorCode::PathDenied
+        );
+        assert_eq!(
+            ErrorObject::from(SpawnError::Other(1)).code,
+            ErrorCode::Internal
+        );
     }
 
     #[test]
@@ -860,10 +998,20 @@ mod tests {
         use crate::win::job::{JobLimits, JobObject};
         let session = JobObject::new_session(&JobLimits::default()).unwrap();
         let exec = JobObject::new_execute(limits::MAX_PROCESSES).unwrap();
-        let child = spawn(spec_for("/c echo %WRAP_TEST% & exit 7", vec![session.raw(), exec.raw()])).expect("spawn");
+        let child = spawn(spec_for(
+            "/c echo %WRAP_TEST% & exit 7",
+            vec![session.raw(), exec.raw()],
+        ))
+        .expect("spawn");
         child.stdin_w.close();
-        assert!(session.contains(child.process.as_win32()).unwrap(), "12.3: member of the session job");
-        assert!(exec.contains(child.process.as_win32()).unwrap(), "12.3: member of the execute job");
+        assert!(
+            session.contains(child.process.as_win32()).unwrap(),
+            "12.3: member of the session job"
+        );
+        assert!(
+            exec.contains(child.process.as_win32()).unwrap(),
+            "12.3: member of the execute job"
+        );
         let mut out = Vec::new();
         let mut buf = [0u8; 256];
         loop {
@@ -874,14 +1022,20 @@ mod tests {
             out.extend_from_slice(&buf[..n]);
         }
         assert_eq!(String::from_utf8_lossy(&out).trim(), "1");
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(wait(&child.process));
         assert_eq!(exit_code(child.process.as_win32()).unwrap(), Some(7));
         assert!(creation_time(child.process.as_win32()).unwrap() > 0);
         // QueryFullProcessImageNameW fails with ERROR_GEN_FAILURE (31) once a process has exited,
         // so the image path is checked on a live process: this test's own.
         let me = open_limited(std::process::id(), false).unwrap();
-        assert!(image_path(me.as_win32()).unwrap().to_ascii_lowercase().ends_with(".exe"));
+        assert!(image_path(me.as_win32())
+            .unwrap()
+            .to_ascii_lowercase()
+            .ends_with(".exe"));
         assert!(user_of(child.process.as_win32()).unwrap().contains('\\'));
     }
 
@@ -891,12 +1045,22 @@ mod tests {
         use crate::win::job::{JobLimits, JobObject, TERMINATE_EXIT_CODE};
         let session = JobObject::new_session(&JobLimits::default()).unwrap();
         let exec = JobObject::new_execute(limits::MAX_PROCESSES).unwrap();
-        let child = spawn(spec_for("/c ping -n 30 127.0.0.1 > nul", vec![session.raw(), exec.raw()])).expect("spawn");
+        let child = spawn(spec_for(
+            "/c ping -n 30 127.0.0.1 > nul",
+            vec![session.raw(), exec.raw()],
+        ))
+        .expect("spawn");
         assert_eq!(exit_code(child.process.as_win32()).unwrap(), None);
         exec.terminate(TERMINATE_EXIT_CODE).unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(wait(&child.process));
-        assert_eq!(exit_code(child.process.as_win32()).unwrap(), Some(TERMINATE_EXIT_CODE));
+        assert_eq!(
+            exit_code(child.process.as_win32()).unwrap(),
+            Some(TERMINATE_EXIT_CODE)
+        );
         assert!(session.pids().unwrap().is_empty());
     }
 
@@ -912,26 +1076,43 @@ mod tests {
         let exec_b = JobObject::new_execute(limits::MAX_PROCESSES).unwrap();
         let sleeper = "/c ping -n 30 127.0.0.1 > nul";
         let a = spawn(spec_for(sleeper, vec![session.raw(), exec_a.raw()])).expect("first execute");
-        let b = spawn(spec_for(sleeper, vec![session.raw(), exec_b.raw()])).expect("second execute joins the same session");
+        let b = spawn(spec_for(sleeper, vec![session.raw(), exec_b.raw()]))
+            .expect("second execute joins the same session");
         assert!(session.contains(a.process.as_win32()).unwrap());
         assert!(session.contains(b.process.as_win32()).unwrap());
         assert!(exec_a.contains(a.process.as_win32()).unwrap());
         assert!(!exec_a.contains(b.process.as_win32()).unwrap());
         exec_a.terminate(TERMINATE_EXIT_CODE).unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(wait(&a.process));
-        assert_eq!(exit_code(a.process.as_win32()).unwrap(), Some(TERMINATE_EXIT_CODE));
-        assert_eq!(exit_code(b.process.as_win32()).unwrap(), None, "the sibling execute is untouched");
+        assert_eq!(
+            exit_code(a.process.as_win32()).unwrap(),
+            Some(TERMINATE_EXIT_CODE)
+        );
+        assert_eq!(
+            exit_code(b.process.as_win32()).unwrap(),
+            None,
+            "the sibling execute is untouched"
+        );
         session.terminate(TERMINATE_EXIT_CODE).unwrap();
         rt.block_on(wait(&b.process));
-        assert_eq!(exit_code(b.process.as_win32()).unwrap(), Some(TERMINATE_EXIT_CODE));
+        assert_eq!(
+            exit_code(b.process.as_win32()).unwrap(),
+            Some(TERMINATE_EXIT_CODE)
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn spawn_of_missing_program_is_not_found() {
         let mut spec = spec_for("/c exit 0", Vec::new());
-        spec.application = PathBuf::from(format!(r"\\?\{}", std::env::temp_dir().join("wrap-nothing.exe").display()));
+        spec.application = PathBuf::from(format!(
+            r"\\?\{}",
+            std::env::temp_dir().join("wrap-nothing.exe").display()
+        ));
         assert_eq!(spawn(spec).unwrap_err(), SpawnError::NotFound);
         let mut spec = spec_for("/c exit 0", Vec::new());
         spec.application = PathBuf::from(r"\\?\C:\wrap-does-not-exist\nothing.exe");

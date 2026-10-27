@@ -126,7 +126,10 @@ pub fn open() -> Option<EtwSink> {
 
 /// Whether the `WRAP-wrapd` publisher is registered with the Event Log service.
 fn publisher_installed() -> bool {
-    let wide: Vec<u16> = PROVIDER_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = PROVIDER_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     // SAFETY: `wide` is NUL-terminated; local session; the handle is closed below.
     match unsafe { EvtOpenPublisherMetadata(None, PCWSTR(wide.as_ptr()), PCWSTR::null(), 0, 0) } {
         Ok(h) => {

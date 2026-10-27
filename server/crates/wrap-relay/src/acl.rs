@@ -237,14 +237,20 @@ mod tests {
         assert!(!glob_match("wrap://agent/ci-*", "wrap://agent/cj-07"));
         assert!(glob_match("wrap://agent/ci-??", "wrap://agent/ci-07"));
         assert!(!glob_match("wrap://agent/ci-??", "wrap://agent/ci-7"));
-        assert!(!glob_match("wrap://*", "wrap://agent/ci-07"), "* never crosses /");
+        assert!(
+            !glob_match("wrap://*", "wrap://agent/ci-07"),
+            "* never crosses /"
+        );
         assert!(glob_match("wrap://*/ci-07", "wrap://agent/ci-07"));
         assert!(glob_match("*", "abc"));
         assert!(!glob_match("*", "a/b"));
         assert!(glob_match("a*b*c", "aXXbYYc"));
         assert!(!glob_match("a*b*c", "aXXbYY"));
         assert!(glob_match("wrap://host/build-07", "wrap://host/build-07"));
-        assert!(!glob_match("wrap://host/build-07", "wrap://host/Build-07"), "case-sensitive");
+        assert!(
+            !glob_match("wrap://host/build-07", "wrap://host/Build-07"),
+            "case-sensitive"
+        );
         assert!(glob_match("", ""));
         assert!(!glob_match("", "a"));
         assert!(glob_match("**", "abc"));
@@ -274,17 +280,31 @@ host  = "wrap://host/prod-*"
         .unwrap();
         assert_eq!(acl.default, AclDefault::Deny);
         assert!(acl.allows(&uri("wrap://agent/ci-07"), &uri("wrap://host/build-07")));
-        assert!(!acl.allows(&uri("wrap://agent/ci-07"), &uri("wrap://host/prod-01")), "no rule, default deny");
-        assert!(!acl.allows(&uri("wrap://agent/deploy-01"), &uri("wrap://host/prod-01")), "explicit deny stops evaluation");
+        assert!(
+            !acl.allows(&uri("wrap://agent/ci-07"), &uri("wrap://host/prod-01")),
+            "no rule, default deny"
+        );
+        assert!(
+            !acl.allows(&uri("wrap://agent/deploy-01"), &uri("wrap://host/prod-01")),
+            "explicit deny stops evaluation"
+        );
         assert!(acl.allows(&uri("wrap://agent/deploy-02"), &uri("wrap://host/prod-01")));
 
         let allow_all = Acl::allow_all();
         assert!(allow_all.allows(&uri("wrap://agent/x"), &uri("wrap://host/y")));
-        let default_allow = Acl::parse("[[pair]]\nagent = \"wrap://agent/a\"\nhost = \"wrap://host/b\"\nallow = false\n", Path::new("x")).unwrap();
+        let default_allow = Acl::parse(
+            "[[pair]]\nagent = \"wrap://agent/a\"\nhost = \"wrap://host/b\"\nallow = false\n",
+            Path::new("x"),
+        )
+        .unwrap();
         assert!(!default_allow.allows(&uri("wrap://agent/a"), &uri("wrap://host/b")));
         assert!(default_allow.allows(&uri("wrap://agent/a"), &uri("wrap://host/c")));
         assert!(Acl::parse("default = \"maybe\"", Path::new("x")).is_err());
-        assert!(Acl::parse("[[pair]]\nagent = \"a\"\nhost = \"b\"\nextra = 1\n", Path::new("x")).is_err());
+        assert!(Acl::parse(
+            "[[pair]]\nagent = \"a\"\nhost = \"b\"\nextra = 1\n",
+            Path::new("x")
+        )
+        .is_err());
     }
 
     #[test]
@@ -306,11 +326,18 @@ host  = "wrap://host/prod-*"
 
         fs::write(&path, "default = \"garbage\"\n").unwrap();
         let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        f.set_modified(later + std::time::Duration::from_secs(5)).unwrap();
+        f.set_modified(later + std::time::Duration::from_secs(5))
+            .unwrap();
         assert!(state.reload_if_changed().is_err());
-        assert!(state.allows(&uri("wrap://agent/a"), &uri("wrap://host/b")), "last-known-good stays");
+        assert!(
+            state.allows(&uri("wrap://agent/a"), &uri("wrap://host/b")),
+            "last-known-good stays"
+        );
 
-        assert!(AclState::open(Some(&dir.path().join("missing.toml"))).is_err(), "startup error");
+        assert!(
+            AclState::open(Some(&dir.path().join("missing.toml"))).is_err(),
+            "startup error"
+        );
         let none = AclState::open(None).unwrap();
         assert!(none.allows(&uri("wrap://agent/a"), &uri("wrap://host/b")));
         assert!(!none.reload_if_changed().unwrap());

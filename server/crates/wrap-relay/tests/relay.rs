@@ -25,7 +25,9 @@ use wrap_proto::frame::{read_frame, write_frame, Caps, FrameError, SeqTracker};
 use wrap_proto::ids::RequestId;
 use wrap_proto::limits;
 use wrap_proto::messages::{RelaySealReq, RelaySealRes};
-use wrap_relay::config::{AuditSection, Config, LimitsSection, RelaySection, TlsSection, TlsVersion};
+use wrap_relay::config::{
+    AuditSection, Config, LimitsSection, RelaySection, TlsSection, TlsVersion,
+};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -80,7 +82,8 @@ impl ServerCertVerifier for RelayVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let general = |e: String| rustls::Error::General(e);
         let ee = webpki::EndEntityCert::try_from(end_entity).map_err(|e| general(e.to_string()))?;
-        let anchor = webpki::anchor_from_trusted_cert(&self.root).map_err(|e| general(e.to_string()))?;
+        let anchor =
+            webpki::anchor_from_trusted_cert(&self.root).map_err(|e| general(e.to_string()))?;
         ee.verify_for_usage(
             webpki::ALL_VERIFICATION_ALGS,
             &[anchor],
@@ -91,10 +94,14 @@ impl ServerCertVerifier for RelayVerifier {
             None,
         )
         .map_err(|e| general(e.to_string()))?;
-        let (_, cert) = x509_parser::parse_x509_certificate(end_entity).map_err(|e| general(e.to_string()))?;
+        let (_, cert) =
+            x509_parser::parse_x509_certificate(end_entity).map_err(|e| general(e.to_string()))?;
         let uri = wrap_relay::tls::single_wrap_uri(&cert).map_err(general)?;
         if uri.to_string() != self.expected_uri {
-            return Err(general(format!("relay URI {uri} is not {}", self.expected_uri)));
+            return Err(general(format!(
+                "relay URI {uri} is not {}",
+                self.expected_uri
+            )));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -105,7 +112,12 @@ impl ServerCertVerifier for RelayVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
@@ -114,11 +126,18 @@ impl ServerCertVerifier for RelayVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -132,7 +151,9 @@ async fn try_dial(addr: SocketAddr, name: &str) -> std::io::Result<Conn> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let chain = wrap_relay::tls::read_certs(&fixture(&format!("{name}.crt"))).unwrap();
     let key = wrap_relay::tls::read_key(&fixture(&format!("{name}.key"))).unwrap();
-    let root = wrap_relay::tls::read_certs(&fixture("root.crt")).unwrap().swap_remove(0);
+    let root = wrap_relay::tls::read_certs(&fixture("root.crt"))
+        .unwrap()
+        .swap_remove(0);
     let verifier = RelayVerifier {
         root,
         expected_uri: "wrap://relay/edge-01".to_owned(),
@@ -147,7 +168,9 @@ async fn try_dial(addr: SocketAddr, name: &str) -> std::io::Result<Conn> {
         .unwrap();
     let tcp = TcpStream::connect(addr).await?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
-    let stream = connector.connect(ServerName::try_from("edge-01").unwrap(), tcp).await?;
+    let stream = connector
+        .connect(ServerName::try_from("edge-01").unwrap(), tcp)
+        .await?;
     Ok(Conn {
         stream,
         out: SeqTracker::new(),
@@ -161,11 +184,14 @@ async fn dial(addr: SocketAddr, name: &str) -> Conn {
 impl Conn {
     async fn send(&mut self, mut env: Envelope) {
         env.seq = self.out.next_out();
-        write_frame(&mut self.stream, &env, &[], &Caps::default()).await.unwrap();
+        write_frame(&mut self.stream, &env, &[], &Caps::default())
+            .await
+            .unwrap();
     }
 
     async fn try_recv(&mut self) -> Result<Envelope, FrameError> {
-        match tokio::time::timeout(IO_TIMEOUT, read_frame(&mut self.stream, &Caps::default())).await {
+        match tokio::time::timeout(IO_TIMEOUT, read_frame(&mut self.stream, &Caps::default())).await
+        {
             Ok(r) => r.map(|f| f.envelope),
             Err(_) => panic!("no frame within {IO_TIMEOUT:?}"),
         }
@@ -209,14 +235,20 @@ fn audit_dir(data: &Path) -> PathBuf {
     data.join("audit")
 }
 
-async fn wait_for_record(data: &Path, pred: impl Fn(&Map<String, Value>) -> bool) -> Map<String, Value> {
+async fn wait_for_record(
+    data: &Path,
+    pred: impl Fn(&Map<String, Value>) -> bool,
+) -> Map<String, Value> {
     let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
     loop {
         let records = wrap_relay::audit::read_all(&audit_dir(data)).unwrap();
         if let Some(r) = records.into_iter().find(|r| pred(r)) {
             return r;
         }
-        assert!(tokio::time::Instant::now() < deadline, "audit record did not appear");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "audit record did not appear"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -231,10 +263,17 @@ fn types(data: &Path) -> Vec<String> {
 
 /// Registers `name` and answers the next `relay_open` in the background; returns the pairing id
 /// from the agent's `relay_connect` and the host control connection.
-async fn register_and_connect(addr: SocketAddr, host_name: &str, agent: &mut Conn) -> (String, Conn, Envelope) {
+async fn register_and_connect(
+    addr: SocketAddr,
+    host_name: &str,
+    agent: &mut Conn,
+) -> (String, Conn, Envelope) {
     let mut host = dial(addr, host_name).await;
     let res = host
-        .call("relay_register", json!({"host_id": format!("wrap://host/{host_name}"), "ttl_ms": 60000}))
+        .call(
+            "relay_register",
+            json!({"host_id": format!("wrap://host/{host_name}"), "ttl_ms": 60000}),
+        )
         .await;
     assert!(res.is_ok(), "{res:?}");
     let host_task = tokio::spawn(async move {
@@ -245,7 +284,10 @@ async fn register_and_connect(addr: SocketAddr, host_name: &str, agent: &mut Con
         (host, open)
     });
     let res = agent
-        .call("relay_connect", json!({"host_id": format!("wrap://host/{host_name}")}))
+        .call(
+            "relay_connect",
+            json!({"host_id": format!("wrap://host/{host_name}")}),
+        )
         .await;
     assert!(res.is_ok(), "{res:?}");
     let pairing_id = res.body["pairing_id"].as_str().unwrap().to_owned();
@@ -254,7 +296,9 @@ async fn register_and_connect(addr: SocketAddr, host_name: &str, agent: &mut Con
 }
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
-    (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -266,7 +310,10 @@ async fn host_and_agent_pair_bytes_flow_both_ways_and_the_audit_chain_verifies()
     let mut agent = dial(addr, "ci-07").await;
     let mut host = dial(addr, "build-07").await;
     let res = host
-        .call("relay_register", json!({"host_id": "wrap://host/build-07", "ttl_ms": 60000}))
+        .call(
+            "relay_register",
+            json!({"host_id": "wrap://host/build-07", "ttl_ms": 60000}),
+        )
         .await;
     assert!(res.is_ok(), "{res:?}");
     assert!(res.body["relay_id"].as_str().unwrap().starts_with("rl-"));
@@ -280,7 +327,9 @@ async fn host_and_agent_pair_bytes_flow_both_ways_and_the_audit_chain_verifies()
         host.send(Envelope::res_ok(&open, json!({}))).await;
         (host, open)
     });
-    let res = agent.call("relay_connect", json!({"host_id": "wrap://host/build-07"})).await;
+    let res = agent
+        .call("relay_connect", json!({"host_id": "wrap://host/build-07"}))
+        .await;
     assert!(res.is_ok(), "{res:?}");
     let pairing_id = res.body["pairing_id"].as_str().unwrap().to_owned();
     assert_eq!(pairing_id.len(), 32);
@@ -291,11 +340,19 @@ async fn host_and_agent_pair_bytes_flow_both_ways_and_the_audit_chain_verifies()
 
     // Both sides open NEW data connections (14.4); the first arriver waits for the second.
     let mut hd = dial(addr, "build-07").await;
-    hd.request("relay_data", json!({"pairing_id": pairing_id, "role": "host"})).await;
+    hd.request(
+        "relay_data",
+        json!({"pairing_id": pairing_id, "role": "host"}),
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(relay.state().registry.snapshot().pending, 1);
     let mut ad = dial(addr, "ci-07").await;
-    ad.request("relay_data", json!({"pairing_id": pairing_id, "role": "agent"})).await;
+    ad.request(
+        "relay_data",
+        json!({"pairing_id": pairing_id, "role": "agent"}),
+    )
+    .await;
     for conn in [&mut hd, &mut ad] {
         let res = conn.recv().await;
         assert!(res.is_ok(), "{res:?}");
@@ -325,14 +382,19 @@ async fn host_and_agent_pair_bytes_flow_both_ways_and_the_audit_chain_verifies()
     // The agent ends the inner session; the host sees end of stream and closes too.
     ags.shutdown().await.unwrap();
     let mut rest = Vec::new();
-    let _ = tokio::time::timeout(IO_TIMEOUT, hs.read_to_end(&mut rest)).await.unwrap();
+    let _ = tokio::time::timeout(IO_TIMEOUT, hs.read_to_end(&mut rest))
+        .await
+        .unwrap();
     assert!(rest.is_empty());
     hs.shutdown().await.unwrap();
     let close = wait_for_record(data.path(), |r| r["type"] == "close").await;
     assert_eq!(close["reason"], "agent_closed");
     assert_eq!(close["pairing_id"], pairing_id.as_str());
     assert_eq!(close["bytes_host_to_agent"], 65_536);
-    assert_eq!(close["bytes_agent_to_host"], (hello.len() + up.len()) as u64);
+    assert_eq!(
+        close["bytes_agent_to_host"],
+        (hello.len() + up.len()) as u64
+    );
     assert_eq!(relay.state().registry.snapshot().paired, 0);
 
     // Control plane: heartbeat reports the registration deadline.
@@ -343,12 +405,17 @@ async fn host_and_agent_pair_bytes_flow_both_ways_and_the_audit_chain_verifies()
     assert_eq!(hb.body["inflight"], json!([]));
 
     // Countersignatures (14.7): signed, retransmission accepted, regression refused.
-    let relay_cert = wrap_relay::tls::read_certs(&fixture("edge-01.crt")).unwrap().swap_remove(0);
+    let relay_cert = wrap_relay::tls::read_certs(&fixture("edge-01.crt"))
+        .unwrap()
+        .swap_remove(0);
     let seal4 = RelaySealReq {
         seq: 4,
-        cumulative_hash: "12f2ecdb2c9781e4bb32a8af09479f7e361abe2a888e3b1f5b4056c2ff3143a9".to_owned(),
+        cumulative_hash: "12f2ecdb2c9781e4bb32a8af09479f7e361abe2a888e3b1f5b4056c2ff3143a9"
+            .to_owned(),
     };
-    let res = host.call("relay_seal", serde_json::to_value(&seal4).unwrap()).await;
+    let res = host
+        .call("relay_seal", serde_json::to_value(&seal4).unwrap())
+        .await;
     assert!(res.is_ok(), "{res:?}");
     let signed: RelaySealRes = res.body_as().unwrap();
     wrap_relay::countersign::verify(&relay_cert, "wrap://host/build-07", &seal4, &signed).unwrap();
@@ -357,15 +424,22 @@ async fn host_and_agent_pair_bytes_flow_both_ways_and_the_audit_chain_verifies()
     assert_eq!(own["type"], "countersign");
     assert_eq!(own["seal_seq"], 4);
     assert_eq!(own["relay_ts"], signed.relay_ts);
-    let res = host.call("relay_seal", serde_json::to_value(&seal4).unwrap()).await;
+    let res = host
+        .call("relay_seal", serde_json::to_value(&seal4).unwrap())
+        .await;
     assert!(res.is_ok(), "retransmission");
     let res = host
-        .call("relay_seal", json!({"seq": 3, "cumulative_hash": "ab".repeat(32)}))
+        .call(
+            "relay_seal",
+            json!({"seq": 3, "cumulative_hash": "ab".repeat(32)}),
+        )
         .await;
     assert_eq!(err_code(&res), ErrorCode::IdConflict);
 
     // Orderly goodbye: answered, then the relay closes the control connection.
-    let res = host.call("goodbye", json!({"reason": "service_stop"})).await;
+    let res = host
+        .call("goodbye", json!({"reason": "service_stop"}))
+        .await;
     assert!(res.is_ok());
     host.expect_closed().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -376,15 +450,30 @@ async fn host_and_agent_pair_bytes_flow_both_ways_and_the_audit_chain_verifies()
     assert_eq!((summary.first_seq, summary.last_seq), (1, 7));
     assert_eq!(
         types(data.path()),
-        ["register", "connect", "pair", "close", "countersign", "countersign", "countersign"]
+        [
+            "register",
+            "connect",
+            "pair",
+            "close",
+            "countersign",
+            "countersign",
+            "countersign"
+        ]
     );
     let records = wrap_relay::audit::read_all(&audit_dir(data.path())).unwrap();
-    assert!(records.iter().all(|r| r["relay_uri"] == "wrap://relay/edge-01"));
+    assert!(records
+        .iter()
+        .all(|r| r["relay_uri"] == "wrap://relay/edge-01"));
     assert_eq!(records[1]["result"], "pending");
     assert_eq!(records[1]["agent_uri"], "wrap://agent/ci-07");
     assert_eq!(records[2]["host_id"], "wrap://host/build-07");
-    let exported = wrap_relay::audit::countersigns_for(&audit_dir(data.path()), "wrap://host/build-07").unwrap();
-    let refused: Vec<bool> = exported.iter().map(|r| r["refused"].as_bool().unwrap()).collect();
+    let exported =
+        wrap_relay::audit::countersigns_for(&audit_dir(data.path()), "wrap://host/build-07")
+            .unwrap();
+    let refused: Vec<bool> = exported
+        .iter()
+        .map(|r| r["refused"].as_bool().unwrap())
+        .collect();
     assert_eq!(refused, [false, false, true]);
 }
 
@@ -396,21 +485,35 @@ async fn class_binding_and_role_binding_are_enforced() {
 
     // An agent certificate can never register as a host (14.3).
     let mut c = dial(addr, "ci-07").await;
-    let res = c.call("relay_register", json!({"host_id": "wrap://host/build-07", "ttl_ms": 60000})).await;
+    let res = c
+        .call(
+            "relay_register",
+            json!({"host_id": "wrap://host/build-07", "ttl_ms": 60000}),
+        )
+        .await;
     assert_eq!(err_code(&res), ErrorCode::AuthFailed);
     c.expect_closed().await;
     // A host may register only its own SAN URI.
     let mut c = dial(addr, "build-07").await;
-    let res = c.call("relay_register", json!({"host_id": "wrap://host/build-08", "ttl_ms": 60000})).await;
+    let res = c
+        .call(
+            "relay_register",
+            json!({"host_id": "wrap://host/build-08", "ttl_ms": 60000}),
+        )
+        .await;
     assert_eq!(err_code(&res), ErrorCode::AuthFailed);
     c.expect_closed().await;
     // relay_connect only from agents, and only towards wrap://host/ URIs.
     let mut c = dial(addr, "build-07").await;
-    let res = c.call("relay_connect", json!({"host_id": "wrap://host/build-08"})).await;
+    let res = c
+        .call("relay_connect", json!({"host_id": "wrap://host/build-08"}))
+        .await;
     assert_eq!(err_code(&res), ErrorCode::AuthFailed);
     c.expect_closed().await;
     let mut c = dial(addr, "ci-07").await;
-    let res = c.call("relay_connect", json!({"host_id": "wrap://agent/ci-08"})).await;
+    let res = c
+        .call("relay_connect", json!({"host_id": "wrap://agent/ci-08"}))
+        .await;
     assert_eq!(err_code(&res), ErrorCode::AuthFailed);
     c.expect_closed().await;
     // A relay leaf (Relays-CA, serverAuth only) is not a dialer the relay accepts (14.1).
@@ -421,7 +524,10 @@ async fn class_binding_and_role_binding_are_enforced() {
             c.expect_closed().await;
         }
     }
-    assert!(types(data.path()).is_empty(), "nothing was registered or connected");
+    assert!(
+        types(data.path()).is_empty(),
+        "nothing was registered or connected"
+    );
 
     // Data connections are bound to the pairing's principals (14.3).
     let mut agent = dial(addr, "ci-07").await;
@@ -434,24 +540,49 @@ async fn class_binding_and_role_binding_are_enforced() {
         ("build-07", "observer", ErrorCode::BadRequest),
     ] {
         let mut d = dial(addr, name).await;
-        let res = d.call("relay_data", json!({"pairing_id": pairing_id, "role": role})).await;
+        let res = d
+            .call(
+                "relay_data",
+                json!({"pairing_id": pairing_id, "role": role}),
+            )
+            .await;
         assert_eq!(err_code(&res), code, "{name} as {role}");
         d.expect_closed().await;
     }
     let mut d = dial(addr, "ci-07").await;
-    let res = d.call("relay_data", json!({"pairing_id": "00".repeat(16), "role": "agent"})).await;
+    let res = d
+        .call(
+            "relay_data",
+            json!({"pairing_id": "00".repeat(16), "role": "agent"}),
+        )
+        .await;
     assert_eq!(err_code(&res), ErrorCode::NotFound);
     d.expect_closed().await;
     // A duplicate role is a conflict: the first host data connection waits, the second is refused.
     let mut first = dial(addr, "build-07").await;
-    first.request("relay_data", json!({"pairing_id": pairing_id, "role": "host"})).await;
+    first
+        .request(
+            "relay_data",
+            json!({"pairing_id": pairing_id, "role": "host"}),
+        )
+        .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut second = dial(addr, "build-07").await;
-    let res = second.call("relay_data", json!({"pairing_id": pairing_id, "role": "host"})).await;
+    let res = second
+        .call(
+            "relay_data",
+            json!({"pairing_id": pairing_id, "role": "host"}),
+        )
+        .await;
     assert_eq!(err_code(&res), ErrorCode::BadRequest);
     second.expect_closed().await;
     // relay_data is never accepted on a control connection (14.4).
-    let res = agent.call("relay_data", json!({"pairing_id": pairing_id, "role": "agent"})).await;
+    let res = agent
+        .call(
+            "relay_data",
+            json!({"pairing_id": pairing_id, "role": "agent"}),
+        )
+        .await;
     assert_eq!(err_code(&res), ErrorCode::BadRequest);
     agent.expect_closed().await;
     relay.shutdown().await;
@@ -471,15 +602,28 @@ async fn pending_pairings_expire() {
     let (pairing_id, _host, _open) = register_and_connect(addr, "build-07", &mut agent).await;
     let mut hd = dial(addr, "build-07").await;
     let started = tokio::time::Instant::now();
-    hd.request("relay_data", json!({"pairing_id": pairing_id, "role": "host"})).await;
+    hd.request(
+        "relay_data",
+        json!({"pairing_id": pairing_id, "role": "host"}),
+    )
+    .await;
     // Only the host arrived: its pending response becomes `timeout` (14.5).
     let res = hd.recv().await;
     assert_eq!(err_code(&res), ErrorCode::Timeout);
-    assert!(started.elapsed() >= Duration::from_millis(400), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "{:?}",
+        started.elapsed()
+    );
     hd.expect_closed().await;
     // A late relay_data for the expired pairing gets not_found and is closed.
     let mut ad = dial(addr, "ci-07").await;
-    let res = ad.call("relay_data", json!({"pairing_id": pairing_id, "role": "agent"})).await;
+    let res = ad
+        .call(
+            "relay_data",
+            json!({"pairing_id": pairing_id, "role": "agent"}),
+        )
+        .await;
     assert_eq!(err_code(&res), ErrorCode::NotFound);
     ad.expect_closed().await;
     let close = wait_for_record(data.path(), |r| r["type"] == "close").await;
@@ -489,7 +633,9 @@ async fn pending_pairings_expire() {
     assert_eq!(relay.state().registry.snapshot().pending, 0);
 
     // A pairing nobody shows up for expires the same way.
-    let res = agent.call("relay_connect", json!({"host_id": "wrap://host/build-07"})).await;
+    let res = agent
+        .call("relay_connect", json!({"host_id": "wrap://host/build-07"}))
+        .await;
     // The background host task of register_and_connect answered only one relay_open, so this
     // one goes unanswered and the agent gets `timeout` once pairing_ttl_ms has passed.
     assert_eq!(err_code(&res), ErrorCode::Timeout);
@@ -510,16 +656,25 @@ async fn duplicate_register_newest_wins_and_shutdown_says_goodbye() {
 
     let mut old = dial(addr, "build-07").await;
     assert!(old
-        .call("relay_register", json!({"host_id": "wrap://host/build-07", "ttl_ms": 5000}))
+        .call(
+            "relay_register",
+            json!({"host_id": "wrap://host/build-07", "ttl_ms": 5000})
+        )
         .await
         .is_ok());
     let mut new = dial(addr, "build-07").await;
     let res = new
-        .call("relay_register", json!({"host_id": "wrap://host/build-07", "ttl_ms": 60000}))
+        .call(
+            "relay_register",
+            json!({"host_id": "wrap://host/build-07", "ttl_ms": 60000}),
+        )
         .await;
     assert!(res.is_ok());
     let evt = old.recv().await;
-    assert_eq!((evt.kind, evt.evt, evt.op.as_str()), (Kind::Evt, Some(Evt::Goodbye), "goodbye"));
+    assert_eq!(
+        (evt.kind, evt.evt, evt.op.as_str()),
+        (Kind::Evt, Some(Evt::Goodbye), "goodbye")
+    );
     assert_eq!(evt.body, json!({"reason": "superseded", "grace_ms": 0}));
     assert!(evt.id.is_none() && evt.sid.is_none());
     old.expect_closed().await;
@@ -527,7 +682,11 @@ async fn duplicate_register_newest_wins_and_shutdown_says_goodbye() {
     let records = wrap_relay::audit::read_all(&audit_dir(data.path())).unwrap();
     assert_eq!(records.len(), 2);
     assert_eq!(records[0]["superseded_conn_id"], Value::Null);
-    assert_eq!(records[0]["ttl_ms"], limits::RELAY_TTL_MIN_MS, "ttl_ms clamped to 10000");
+    assert_eq!(
+        records[0]["ttl_ms"],
+        limits::RELAY_TTL_MIN_MS,
+        "ttl_ms clamped to 10000"
+    );
     assert_eq!(records[1]["superseded_conn_id"], records[0]["conn_id"]);
     assert_ne!(records[1]["conn_id"], records[0]["conn_id"]);
 
@@ -539,12 +698,16 @@ async fn duplicate_register_newest_wins_and_shutdown_says_goodbye() {
         new
     });
     let mut agent = dial(addr, "ci-07").await;
-    let res = agent.call("relay_connect", json!({"host_id": "wrap://host/build-07"})).await;
+    let res = agent
+        .call("relay_connect", json!({"host_id": "wrap://host/build-07"}))
+        .await;
     assert!(res.is_ok(), "{res:?}");
     let mut new = host_task.await.unwrap();
 
     // Without a registration the agent gets not_found.
-    let res = agent.call("relay_connect", json!({"host_id": "wrap://host/build-08"})).await;
+    let res = agent
+        .call("relay_connect", json!({"host_id": "wrap://host/build-08"}))
+        .await;
     assert_eq!(err_code(&res), ErrorCode::NotFound);
 
     // Shutdown: every control connection gets goodbye shutting_down.
@@ -573,16 +736,24 @@ async fn pairing_acl_and_register_rate_are_applied() {
     let mut host = dial(addr, "build-07").await;
     let body = json!({"host_id": "wrap://host/build-07", "ttl_ms": 60000});
     assert!(host.call("relay_register", body.clone()).await.is_ok());
-    assert!(host.call("relay_register", body.clone()).await.is_ok(), "refresh on the same connection");
+    assert!(
+        host.call("relay_register", body.clone()).await.is_ok(),
+        "refresh on the same connection"
+    );
     let res = host.call("relay_register", body).await;
     assert_eq!(err_code(&res), ErrorCode::LimitExceeded);
 
     let mut agent = dial(addr, "ci-07").await;
-    let res = agent.call("relay_connect", json!({"host_id": "wrap://host/build-07"})).await;
+    let res = agent
+        .call("relay_connect", json!({"host_id": "wrap://host/build-07"}))
+        .await;
     assert_eq!(err_code(&res), ErrorCode::PolicyDenied);
     let records = wrap_relay::audit::read_all(&audit_dir(data.path())).unwrap();
     let last = records.last().unwrap();
-    assert_eq!((last["type"].as_str(), last["result"].as_str()), (Some("connect"), Some("policy_denied")));
+    assert_eq!(
+        (last["type"].as_str(), last["result"].as_str()),
+        (Some("connect"), Some("policy_denied"))
+    );
     assert_eq!(last["pairing_id"], Value::Null);
     relay.shutdown().await;
 }

@@ -58,10 +58,7 @@ impl CaptureWriter {
             dir.join(format!("{stem}.stdout")),
             dir.join(format!("{stem}.stderr")),
         ];
-        let files = [
-            Some(open_append(&paths[0])?),
-            Some(open_append(&paths[1])?),
-        ];
+        let files = [Some(open_append(&paths[0])?), Some(open_append(&paths[1])?)];
         Ok(CaptureWriter {
             files,
             paths,

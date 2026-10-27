@@ -37,8 +37,8 @@ use std::path::{Path, PathBuf};
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams,
-    DistinguishedName, DnType, ExtendedKeyUsagePurpose, Ia5String, IsCa, KeyPair,
-    KeyUsagePurpose, RevocationReason, RevokedCertParams, SanType, SerialNumber,
+    DistinguishedName, DnType, ExtendedKeyUsagePurpose, Ia5String, IsCa, KeyPair, KeyUsagePurpose,
+    RevocationReason, RevokedCertParams, SanType, SerialNumber,
 };
 use rustls_pki_types::CertificateDer;
 use time::{Duration, OffsetDateTime};
@@ -257,7 +257,8 @@ fn write_private(path: &Path, pem: &str) -> Result<(), CertError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| io_err(path, e))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| io_err(path, e))?;
     }
     Ok(())
 }
@@ -315,10 +316,11 @@ pub fn load_ca(ca_dir: &Path, stem: &str) -> Result<LoadedCa, CertError> {
         reason: format!("not a PKCS#8 key: {e}"),
     })?;
     let cert_der = first_der(&cert_path, &cert_pem)?;
-    let (_, parsed) = x509_parser::parse_x509_certificate(&cert_der).map_err(|e| CertError::Parse {
-        path: cert_path.clone(),
-        reason: format!("not an X.509 certificate: {e}"),
-    })?;
+    let (_, parsed) =
+        x509_parser::parse_x509_certificate(&cert_der).map_err(|e| CertError::Parse {
+            path: cert_path.clone(),
+            reason: format!("not an X.509 certificate: {e}"),
+        })?;
     if parsed.public_key().raw != key.public_key_der().as_slice() {
         return Err(CertError::KeyMismatch(key_path));
     }
@@ -385,7 +387,12 @@ fn issued_from(
 /// `CN=<deployment> WRAP Root CA`, keyCertSign + cRLSign, `years` (default 10) long, written to
 /// `<ca_dir>/root.key` and `<ca_dir>/root.crt`. Refuses to overwrite an existing key unless
 /// `force`.
-pub fn init_root(ca_dir: &Path, deployment: &str, years: u32, force: bool) -> Result<Issued, CertError> {
+pub fn init_root(
+    ca_dir: &Path,
+    deployment: &str,
+    years: u32,
+    force: bool,
+) -> Result<Issued, CertError> {
     if years == 0 {
         return Err(CertError::Invalid("--years must be at least 1".to_owned()));
     }
@@ -403,13 +410,25 @@ pub fn init_root(ca_dir: &Path, deployment: &str, years: u32, force: bool) -> Re
     let cert = params.self_signed(&key)?;
     write_private(&key_path, &key.serialize_pem())?;
     write_file(&cert_path, &cert.pem())?;
-    Ok(issued_from(&cert, &key, cert.pem(), cert_path, key_path, None))
+    Ok(issued_from(
+        &cert,
+        &key,
+        cert.pem(),
+        cert_path,
+        key_path,
+        None,
+    ))
 }
 
 /// `wrapd cert issue-ca --class hosts|agents|relays` (5.10): a P-384 intermediate signed by
 /// `<ca_dir>/root.*`, `CN=WRAP <Class> CA`, basicConstraints CA with `pathLen 0`, keyCertSign +
 /// cRLSign, `years` (default 5) long, written to `<ca_dir>/<class>-ca.key` and `.crt`.
-pub fn issue_ca(ca_dir: &Path, class: CaClass, years: u32, force: bool) -> Result<Issued, CertError> {
+pub fn issue_ca(
+    ca_dir: &Path,
+    class: CaClass,
+    years: u32,
+    force: bool,
+) -> Result<Issued, CertError> {
     if years == 0 {
         return Err(CertError::Invalid("--years must be at least 1".to_owned()));
     }
@@ -428,7 +447,14 @@ pub fn issue_ca(ca_dir: &Path, class: CaClass, years: u32, force: bool) -> Resul
     let cert = params.signed_by(&key, &root.cert, &root.key)?;
     write_private(&key_path, &key.serialize_pem())?;
     write_file(&cert_path, &cert.pem())?;
-    Ok(issued_from(&cert, &key, cert.pem(), cert_path, key_path, None))
+    Ok(issued_from(
+        &cert,
+        &key,
+        cert.pem(),
+        cert_path,
+        key_path,
+        None,
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -495,9 +521,21 @@ pub fn check_lifetime(class: CaClass, hours: u32) -> Result<(), CertError> {
 /// appended to the `.crt` (5.9); agents get the leaf alone. The SAN is exactly one
 /// `wrap://<class>/<name>` URI; the name is validated against the 5.3 grammar (an issuing tool
 /// MUST refuse zero or several `wrap://` SANs, 5.2).
-pub fn issue_leaf(ca_dir: &Path, out_dir: &Path, class: CaClass, req: &LeafRequest) -> Result<Issued, CertError> {
+pub fn issue_leaf(
+    ca_dir: &Path,
+    out_dir: &Path,
+    class: CaClass,
+    req: &LeafRequest,
+) -> Result<Issued, CertError> {
     check_lifetime(class, req.lifetime_hours)?;
-    issue_leaf_unchecked(ca_dir, out_dir, class, &req.name, &req.org, req.lifetime_hours)
+    issue_leaf_unchecked(
+        ca_dir,
+        out_dir,
+        class,
+        &req.name,
+        &req.org,
+        req.lifetime_hours,
+    )
 }
 
 /// `wrapd cert issue-host --name <n>` (5.10): host leaf, SAN `wrap://host/<n>`, both EKUs.
@@ -521,7 +559,8 @@ pub fn issue_agent(
     pfx: Option<&Path>,
 ) -> Result<(Issued, Option<String>), CertError> {
     let issued = issue_leaf(ca_dir, out_dir, CaClass::Agents, req)?;
-    let instructions = pfx.map(|pfx| pfx_instructions(&issued.key_path, &issued.cert_path, pfx, &req.name));
+    let instructions =
+        pfx.map(|pfx| pfx_instructions(&issued.key_path, &issued.cert_path, pfx, &req.name));
     Ok((issued, instructions))
 }
 
@@ -529,7 +568,12 @@ pub fn issue_agent(
 /// agent loads (5.9). No PKCS#12 writer exists in the workspace, so the conversion is left to
 /// `openssl` or `certutil`, which prompt for the export password themselves (it never appears on
 /// a command line).
-pub fn pfx_instructions(key_path: &Path, cert_path: &Path, pfx_path: &Path, friendly_name: &str) -> String {
+pub fn pfx_instructions(
+    key_path: &Path,
+    cert_path: &Path,
+    pfx_path: &Path,
+    friendly_name: &str,
+) -> String {
     format!(
         "PKCS#12 is not written by wrapd; convert the PEM pair with one of:
   openssl pkcs12 -export -inkey \"{key}\" -in \"{cert}\" -out \"{pfx}\" -name \"{name}\"
@@ -595,9 +639,12 @@ fn parse_serial_hex(s: &str) -> Result<Vec<u8>, CertError> {
     } else {
         cleaned
     };
-    let bytes = hex::decode(&padded).map_err(|_| CertError::Invalid(format!("serial {s:?} is not hex")))?;
+    let bytes =
+        hex::decode(&padded).map_err(|_| CertError::Invalid(format!("serial {s:?} is not hex")))?;
     if bytes.is_empty() || bytes.len() > 20 {
-        return Err(CertError::Invalid(format!("serial {s:?} must be 1..20 bytes")));
+        return Err(CertError::Invalid(format!(
+            "serial {s:?} must be 1..20 bytes"
+        )));
     }
     Ok(bytes)
 }
@@ -614,13 +661,22 @@ fn serial_key(bytes: &[u8]) -> &[u8] {
 /// lifetime). `thisUpdate` is now, `nextUpdate` is `valid_days` later (the verifier tolerates
 /// 24 h past it, 5.7); `cRLNumber` is the Unix time of issue, which is monotonic enough for a
 /// tool that is run by hand.
-pub fn issue_crl(ca_dir: &Path, class: CaClass, revoke: &[String], valid_days: u32) -> Result<PathBuf, CertError> {
+pub fn issue_crl(
+    ca_dir: &Path,
+    class: CaClass,
+    revoke: &[String],
+    valid_days: u32,
+) -> Result<PathBuf, CertError> {
     if valid_days == 0 {
-        return Err(CertError::Invalid("--valid-days must be at least 1".to_owned()));
+        return Err(CertError::Invalid(
+            "--valid-days must be at least 1".to_owned(),
+        ));
     }
     let ca = load_ca(ca_dir, class.file_stem())?;
     let path = ca_dir.join(class.crl_file_name());
-    let now = now_utc().replace_nanosecond(0).unwrap_or_else(|_| now_utc());
+    let now = now_utc()
+        .replace_nanosecond(0)
+        .unwrap_or_else(|_| now_utc());
 
     let mut entries: Vec<Revoked> = if path.exists() {
         read_crl_entries(&path)?
@@ -629,7 +685,10 @@ pub fn issue_crl(ca_dir: &Path, class: CaClass, revoke: &[String], valid_days: u
     };
     for s in revoke {
         let serial = parse_serial_hex(s)?;
-        if !entries.iter().any(|e| serial_key(&e.serial) == serial_key(&serial)) {
+        if !entries
+            .iter()
+            .any(|e| serial_key(&e.serial) == serial_key(&serial))
+        {
             entries.push(Revoked {
                 serial,
                 revoked_at: now.unix_timestamp(),
@@ -823,13 +882,27 @@ pub fn generate_test_pki_with(dir: &Path, spec: &TestPkiSpec) -> Result<TestPki,
 impl TestPki {
     /// Issues a host leaf without the table-18 lifetime bounds (fixture material).
     pub fn issue_host_long(&self, name: &str, hours: u32) -> Result<Issued, CertError> {
-        issue_leaf_unchecked(&self.dir, &self.dir, CaClass::Hosts, name, DEFAULT_ORG, hours)
+        issue_leaf_unchecked(
+            &self.dir,
+            &self.dir,
+            CaClass::Hosts,
+            name,
+            DEFAULT_ORG,
+            hours,
+        )
     }
 
     /// Issues an agent leaf without the 30-day cap (fixture material; a real verifier with the
     /// 5.5 cap rejects it, which is what the relay tests rely on the relay *not* doing).
     pub fn issue_agent_long(&self, name: &str, hours: u32) -> Result<Issued, CertError> {
-        issue_leaf_unchecked(&self.dir, &self.dir, CaClass::Agents, name, DEFAULT_ORG, hours)
+        issue_leaf_unchecked(
+            &self.dir,
+            &self.dir,
+            CaClass::Agents,
+            name,
+            DEFAULT_ORG,
+            hours,
+        )
     }
 }
 
@@ -841,9 +914,30 @@ pub fn generate_fixture_pki(dir: &Path, spec: &TestPkiSpec) -> Result<TestPki, C
     let hosts_ca = issue_ca(dir, CaClass::Hosts, limits::INTERMEDIATE_CA_YEARS, true)?;
     let agents_ca = issue_ca(dir, CaClass::Agents, limits::INTERMEDIATE_CA_YEARS, true)?;
     let relays_ca = issue_ca(dir, CaClass::Relays, limits::INTERMEDIATE_CA_YEARS, true)?;
-    let host = issue_leaf_unchecked(dir, dir, CaClass::Hosts, &spec.host, &spec.org, spec.host_hours)?;
-    let agent = issue_leaf_unchecked(dir, dir, CaClass::Agents, &spec.agent, &spec.org, spec.agent_hours)?;
-    let relay = issue_leaf_unchecked(dir, dir, CaClass::Relays, &spec.relay, &spec.org, spec.host_hours)?;
+    let host = issue_leaf_unchecked(
+        dir,
+        dir,
+        CaClass::Hosts,
+        &spec.host,
+        &spec.org,
+        spec.host_hours,
+    )?;
+    let agent = issue_leaf_unchecked(
+        dir,
+        dir,
+        CaClass::Agents,
+        &spec.agent,
+        &spec.org,
+        spec.agent_hours,
+    )?;
+    let relay = issue_leaf_unchecked(
+        dir,
+        dir,
+        CaClass::Relays,
+        &spec.relay,
+        &spec.org,
+        spec.host_hours,
+    )?;
     Ok(TestPki {
         dir: dir.to_path_buf(),
         root,
@@ -865,9 +959,12 @@ fn issue_leaf_unchecked(
     hours: u32,
 ) -> Result<Issued, CertError> {
     // The 5.2 leaf profile; issue_leaf adds the table-18 lifetime bounds in front of it.
-    let uri = WrapUri::new(class.uri_class(), name).map_err(|e| CertError::Invalid(format!("name {name:?}: {e}")))?;
+    let uri = WrapUri::new(class.uri_class(), name)
+        .map_err(|e| CertError::Invalid(format!("name {name:?}: {e}")))?;
     if hours == 0 {
-        return Err(CertError::Invalid("lifetime must be at least 1 h".to_owned()));
+        return Err(CertError::Invalid(
+            "lifetime must be at least 1 h".to_owned(),
+        ));
     }
     let ca = load_ca(ca_dir, class.file_stem())?;
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
@@ -884,11 +981,15 @@ fn issue_leaf_unchecked(
     params.is_ca = IsCa::NoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = match class {
-        CaClass::Hosts => vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth],
+        CaClass::Hosts => vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ],
         CaClass::Agents => vec![ExtendedKeyUsagePurpose::ClientAuth],
         CaClass::Relays => vec![ExtendedKeyUsagePurpose::ServerAuth],
     };
-    let san = Ia5String::try_from(uri.to_string()).map_err(|e| CertError::Invalid(format!("SAN URI: {e}")))?;
+    let san = Ia5String::try_from(uri.to_string())
+        .map_err(|e| CertError::Invalid(format!("SAN URI: {e}")))?;
     params.subject_alt_names = vec![SanType::URI(san)];
     params.use_authority_key_identifier_extension = true;
     let cert = params.signed_by(&key, &ca.cert, &ca.key)?;
@@ -900,7 +1001,14 @@ fn issue_leaf_unchecked(
     let cert_path = out_dir.join(format!("{name}.crt"));
     write_private(&key_path, &key.serialize_pem())?;
     write_file(&cert_path, &chain_pem)?;
-    Ok(issued_from(&cert, &key, chain_pem, cert_path, key_path, Some(uri)))
+    Ok(issued_from(
+        &cert,
+        &key,
+        chain_pem,
+        cert_path,
+        key_path,
+        Some(uri),
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1028,7 +1136,10 @@ pub fn run(cmd: CertCmd) -> anyhow::Result<()> {
             ca_dir,
             years,
             force,
-        } => report(&format!("{class} CA"), &issue_ca(&ca_dir, class, years, force)?),
+        } => report(
+            &format!("{class} CA"),
+            &issue_ca(&ca_dir, class, years, force)?,
+        ),
         CertCmd::IssueHost {
             name,
             ca_dir,
@@ -1162,7 +1273,10 @@ mod tests {
         assert_eq!(bc.value.path_len_constraint, None);
         let ku = root.key_usage().unwrap().unwrap();
         assert!(ku.value.key_cert_sign() && ku.value.crl_sign());
-        assert!(root.extended_key_usage().unwrap().is_none(), "no EKU on CAs");
+        assert!(
+            root.extended_key_usage().unwrap().is_none(),
+            "no EKU on CAs"
+        );
         assert!(wrap_sans(&root).is_empty());
         assert!(root.subject().to_string().contains("test WRAP Root CA"));
         assert_eq!(root.issuer(), root.subject(), "self-signed");
@@ -1182,13 +1296,22 @@ mod tests {
             assert!(ku.value.key_cert_sign() && ku.value.crl_sign());
             assert_eq!(ca.issuer(), root.subject());
             assert!(ca.subject().to_string().contains(class.common_name()));
-            assert_eq!(issued.cert_path, dir.path().join(format!("{}.crt", class.file_stem())));
+            assert_eq!(
+                issued.cert_path,
+                dir.path().join(format!("{}.crt", class.file_stem()))
+            );
             assert_eq!(issued.fp, wrap_proto::fp_of_der(&issued.cert_der));
             assert_eq!(issued.fp.len(), 64);
         }
         // Distinct serials everywhere.
         let serials = [
-            &pki.root, &pki.hosts_ca, &pki.agents_ca, &pki.relays_ca, &pki.host, &pki.agent, &pki.relay,
+            &pki.root,
+            &pki.hosts_ca,
+            &pki.agents_ca,
+            &pki.relays_ca,
+            &pki.host,
+            &pki.agent,
+            &pki.relay,
         ]
         .map(|i| i.serial_hex.clone());
         let mut dedup = serials.to_vec();
@@ -1204,37 +1327,79 @@ mod tests {
 
         let host = parse(&pki.host.cert_der);
         assert_eq!(ec_point_len(&host), 65, "P-256");
-        assert_eq!(lifetime_secs(&host), i64::from(limits::HOST_CERT_DAYS) * 86_400);
+        assert_eq!(
+            lifetime_secs(&host),
+            i64::from(limits::HOST_CERT_DAYS) * 86_400
+        );
         assert_eq!(wrap_sans(&host), vec!["wrap://host/build-07".to_owned()]);
         let eku = host.extended_key_usage().unwrap().unwrap();
-        assert!(eku.value.server_auth && eku.value.client_auth, "both EKUs (5.2)");
+        assert!(
+            eku.value.server_auth && eku.value.client_auth,
+            "both EKUs (5.2)"
+        );
         assert!(host.key_usage().unwrap().unwrap().value.digital_signature());
-        assert!(host.basic_constraints().unwrap().is_none_or(|b| !b.value.ca));
+        assert!(host
+            .basic_constraints()
+            .unwrap()
+            .is_none_or(|b| !b.value.ca));
         assert_eq!(host.issuer(), parse(&pki.hosts_ca.cert_der).subject());
         assert_eq!(host.subject().to_string(), "CN=build-07, OU=Hosts, O=WRAP");
-        assert_eq!(pki.host.uri.as_ref().unwrap().to_string(), "wrap://host/build-07");
+        assert_eq!(
+            pki.host.uri.as_ref().unwrap().to_string(),
+            "wrap://host/build-07"
+        );
         let chain = pem_to_ders(&pki.host.cert_path, &pki.host.chain_pem).unwrap();
         assert_eq!(chain.len(), 2, "leaf followed by Hosts-CA (5.9)");
         assert_eq!(chain[0].as_ref(), pki.host.cert_der.as_slice());
         assert_eq!(chain[1].as_ref(), pki.hosts_ca.cert_der.as_slice());
-        assert_eq!(fs::read_to_string(&pki.host.cert_path).unwrap(), pki.host.chain_pem);
+        assert_eq!(
+            fs::read_to_string(&pki.host.cert_path).unwrap(),
+            pki.host.chain_pem
+        );
 
         let agent = parse(&pki.agent.cert_der);
         assert_eq!(ec_point_len(&agent), 65);
-        assert_eq!(lifetime_secs(&agent), i64::from(limits::AGENT_CERT_DAYS) * 86_400);
+        assert_eq!(
+            lifetime_secs(&agent),
+            i64::from(limits::AGENT_CERT_DAYS) * 86_400
+        );
         assert_eq!(wrap_sans(&agent), vec!["wrap://agent/ci-07".to_owned()]);
         let eku = agent.extended_key_usage().unwrap().unwrap();
-        assert!(eku.value.client_auth && !eku.value.server_auth, "clientAuth only");
+        assert!(
+            eku.value.client_auth && !eku.value.server_auth,
+            "clientAuth only"
+        );
         assert_eq!(agent.subject().to_string(), "CN=ci-07, OU=Agents, O=WRAP");
-        assert_eq!(pem_to_ders(&pki.agent.cert_path, &pki.agent.chain_pem).unwrap().len(), 1, "leaf only");
+        assert_eq!(
+            pem_to_ders(&pki.agent.cert_path, &pki.agent.chain_pem)
+                .unwrap()
+                .len(),
+            1,
+            "leaf only"
+        );
 
         let relay = parse(&pki.relay.cert_der);
-        assert_eq!(ec_point_len(&relay), 65, "P-256: the countersigning key (14.7)");
-        assert_eq!(lifetime_secs(&relay), i64::from(limits::HOST_CERT_DAYS) * 86_400);
+        assert_eq!(
+            ec_point_len(&relay),
+            65,
+            "P-256: the countersigning key (14.7)"
+        );
+        assert_eq!(
+            lifetime_secs(&relay),
+            i64::from(limits::HOST_CERT_DAYS) * 86_400
+        );
         assert_eq!(wrap_sans(&relay), vec!["wrap://relay/edge-01".to_owned()]);
         let eku = relay.extended_key_usage().unwrap().unwrap();
-        assert!(eku.value.server_auth && !eku.value.client_auth, "serverAuth only");
-        assert_eq!(pem_to_ders(&pki.relay.cert_path, &pki.relay.chain_pem).unwrap().len(), 2);
+        assert!(
+            eku.value.server_auth && !eku.value.client_auth,
+            "serverAuth only"
+        );
+        assert_eq!(
+            pem_to_ders(&pki.relay.cert_path, &pki.relay.chain_pem)
+                .unwrap()
+                .len(),
+            2
+        );
 
         // Key files reload and the PEM key belongs to the certificate.
         let key = KeyPair::from_pem(&pki.host.key_pem).unwrap();
@@ -1242,7 +1407,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&pki.host.key_path).unwrap().permissions().mode() & 0o777;
+            let mode = fs::metadata(&pki.host.key_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600);
         }
     }
@@ -1251,36 +1420,86 @@ mod tests {
     fn chains_verify_against_their_class_ca_only() {
         let dir = tempfile::tempdir().unwrap();
         let pki = generate_test_pki(dir.path()).unwrap();
-        assert!(verify_chain(&pki.host.cert_der, &pki.hosts_ca.cert_der, webpki::KeyUsage::client_auth()).is_ok());
-        assert!(verify_chain(&pki.host.cert_der, &pki.hosts_ca.cert_der, webpki::KeyUsage::server_auth()).is_ok());
-        assert!(verify_chain(&pki.agent.cert_der, &pki.agents_ca.cert_der, webpki::KeyUsage::client_auth()).is_ok());
-        assert!(verify_chain(&pki.relay.cert_der, &pki.relays_ca.cert_der, webpki::KeyUsage::server_auth()).is_ok());
+        assert!(verify_chain(
+            &pki.host.cert_der,
+            &pki.hosts_ca.cert_der,
+            webpki::KeyUsage::client_auth()
+        )
+        .is_ok());
+        assert!(verify_chain(
+            &pki.host.cert_der,
+            &pki.hosts_ca.cert_der,
+            webpki::KeyUsage::server_auth()
+        )
+        .is_ok());
+        assert!(verify_chain(
+            &pki.agent.cert_der,
+            &pki.agents_ca.cert_der,
+            webpki::KeyUsage::client_auth()
+        )
+        .is_ok());
+        assert!(verify_chain(
+            &pki.relay.cert_der,
+            &pki.relays_ca.cert_der,
+            webpki::KeyUsage::server_auth()
+        )
+        .is_ok());
         assert!(
-            verify_chain(&pki.agent.cert_der, &pki.hosts_ca.cert_der, webpki::KeyUsage::client_auth()).is_err(),
+            verify_chain(
+                &pki.agent.cert_der,
+                &pki.hosts_ca.cert_der,
+                webpki::KeyUsage::client_auth()
+            )
+            .is_err(),
             "an agent leaf never chains to Hosts-CA (5.1)"
         );
+        assert!(verify_chain(
+            &pki.host.cert_der,
+            &pki.agents_ca.cert_der,
+            webpki::KeyUsage::client_auth()
+        )
+        .is_err());
         assert!(
-            verify_chain(&pki.host.cert_der, &pki.agents_ca.cert_der, webpki::KeyUsage::client_auth()).is_err()
-        );
-        assert!(
-            verify_chain(&pki.agent.cert_der, &pki.agents_ca.cert_der, webpki::KeyUsage::server_auth()).is_err(),
+            verify_chain(
+                &pki.agent.cert_der,
+                &pki.agents_ca.cert_der,
+                webpki::KeyUsage::server_auth()
+            )
+            .is_err(),
             "agent leaves carry clientAuth only"
         );
         // Issuing from the on-disk CA (load_ca path) produces a leaf that chains the same way.
         let extra = pki.issue_agent("ci-08", 24).unwrap();
-        assert!(verify_chain(&extra.cert_der, &pki.agents_ca.cert_der, webpki::KeyUsage::client_auth()).is_ok());
-        assert_eq!(parse(&extra.cert_der).issuer(), parse(&pki.agents_ca.cert_der).subject());
+        assert!(verify_chain(
+            &extra.cert_der,
+            &pki.agents_ca.cert_der,
+            webpki::KeyUsage::client_auth()
+        )
+        .is_ok());
+        assert_eq!(
+            parse(&extra.cert_der).issuer(),
+            parse(&pki.agents_ca.cert_der).subject()
+        );
     }
 
     #[test]
     fn agent_lifetime_is_capped_at_30_days_and_names_are_validated() {
         let dir = tempfile::tempdir().unwrap();
         let pki = generate_test_pki(dir.path()).unwrap();
-        assert!(matches!(pki.issue_agent("ci-09", 31 * 24), Err(CertError::Invalid(_))));
-        assert!(matches!(pki.issue_agent("ci-09", 0), Err(CertError::Invalid(_))));
+        assert!(matches!(
+            pki.issue_agent("ci-09", 31 * 24),
+            Err(CertError::Invalid(_))
+        ));
+        assert!(matches!(
+            pki.issue_agent("ci-09", 0),
+            Err(CertError::Invalid(_))
+        ));
         let ok = pki.issue_agent("ci-09", 30 * 24).unwrap();
         assert_eq!(lifetime_secs(&parse(&ok.cert_der)), 30 * 86_400);
-        assert!(matches!(pki.issue_host("bad name", 24), Err(CertError::Invalid(_))));
+        assert!(matches!(
+            pki.issue_host("bad name", 24),
+            Err(CertError::Invalid(_))
+        ));
         assert!(matches!(pki.issue_host("", 24), Err(CertError::Invalid(_))));
         assert!(matches!(pki.issue_host("x", 0), Err(CertError::Invalid(_))));
         assert!(matches!(
@@ -1299,7 +1518,9 @@ mod tests {
         let pki = generate_test_pki(dir.path()).unwrap();
         let other = pki.issue_agent("ci-10", 24).unwrap();
 
-        let path = pki.revoke(CaClass::Agents, std::slice::from_ref(&pki.agent.serial_hex)).unwrap();
+        let path = pki
+            .revoke(CaClass::Agents, std::slice::from_ref(&pki.agent.serial_hex))
+            .unwrap();
         assert_eq!(path, dir.path().join("agents.crl"));
         let entries = read_crl_entries(&path).unwrap();
         assert_eq!(entries.len(), 1);
@@ -1321,7 +1542,9 @@ mod tests {
         let check = |leaf: &[u8]| {
             let leaf = CertificateDer::from(leaf);
             let ee = webpki::EndEntityCert::try_from(&leaf).unwrap();
-            let revocation = webpki::RevocationOptionsBuilder::new(&crls).unwrap().build();
+            let revocation = webpki::RevocationOptionsBuilder::new(&crls)
+                .unwrap()
+                .build();
             ee.verify_for_usage(
                 webpki::ALL_VERIFICATION_ALGS,
                 &anchors,
@@ -1333,8 +1556,14 @@ mod tests {
             )
             .map(|_| ())
         };
-        assert!(matches!(check(&pki.agent.cert_der), Err(webpki::Error::CertRevoked)));
-        assert!(check(&other.cert_der).is_ok(), "an unlisted leaf is still accepted");
+        assert!(matches!(
+            check(&pki.agent.cert_der),
+            Err(webpki::Error::CertRevoked)
+        ));
+        assert!(
+            check(&other.cert_der).is_ok(),
+            "an unlisted leaf is still accepted"
+        );
 
         // A second run keeps the first entry (merge) and accepts colon-separated hex.
         let colon: String = other
@@ -1370,7 +1599,13 @@ mod tests {
         assert!(text.contains(&issued.key_path.display().to_string()));
         assert!(text.contains(&pfx.display().to_string()));
         assert!(!pfx.exists(), "no PFX is hand-rolled");
-        let (_, none) = issue_agent(dir.path(), dir.path(), &LeafRequest::new(CaClass::Agents, "ci-12"), None).unwrap();
+        let (_, none) = issue_agent(
+            dir.path(),
+            dir.path(),
+            &LeafRequest::new(CaClass::Agents, "ci-12"),
+            None,
+        )
+        .unwrap();
         assert!(none.is_none());
     }
 
@@ -1382,18 +1617,44 @@ mod tests {
             #[command(subcommand)]
             cmd: CertCmd,
         }
-        let cli = Cli::try_parse_from(["wrapd-cert", "issue-agent", "--name", "ci-07", "--days", "7", "--pfx", "a.pfx"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "wrapd-cert",
+            "issue-agent",
+            "--name",
+            "ci-07",
+            "--days",
+            "7",
+            "--pfx",
+            "a.pfx",
+        ])
+        .unwrap();
         match cli.cmd {
-            CertCmd::IssueAgent { name, days, pfx, .. } => {
+            CertCmd::IssueAgent {
+                name, days, pfx, ..
+            } => {
                 assert_eq!(name, "ci-07");
                 assert_eq!(days, 7);
                 assert_eq!(pfx, Some(PathBuf::from("a.pfx")));
             }
             _ => panic!("wrong command"),
         }
-        let cli = Cli::try_parse_from(["wrapd-cert", "crl", "--class", "agents", "--revoke", "0a", "0b"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "wrapd-cert",
+            "crl",
+            "--class",
+            "agents",
+            "--revoke",
+            "0a",
+            "0b",
+        ])
+        .unwrap();
         match cli.cmd {
-            CertCmd::Crl { class, revoke, valid_days, .. } => {
+            CertCmd::Crl {
+                class,
+                revoke,
+                valid_days,
+                ..
+            } => {
                 assert_eq!(class, CaClass::Agents);
                 assert_eq!(revoke, vec!["0a".to_owned(), "0b".to_owned()]);
                 assert_eq!(valid_days, CRL_DEFAULT_VALID_DAYS);

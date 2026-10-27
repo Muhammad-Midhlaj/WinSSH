@@ -60,9 +60,12 @@ impl Stats {
             Side::Host => CLOSED_HOST,
             Side::Agent => CLOSED_AGENT,
         };
-        let _ = self
-            .first_closed
-            .compare_exchange(CLOSED_NONE, v, Ordering::Relaxed, Ordering::Relaxed);
+        let _ = self.first_closed.compare_exchange(
+            CLOSED_NONE,
+            v,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -74,7 +77,11 @@ struct Counted<S> {
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let before = buf.filled().len();
         let res = Pin::new(&mut this.inner).poll_read(cx, buf);
@@ -100,7 +107,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let res = Pin::new(&mut this.inner).poll_write(cx, buf);
         if let Poll::Ready(Err(_)) = &res {
@@ -145,7 +156,12 @@ async fn idle_watch(stats: &Stats, idle: Duration) {
 /// fails, no byte moves for `idle` (14.5 `relay_idle_ms`), or `stop` fires (relay shutdown).
 /// The reason is the side that closed first (`host_closed` / `agent_closed`), `idle` or
 /// `relay_stop`.
-pub async fn splice<H, A>(host: H, agent: A, idle: Duration, stop: CancellationToken) -> SpliceOutcome
+pub async fn splice<H, A>(
+    host: H,
+    agent: A,
+    idle: Duration,
+    stop: CancellationToken,
+) -> SpliceOutcome
 where
     H: AsyncRead + AsyncWrite + Unpin,
     A: AsyncRead + AsyncWrite + Unpin,
@@ -192,7 +208,13 @@ fn ms(d: Duration) -> u64 {
 }
 
 /// Handles a connection whose first frame is `relay_data` (14.4, 14.5).
-pub async fn serve_data(state: Arc<RelayState>, mut stream: DataStream, id: PeerIdentity, peer: PeerAddr, first: Frame) {
+pub async fn serve_data(
+    state: Arc<RelayState>,
+    mut stream: DataStream,
+    id: PeerIdentity,
+    peer: PeerAddr,
+    first: Frame,
+) {
     let req_id = wire::req_id(&first.envelope);
     let body: RelayDataReq = match first.envelope.body_as() {
         Ok(b) => b,
@@ -202,8 +224,15 @@ pub async fn serve_data(state: Arc<RelayState>, mut stream: DataStream, id: Peer
             return;
         }
     };
-    let parked = Parked { stream, peer, req_id };
-    match state.registry.arrive(&body.pairing_id, body.role, &id.uri, parked) {
+    let parked = Parked {
+        stream,
+        peer,
+        req_id,
+    };
+    match state
+        .registry
+        .arrive(&body.pairing_id, body.role, &id.uri, parked)
+    {
         Arrival::Rejected(mut p, e) => {
             tracing::warn!(peer = %p.peer, principal = %id.uri, code = %e.code.as_str(), "relay_data refused: {}", e.message);
             wire::answer_and_close(&mut p.stream, wire::err(p.req_id, OP_RELAY_DATA, e)).await;
@@ -225,12 +254,20 @@ async fn run_pairing(state: Arc<RelayState>, conns: PairedConns) {
         wait,
     } = conns;
     let paired = wire::body(&RelayDataRes { paired: true });
-    let host_ok = wire::write_seq(&mut host.stream, wire::ok(host.req_id, OP_RELAY_DATA, paired.clone()), 1)
-        .await
-        .is_ok();
-    let agent_ok = wire::write_seq(&mut agent.stream, wire::ok(agent.req_id, OP_RELAY_DATA, paired), 1)
-        .await
-        .is_ok();
+    let host_ok = wire::write_seq(
+        &mut host.stream,
+        wire::ok(host.req_id, OP_RELAY_DATA, paired.clone()),
+        1,
+    )
+    .await
+    .is_ok();
+    let agent_ok = wire::write_seq(
+        &mut agent.stream,
+        wire::ok(agent.req_id, OP_RELAY_DATA, paired),
+        1,
+    )
+    .await
+    .is_ok();
     let pair = RelayRecord::Pair {
         pairing_id: pairing_id.clone(),
         host_id: host_id.to_string(),
@@ -250,7 +287,11 @@ async fn run_pairing(state: Arc<RelayState>, conns: PairedConns) {
         splice(host.stream, agent.stream, idle, state.shutdown.clone()).await
     } else {
         SpliceOutcome {
-            reason: if host_ok { CloseReason::AgentClosed } else { CloseReason::HostClosed },
+            reason: if host_ok {
+                CloseReason::AgentClosed
+            } else {
+                CloseReason::HostClosed
+            },
             host_to_agent: 0,
             agent_to_host: 0,
         }
@@ -289,7 +330,10 @@ pub fn spawn_expiry(state: Arc<RelayState>, pairing_id: String, deadline: Instan
         };
         tracing::info!(pairing_id = %pairing_id, host = %expired.host_id, agent = %expired.agent_uri, "pairing expired");
         for mut p in expired.parked {
-            let e = ErrorObject::new(ErrorCode::Timeout, "pairing expired before both data connections arrived (14.5)");
+            let e = ErrorObject::new(
+                ErrorCode::Timeout,
+                "pairing expired before both data connections arrived (14.5)",
+            );
             wire::answer_and_close(&mut p.stream, wire::err(p.req_id, OP_RELAY_DATA, e)).await;
         }
         let close = RelayRecord::Close {
@@ -317,7 +361,12 @@ mod tests {
         let (host_relay, mut host) = tokio::io::duplex(1024);
         let (agent_relay, mut agent) = tokio::io::duplex(1024);
         let stop = CancellationToken::new();
-        let task = tokio::spawn(splice(host_relay, agent_relay, Duration::from_secs(60), stop));
+        let task = tokio::spawn(splice(
+            host_relay,
+            agent_relay,
+            Duration::from_secs(60),
+            stop,
+        ));
         agent.write_all(b"hello host").await.unwrap();
         let mut buf = [0u8; 10];
         host.read_exact(&mut buf).await.unwrap();
@@ -343,7 +392,12 @@ mod tests {
         let (agent_relay, _agent) = tokio::io::duplex(64);
         let idle = Duration::from_millis(400);
         let started = Instant::now();
-        let task = tokio::spawn(splice(host_relay, agent_relay, idle, CancellationToken::new()));
+        let task = tokio::spawn(splice(
+            host_relay,
+            agent_relay,
+            idle,
+            CancellationToken::new(),
+        ));
         tokio::time::sleep(Duration::from_millis(250)).await;
         host.write_all(b"x").await.unwrap();
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -359,7 +413,12 @@ mod tests {
         let (host_relay, _h) = tokio::io::duplex(64);
         let (agent_relay, _a) = tokio::io::duplex(64);
         let stop = CancellationToken::new();
-        let task = tokio::spawn(splice(host_relay, agent_relay, Duration::from_secs(60), stop.clone()));
+        let task = tokio::spawn(splice(
+            host_relay,
+            agent_relay,
+            Duration::from_secs(60),
+            stop.clone(),
+        ));
         stop.cancel();
         assert_eq!(task.await.unwrap().reason, CloseReason::RelayStop);
     }

@@ -33,9 +33,8 @@ use wrap_proto::envelope::{Envelope, ErrorCode, ErrorObject, Kind};
 use wrap_proto::frame::{read_frame, write_frame, Caps, Frame, FrameError, SeqTracker};
 use wrap_proto::ids::RequestId;
 use wrap_proto::messages::{
-    GoodbyeEvt, GoodbyeReason, GoodbyeReq, HeartbeatReq, HeartbeatRes, RelayDataReq,
-    RelayDataRes, RelayOpenReq, RelayOpenRes, RelayRegisterReq, RelayRegisterRes, RelayRole,
-    RelaySealRes,
+    GoodbyeEvt, GoodbyeReason, GoodbyeReq, HeartbeatReq, HeartbeatRes, RelayDataReq, RelayDataRes,
+    RelayOpenReq, RelayOpenRes, RelayRegisterReq, RelayRegisterRes, RelayRole, RelaySealRes,
 };
 
 use crate::app::AppContext;
@@ -273,7 +272,10 @@ async fn control_session(
         }
         if env.kind == Kind::Res && env.id == Some(reg_id) {
             if !env.is_ok() {
-                return lost(false, anyhow!("relay refused relay_register: {}", describe(&env)));
+                return lost(
+                    false,
+                    anyhow!("relay refused relay_register: {}", describe(&env)),
+                );
             }
             match env.body_as() {
                 Ok(b) => break b,
@@ -420,7 +422,8 @@ async fn answer(
     match env.op.as_str() {
         ops::OPEN => match env.body_as::<RelayOpenReq>() {
             Ok(open) => {
-                out.send(Envelope::res_ok(env, body(&RelayOpenRes {}))).await?;
+                out.send(Envelope::res_ok(env, body(&RelayOpenRes {})))
+                    .await?;
                 tracing::info!(pairing_id = %open.pairing_id, agent = %open.agent_uri, "relay_open");
                 tokio::spawn(data_connection(
                     Arc::clone(ctx),
@@ -508,7 +511,11 @@ async fn data_connection(
             .context("reading the relay_data answer")?;
         let res = frame.envelope;
         if res.seq != 1 || res.kind != Kind::Res || res.id != Some(id) {
-            bail!("unexpected frame instead of the relay_data answer ({} {:?})", res.op, res.kind);
+            bail!(
+                "unexpected frame instead of the relay_data answer ({} {:?})",
+                res.op,
+                res.kind
+            );
         }
         if !res.is_ok() {
             bail!("relay refused relay_data: {}", describe(&res));

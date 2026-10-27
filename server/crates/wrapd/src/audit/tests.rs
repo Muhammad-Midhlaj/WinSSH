@@ -362,7 +362,16 @@ fn record_types_cover_the_closed_set_and_field_names_match_the_spec() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["conn_id", "count", "peer", "principal", "reason", "reasons", "type", "window_ms"]
+        [
+            "conn_id",
+            "count",
+            "peer",
+            "principal",
+            "reason",
+            "reasons",
+            "type",
+            "window_ms"
+        ]
     );
     // Optional result members are omitted, not null.
     let result = ResultRec {
@@ -422,7 +431,8 @@ impl EventLogSink for RecordingSink {
 
 fn open_log(dir: &TempDir, cfg: AuditCfg) -> (Arc<AuditLog>, StartInfo, Arc<RecordingSink>) {
     let sink = Arc::new(RecordingSink::default());
-    let (log, info) = AuditLog::open(&dir.path().join("audit"), &host(), &cfg, sink.clone()).unwrap();
+    let (log, info) =
+        AuditLog::open(&dir.path().join("audit"), &host(), &cfg, sink.clone()).unwrap();
     (log, info, sink)
 }
 
@@ -454,7 +464,11 @@ fn the_log_writes_the_spec_chain_byte_for_byte_semantics() {
                 assert_eq!(s.cumulative_hash, SPEC_HASHES[2]);
             }
             Record::AuthFail(af) => {
-                assert_eq!(log.append_at(Record::AuthFail(af), ts).unwrap(), 0, "buffered");
+                assert_eq!(
+                    log.append_at(Record::AuthFail(af), ts).unwrap(),
+                    0,
+                    "buffered"
+                );
                 assert_eq!(log.current_seq(), 9);
                 log.tick(ts).unwrap();
             }
@@ -469,7 +483,10 @@ fn the_log_writes_the_spec_chain_byte_for_byte_semantics() {
     assert_eq!(files.len(), 1);
     assert!(files[0].2.ends_with("wrap-20261025.jsonl"));
     let records = read_records(&audit_dir);
-    let hashes: Vec<&str> = records.iter().map(|r| r["hash"].as_str().unwrap()).collect();
+    let hashes: Vec<&str> = records
+        .iter()
+        .map(|r| r["hash"].as_str().unwrap())
+        .collect();
     assert_eq!(hashes, SPEC_HASHES[..14].to_vec());
     let events = sink.0.lock().clone();
     let ids: Vec<u16> = events.iter().map(|e| e.id).collect();
@@ -492,7 +509,10 @@ fn the_log_writes_the_spec_chain_byte_for_byte_semantics() {
         ["4".to_owned(), SPEC_HASHES[2].to_owned(), "3".to_owned()]
     );
     let report = verify(&audit_dir).unwrap();
-    assert_eq!((report.first_seq, report.last_seq, report.records), (1, 14, 14));
+    assert_eq!(
+        (report.first_seq, report.last_seq, report.records),
+        (1, 14, 14)
+    );
     assert_eq!(report.last_hash, SPEC_HASHES[13]);
     assert!(!report.ends_clean);
 }
@@ -503,7 +523,8 @@ fn reopen_detects_clean_and_unclean_shutdowns_and_resumes_the_chain() {
     let t0 = 1_792_943_990_000;
     {
         let (log, _, _) = open_log(&dir, AuditCfg::default());
-        log.append_at(service_start(true, PrevShutdown::None, DIGEST), t0).unwrap();
+        log.append_at(service_start(true, PrevShutdown::None, DIGEST), t0)
+            .unwrap();
         log.seal_at(t0 + 1).unwrap();
         log.append_at(
             Record::PolicyLoad(PolicyLoad {
@@ -530,7 +551,8 @@ fn reopen_detects_clean_and_unclean_shutdowns_and_resumes_the_chain() {
         }
     );
     assert_eq!(log.current_seq(), 3);
-    log.append_at(service_start(false, PrevShutdown::Unclean, DIGEST), t0 + 10).unwrap();
+    log.append_at(service_start(false, PrevShutdown::Unclean, DIGEST), t0 + 10)
+        .unwrap();
     log.append_at(
         Record::UncleanShutdown(UncleanShutdown {
             last_seal_seq: info.last_seal_seq,
@@ -551,14 +573,19 @@ fn reopen_detects_clean_and_unclean_shutdowns_and_resumes_the_chain() {
     )
     .unwrap();
     let s = log.seal_at(t0 + 21).unwrap();
-    assert_eq!((s.seq, s.count), (7, 4), "seal covers 3..=6 after the seal at 2");
+    assert_eq!(
+        (s.seq, s.count),
+        (7, 4),
+        "seal covers 3..=6 after the seal at 2"
+    );
     drop(log);
 
     let (log, info, _) = open_log(&dir, AuditCfg::default());
     assert_eq!(info.prev_shutdown, PrevShutdown::Clean);
     assert_eq!(info.last_seal_seq, Some(7));
     assert!(!info.genesis);
-    log.append_at(service_start(false, PrevShutdown::Clean, DIGEST), t0 + 30).unwrap();
+    log.append_at(service_start(false, PrevShutdown::Clean, DIGEST), t0 + 30)
+        .unwrap();
     let report = verify(&dir.path().join("audit")).unwrap();
     assert_eq!(report.unclean_starts, vec![4], "the start after the crash");
     assert_eq!(report.last_seq, 8);
@@ -571,40 +598,61 @@ fn auth_fail_is_batched_and_coalesced_per_source_address() {
     let dir = tempfile::tempdir().unwrap();
     let (log, _, sink) = open_log(&dir, AuditCfg::default());
     let t = 1_792_944_200_000;
-    log.append_at(service_start(true, PrevShutdown::None, DIGEST), t).unwrap();
+    log.append_at(service_start(true, PrevShutdown::None, DIGEST), t)
+        .unwrap();
     let fail = |ip: &str, port: u16, reason: AuthFailReason| {
         Record::AuthFail(AuthFail::single(None, peer(ip, port), reason, None))
     };
-    log.append_at(fail("10.0.0.9", 1000, AuthFailReason::Chain), t).unwrap();
-    log.append_at(fail("10.0.0.9", 1001, AuthFailReason::NoSan), t + 10).unwrap();
-    log.append_at(fail("10.0.0.7", 2000, AuthFailReason::CertTime), t + 20).unwrap();
+    log.append_at(fail("10.0.0.9", 1000, AuthFailReason::Chain), t)
+        .unwrap();
+    log.append_at(fail("10.0.0.9", 1001, AuthFailReason::NoSan), t + 10)
+        .unwrap();
+    log.append_at(fail("10.0.0.7", 2000, AuthFailReason::CertTime), t + 20)
+        .unwrap();
     assert_eq!(log.current_seq(), 1, "nothing written before the flush");
     log.tick(t + 1_000).unwrap();
     assert_eq!(log.current_seq(), 3, "one record per source address");
     // More failures inside the window are held until the window ends.
-    log.append_at(fail("10.0.0.9", 1002, AuthFailReason::Chain), t + 5_000).unwrap();
-    log.append_at(fail("10.0.0.9", 1003, AuthFailReason::Revoked), t + 6_000).unwrap();
+    log.append_at(fail("10.0.0.9", 1002, AuthFailReason::Chain), t + 5_000)
+        .unwrap();
+    log.append_at(fail("10.0.0.9", 1003, AuthFailReason::Revoked), t + 6_000)
+        .unwrap();
     log.tick(t + 7_000).unwrap();
     assert_eq!(log.current_seq(), 3);
     log.tick(t + 60_000).unwrap();
-    assert_eq!(log.current_seq(), 4, "the coalesced remainder at the window's end");
+    assert_eq!(
+        log.current_seq(),
+        4,
+        "the coalesced remainder at the window's end"
+    );
     // A failure after the window opens a new window, written at the next tick.
-    log.append_at(fail("10.0.0.9", 1004, AuthFailReason::Skew), t + 70_000).unwrap();
+    log.append_at(fail("10.0.0.9", 1004, AuthFailReason::Skew), t + 70_000)
+        .unwrap();
     log.tick(t + 70_500).unwrap();
     assert_eq!(log.current_seq(), 5);
-    log.append_at(fail("10.0.0.8", 1, AuthFailReason::Chain), t + 71_000).unwrap();
+    log.append_at(fail("10.0.0.8", 1, AuthFailReason::Chain), t + 71_000)
+        .unwrap();
     log.flush_at(t + 71_500).unwrap();
     assert_eq!(log.current_seq(), 6, "flush writes everything pending");
 
     let records = read_records(&dir.path().join("audit"));
-    let fails: Vec<&Map<String, Value>> =
-        records.iter().filter(|r| r["type"] == "auth_fail").collect();
+    let fails: Vec<&Map<String, Value>> = records
+        .iter()
+        .filter(|r| r["type"] == "auth_fail")
+        .collect();
     assert_eq!(fails.len(), 5);
-    let first_9 = fails.iter().find(|r| r["peer"]["ip"] == "10.0.0.9").unwrap();
+    let first_9 = fails
+        .iter()
+        .find(|r| r["peer"]["ip"] == "10.0.0.9")
+        .unwrap();
     assert_eq!(first_9["count"], Value::from(2));
     assert_eq!(first_9["reason"], Value::from("chain"));
     assert_eq!(first_9["reasons"], serde_json::json!(["chain", "no_san"]));
-    assert_eq!(first_9["peer"]["port"], Value::from(0), "several ports coalesced");
+    assert_eq!(
+        first_9["peer"]["port"],
+        Value::from(0),
+        "several ports coalesced"
+    );
     assert_eq!(first_9["window_ms"], Value::from(60_000));
     let second_9 = fails[2];
     assert_eq!(second_9["peer"]["ip"], "10.0.0.9");
@@ -612,7 +660,10 @@ fn auth_fail_is_batched_and_coalesced_per_source_address() {
     assert_eq!(second_9["reasons"], serde_json::json!(["chain", "revoked"]));
     let ids: Vec<u16> = sink.0.lock().iter().map(|e| e.id).collect();
     assert!(ids.contains(&event_ids::AUTH_FAIL_CERT_TIME));
-    assert_eq!(ids.iter().filter(|i| **i == event_ids::AUTH_FAIL).count(), 4);
+    assert_eq!(
+        ids.iter().filter(|i| **i == event_ids::AUTH_FAIL).count(),
+        4
+    );
     verify(&dir.path().join("audit")).unwrap();
 }
 
@@ -625,7 +676,8 @@ fn rotation_by_size_and_by_day_keeps_the_chain_continuous() {
     };
     let (log, _, _) = open_log(&dir, cfg);
     let t = 1_792_944_000_000; // 2026-10-25
-    log.append_at(service_start(true, PrevShutdown::None, DIGEST), t).unwrap();
+    log.append_at(service_start(true, PrevShutdown::None, DIGEST), t)
+        .unwrap();
     for i in 0..8 {
         log.append_at(
             Record::Countersign(Countersign {
@@ -641,7 +693,8 @@ fn rotation_by_size_and_by_day_keeps_the_chain_continuous() {
         .unwrap();
     }
     let next_day = 1_793_059_200_000; // 2026-10-27T00:00Z
-    log.append_at(service_start(false, PrevShutdown::Clean, DIGEST), next_day).unwrap();
+    log.append_at(service_start(false, PrevShutdown::Clean, DIGEST), next_day)
+        .unwrap();
     let audit_dir = dir.path().join("audit");
     let files: Vec<String> = file::list_files(&audit_dir)
         .unwrap()
@@ -726,7 +779,8 @@ fn a_torn_last_line_is_skipped_on_resume_and_reported_by_verify() {
     let t = 1_792_944_000_000;
     {
         let (log, _, _) = open_log(&dir, AuditCfg::default());
-        log.append_at(service_start(true, PrevShutdown::None, DIGEST), t).unwrap();
+        log.append_at(service_start(true, PrevShutdown::None, DIGEST), t)
+            .unwrap();
     }
     let audit_dir = dir.path().join("audit");
     let path = file::list_files(&audit_dir).unwrap()[0].2.clone();
@@ -740,7 +794,8 @@ fn a_torn_last_line_is_skipped_on_resume_and_reported_by_verify() {
     assert_eq!(info.last_record_seq, Some(1));
     assert_eq!(info.prev_shutdown, PrevShutdown::Unclean);
     assert_eq!(
-        log.append_at(service_start(false, PrevShutdown::Unclean, DIGEST), t + 5).unwrap(),
+        log.append_at(service_start(false, PrevShutdown::Unclean, DIGEST), t + 5)
+            .unwrap(),
         2
     );
     let report = verify(&audit_dir).unwrap();
@@ -763,7 +818,8 @@ fn seal_rules() {
         })),
         Err(AuditError::SealViaAppend)
     ));
-    log.append(service_start(true, PrevShutdown::None, DIGEST)).unwrap();
+    log.append(service_start(true, PrevShutdown::None, DIGEST))
+        .unwrap();
     let s = log.seal().unwrap();
     assert_eq!((s.seq, s.count), (2, 1));
     assert!(!log.has_unsealed());
@@ -774,7 +830,8 @@ fn seal_rules() {
 async fn the_sealer_seals_periodically_and_stops_on_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let (log, _, sink) = open_log(&dir, AuditCfg::default());
-    log.append(service_start(true, PrevShutdown::None, DIGEST)).unwrap();
+    log.append(service_start(true, PrevShutdown::None, DIGEST))
+        .unwrap();
     let shutdown = CancellationToken::new();
     log.start_sealer(20, shutdown.clone());
     for _ in 0..200 {
@@ -826,7 +883,10 @@ fn capture_writer_appends_capped_bytes_and_plugs_into_job_output() {
     w.write_channel(Channel::Stderr, b"e");
     w.sync().unwrap();
     let [out, err] = w.capture_paths();
-    assert!(out.ends_with(&format!("capture/20261025-{JOB}.stdout")) || out.ends_with(&format!("capture\\20261025-{JOB}.stdout")));
+    assert!(
+        out.ends_with(&format!("capture/20261025-{JOB}.stdout"))
+            || out.ends_with(&format!("capture\\20261025-{JOB}.stdout"))
+    );
     assert_eq!(std::fs::read(&out).unwrap(), b"abcde");
     assert_eq!(std::fs::read(&err).unwrap(), b"e");
 
@@ -842,7 +902,11 @@ fn capture_writer_appends_capped_bytes_and_plugs_into_job_output() {
     output.push(Channel::Stdout, b"hello");
     output.close(Channel::Stdout);
     output.close(Channel::Stderr);
-    let path = dir.path().join("audit").join(CAPTURE_DIR).join(format!("{day}-{job}.stdout"));
+    let path = dir
+        .path()
+        .join("audit")
+        .join(CAPTURE_DIR)
+        .join(format!("{day}-{job}.stdout"));
     assert_eq!(std::fs::read(path).unwrap(), b"hello");
 }
 
@@ -852,7 +916,10 @@ fn day_of_matches_the_spec_file_names() {
     assert_eq!(day_of(1_792_972_800_000), "20261026");
     assert_eq!(day_of(0), "19700101");
     assert_eq!(day_of(951_782_400_000), "20000229");
-    assert_eq!(file::parse_name("wrap-20261025-3.jsonl"), Some(("20261025".into(), 3)));
+    assert_eq!(
+        file::parse_name("wrap-20261025-3.jsonl"),
+        Some(("20261025".into(), 3))
+    );
     assert_eq!(file::parse_name("wrap-2026102.jsonl"), None);
     assert_eq!(file::file_name("20261025", 0), "wrap-20261025.jsonl");
 }
@@ -862,15 +929,23 @@ fn a_seal_due_on_a_new_day_is_the_rotation_seal() {
     let dir = tempfile::tempdir().unwrap();
     let (log, _, _) = open_log(&dir, AuditCfg::default());
     let t = 1_792_944_000_000;
-    log.append_at(service_start(true, PrevShutdown::None, DIGEST), t).unwrap();
+    log.append_at(service_start(true, PrevShutdown::None, DIGEST), t)
+        .unwrap();
     let s = log.seal_at(1_793_059_200_000).unwrap();
     assert_eq!((s.seq, s.count), (3, 2), "covers service_start and rotate");
     assert_eq!(log.current_seq(), 3, "no second, empty seal");
     let files = file::list_files(&dir.path().join("audit")).unwrap();
     assert_eq!(files.len(), 2);
-    assert_eq!(std::fs::metadata(&files[1].2).unwrap().len(), 0, "the new file is empty until the next record");
+    assert_eq!(
+        std::fs::metadata(&files[1].2).unwrap().len(),
+        0,
+        "the new file is empty until the next record"
+    );
     drop(log);
     let (_, info, _) = open_log(&dir, AuditCfg::default());
-    assert_eq!((info.last_record_seq, info.last_seal_seq), (Some(3), Some(3)));
+    assert_eq!(
+        (info.last_record_seq, info.last_seal_seq),
+        (Some(3), Some(3))
+    );
     assert!(verify(&dir.path().join("audit")).unwrap().records == 3);
 }

@@ -20,25 +20,27 @@ use std::sync::Arc;
 use std::thread;
 
 use tokio::sync::mpsc;
-use windows::core::{PCWSTR, BOOL};
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectAssociateCompletionPortInformation,
-    JobObjectBasicProcessIdList, JobObjectCpuRateControlInformation, JobObjectEndOfJobTimeInformation,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+    JobObjectAssociateCompletionPortInformation, JobObjectBasicProcessIdList,
+    JobObjectCpuRateControlInformation, JobObjectEndOfJobTimeInformation,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject, JOBOBJECTINFOCLASS, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
     JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOBOBJECT_END_OF_JOB_TIME_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
     JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_JOB_TIME,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_LIMIT_PROCESS_TIME,
-    JOB_OBJECT_POST_AT_END_OF_JOB,
+    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOB_OBJECT_LIMIT_PROCESS_TIME, JOB_OBJECT_POST_AT_END_OF_JOB,
 };
 use windows::Win32::System::SystemServices::{
     JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS, JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT,
-    JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, JOB_OBJECT_MSG_END_OF_JOB_TIME, JOB_OBJECT_MSG_END_OF_PROCESS_TIME,
-    JOB_OBJECT_MSG_EXIT_PROCESS, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_MSG_NEW_PROCESS,
+    JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, JOB_OBJECT_MSG_END_OF_JOB_TIME,
+    JOB_OBJECT_MSG_END_OF_PROCESS_TIME, JOB_OBJECT_MSG_EXIT_PROCESS,
+    JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_MSG_NEW_PROCESS,
     JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT,
 };
 use windows::Win32::System::Threading::INFINITE;
@@ -141,11 +143,15 @@ impl JobObject {
 
         let cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
             ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
-            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: cpu_rate(l.cpu_percent) },
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 {
+                CpuRate: cpu_rate(l.cpu_percent),
+            },
         };
         job.set_info(JobObjectCpuRateControlInformation, &cpu)?;
 
-        let eoj = JOBOBJECT_END_OF_JOB_TIME_INFORMATION { EndOfJobTimeAction: JOB_OBJECT_POST_AT_END_OF_JOB };
+        let eoj = JOBOBJECT_END_OF_JOB_TIME_INFORMATION {
+            EndOfJobTimeAction: JOB_OBJECT_POST_AT_END_OF_JOB,
+        };
         job.set_info(JobObjectEndOfJobTimeInformation, &eoj)?;
         Ok(job)
     }
@@ -204,11 +210,15 @@ impl JobObject {
             // inside `buf`.
             let (assigned, listed) = unsafe {
                 let p = base.cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
-                ((*p).NumberOfAssignedProcesses as usize, (*p).NumberOfProcessIdsInList as usize)
+                (
+                    (*p).NumberOfAssignedProcesses as usize,
+                    (*p).NumberOfProcessIdsInList as usize,
+                )
             };
             if !more && listed <= capacity {
                 // SAFETY: `listed` entries of `usize` start at `header` and lie within `buf`.
-                let ids = unsafe { slice::from_raw_parts(base.add(header).cast::<usize>(), listed) };
+                let ids =
+                    unsafe { slice::from_raw_parts(base.add(header).cast::<usize>(), listed) };
                 return Ok(ids.iter().map(|&id| id as u32).collect());
             }
             capacity = assigned.max(capacity * 2).max(listed + 1);
@@ -285,7 +295,8 @@ impl CompletionPort {
     /// drained by exactly one pump thread.
     pub fn new() -> io::Result<Arc<CompletionPort>> {
         // SAFETY: creating a bare port; the returned handle is ours and non-inheritable.
-        let h = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1) }.map_err(to_io)?;
+        let h =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1) }.map_err(to_io)?;
         // SAFETY: a handle just returned by `CreateIoCompletionPort`.
         Ok(Arc::new(CompletionPort(unsafe { from_win32(h) })))
     }
@@ -295,7 +306,10 @@ impl CompletionPort {
     /// [`STOP_KEY`].
     pub fn associate(&self, job: &JobObject, key: u64) -> io::Result<()> {
         if key == STOP_KEY {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "completion key is reserved"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "completion key is reserved",
+            ));
         }
         let info = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
             CompletionKey: key as usize as *mut c_void,
@@ -337,7 +351,9 @@ fn pump(port: Arc<CompletionPort>, tx: mpsc::UnboundedSender<(u64, JobMessage)>)
         let mut overlapped: *mut OVERLAPPED = ptr::null_mut();
         // SAFETY: all three out-pointers are valid for the call; the port handle is kept alive
         // by the `Arc` this thread holds.
-        let r = unsafe { GetQueuedCompletionStatus(port.raw(), &mut msg, &mut key, &mut overlapped, INFINITE) };
+        let r = unsafe {
+            GetQueuedCompletionStatus(port.raw(), &mut msg, &mut key, &mut overlapped, INFINITE)
+        };
         if let Err(e) = r {
             if overlapped.is_null() {
                 // The port was closed or the wait was abandoned: nothing more will arrive.
@@ -405,7 +421,11 @@ mod tests {
 
     #[test]
     fn cpu_rate_is_hundredths_of_a_percent() {
-        assert_eq!(cpu_rate(50), 5_000, "12.1: the default 50 gives CpuRate 5000");
+        assert_eq!(
+            cpu_rate(50),
+            5_000,
+            "12.1: the default 50 gives CpuRate 5000"
+        );
         assert_eq!(cpu_rate(100), 10_000);
         assert_eq!(cpu_rate(0), 100, "clamped into the valid range");
         assert_eq!(cpu_rate(1_000), 10_000);
@@ -422,13 +442,25 @@ mod tests {
     fn messages_decode_per_12_1() {
         assert_eq!(JobMessage::decode(4, 0), JobMessage::ActiveProcessZero);
         assert_eq!(JobMessage::decode(1, 0), JobMessage::EndOfJobTime);
-        assert_eq!(JobMessage::decode(2, 77), JobMessage::EndOfProcessTime { pid: 77 });
-        assert_eq!(JobMessage::decode(9, 77), JobMessage::ProcessMemoryLimit { pid: 77 });
-        assert_eq!(JobMessage::decode(10, 77), JobMessage::JobMemoryLimit { pid: 77 });
+        assert_eq!(
+            JobMessage::decode(2, 77),
+            JobMessage::EndOfProcessTime { pid: 77 }
+        );
+        assert_eq!(
+            JobMessage::decode(9, 77),
+            JobMessage::ProcessMemoryLimit { pid: 77 }
+        );
+        assert_eq!(
+            JobMessage::decode(10, 77),
+            JobMessage::JobMemoryLimit { pid: 77 }
+        );
         assert_eq!(JobMessage::decode(3, 0), JobMessage::ActiveProcessLimit);
         assert_eq!(JobMessage::decode(6, 5), JobMessage::NewProcess { pid: 5 });
         assert_eq!(JobMessage::decode(7, 5), JobMessage::ExitProcess { pid: 5 });
-        assert_eq!(JobMessage::decode(8, 5), JobMessage::AbnormalExit { pid: 5 });
+        assert_eq!(
+            JobMessage::decode(8, 5),
+            JobMessage::AbnormalExit { pid: 5 }
+        );
         assert_eq!(JobMessage::decode(11, 0), JobMessage::Other(11));
     }
 
@@ -447,7 +479,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn completion_port_pump_delivers_and_stops() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let port = CompletionPort::new().expect("port");
         let job = JobObject::new_execute(limits::MAX_PROCESSES).expect("job");
         port.associate(&job, 42).expect("associate");
@@ -456,10 +491,16 @@ mod tests {
         port.start_pump(tx);
         // A synthetic message: the pump decodes whatever the port delivers.
         // SAFETY: test-only post with no overlapped structure.
-        unsafe { PostQueuedCompletionStatus(port.raw(), JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, 42, None) }.unwrap();
+        unsafe {
+            PostQueuedCompletionStatus(port.raw(), JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, 42, None)
+        }
+        .unwrap();
         let got = rt.block_on(rx.recv()).expect("message");
         assert_eq!(got, (42, JobMessage::ActiveProcessZero));
         port.stop().unwrap();
-        assert!(rt.block_on(rx.recv()).is_none(), "the pump dropped the sender after stop");
+        assert!(
+            rt.block_on(rx.recv()).is_none(),
+            "the pump dropped the sender after stop"
+        );
     }
 }

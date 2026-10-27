@@ -570,7 +570,10 @@ mod tests {
         assert_eq!(e.message.chars().count(), limits::MAX_ERR_MESSAGE_LEN);
         assert!(e.message.ends_with('…'));
         let exact = "x".repeat(limits::MAX_ERR_MESSAGE_LEN);
-        assert_eq!(ErrorObject::new(ErrorCode::Internal, exact.clone()).message, exact);
+        assert_eq!(
+            ErrorObject::new(ErrorCode::Internal, exact.clone()).message,
+            exact
+        );
     }
 
     #[test]
@@ -611,7 +614,10 @@ mod tests {
         let err = env.body_as::<Body>().unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
         assert!(err.message.chars().count() <= limits::MAX_ERR_MESSAGE_LEN);
-        assert!(!err.message.contains("xxxx"), "7.6: the value is not echoed");
+        assert!(
+            !err.message.contains("xxxx"),
+            "7.6: the value is not echoed"
+        );
         assert!(err.message.contains("execute"));
         let mut res = Envelope::res_err(RequestId::ZERO, "execute", None, err);
         res.seq = 1;

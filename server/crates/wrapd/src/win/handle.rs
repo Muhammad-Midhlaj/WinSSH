@@ -54,7 +54,11 @@ pub fn is_inheritable(h: HANDLE) -> io::Result<bool> {
 
 /// Set or clear the inheritable flag. Only the three child pipe ends are ever set (16.5).
 pub fn set_inheritable(h: HANDLE, inheritable: bool) -> io::Result<()> {
-    let value = if inheritable { HANDLE_FLAG_INHERIT } else { HANDLE_FLAGS(0) };
+    let value = if inheritable {
+        HANDLE_FLAG_INHERIT
+    } else {
+        HANDLE_FLAGS(0)
+    };
     // SAFETY: plain FFI call on a handle the caller owns.
     unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, value) }.map_err(io::Error::other)
 }

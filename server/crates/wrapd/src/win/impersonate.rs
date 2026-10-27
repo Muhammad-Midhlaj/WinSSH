@@ -42,7 +42,9 @@ pub fn begin(token: &Token) -> io::Result<Guard> {
     unsafe {
         ImpersonateLoggedOnUser(token.raw())?;
     }
-    Ok(Guard { _not_send: PhantomData })
+    Ok(Guard {
+        _not_send: PhantomData,
+    })
 }
 
 impl Drop for Guard {
@@ -52,7 +54,9 @@ impl Drop for Guard {
         if reverted.is_err() {
             // A thread that cannot revert would carry one session's token into whatever the
             // blocking pool runs next (16.4). There is no safe way to continue.
-            tracing::error!("RevertToSelf failed; aborting to avoid leaking an impersonation token");
+            tracing::error!(
+                "RevertToSelf failed; aborting to avoid leaking an impersonation token"
+            );
             std::process::abort();
         }
         debug_assert!(
@@ -97,7 +101,10 @@ where
             // block — also on unwind — before the thread returns the value.
             f()
         };
-        debug_assert!(!thread_is_impersonating(), "impersonation leaked past the guard");
+        debug_assert!(
+            !thread_is_impersonating(),
+            "impersonation leaked past the guard"
+        );
         result
     })
     .await;

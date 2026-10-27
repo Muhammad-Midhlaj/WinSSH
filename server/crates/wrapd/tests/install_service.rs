@@ -41,15 +41,15 @@ fn wrapd(args: &[&str]) -> (bool, String) {
 }
 
 fn service_state() -> Option<ServiceState> {
-    let m = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .expect("SCM");
+    let m =
+        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).expect("SCM");
     let svc = m.open_service("wrapd", ServiceAccess::QUERY_STATUS).ok()?;
     Some(svc.query_status().expect("query status").current_state)
 }
 
 fn stop_service() {
-    let m = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .expect("SCM");
+    let m =
+        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).expect("SCM");
     let svc = m
         .open_service("wrapd", ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)
         .expect("open service");
@@ -146,7 +146,10 @@ async fn install_start_stop_uninstall() {
     first.push("--start");
     let (ok, out) = wrapd(&first);
     assert!(ok, "install failed:\n{out}");
-    assert!(out.contains("service_start audit record confirmed"), "{out}");
+    assert!(
+        out.contains("service_start audit record confirmed"),
+        "{out}"
+    );
     assert_eq!(service_state(), Some(ServiceState::Running));
     assert!(account_exists("WrapRunner") && account_exists("WrapAuditRetention"));
 
@@ -167,7 +170,12 @@ async fn install_start_stop_uninstall() {
     assert_eq!(res.ok, Some(true), "execute: {:?}", res.err);
     let (stdout, stderr, exit) = c.collect_job(id).await;
     let who = String::from_utf8_lossy(&stdout).to_ascii_lowercase();
-    assert_eq!(exit["exit_code"], json!(0), "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(
+        exit["exit_code"],
+        json!(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
     assert!(who.trim().ends_with("\\wraprunner"), "whoami: {who}");
     drop(c);
 
@@ -184,7 +192,10 @@ async fn install_start_stop_uninstall() {
     assert!(ok, "uninstall failed:\n{out}");
     assert_eq!(service_state(), None, "service still registered");
     assert!(!account_exists("WrapRunner") && !account_exists("WrapAuditRetention"));
-    assert!(data.join("audit").is_dir(), "uninstall without --purge removed data");
+    assert!(
+        data.join("audit").is_dir(),
+        "uninstall without --purge removed data"
+    );
     let (ok, out) = wrapd(&["uninstall", "--data-dir", &data_s, "--purge"]);
     assert!(ok, "purge failed:\n{out}");
     assert!(!data.exists(), "--purge left {}", data.display());

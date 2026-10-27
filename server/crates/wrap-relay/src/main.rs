@@ -14,7 +14,11 @@ use wrap_proto::uri::WrapUri;
 use wrap_relay::config::{self, Config};
 
 #[derive(Parser)]
-#[command(name = "wrap-relay", version, about = "WRAP relay (PROTOCOL.md section 14)")]
+#[command(
+    name = "wrap-relay",
+    version,
+    about = "WRAP relay (PROTOCOL.md section 14)"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -46,7 +50,10 @@ enum Cmd {
 fn init_logging() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 async fn wait_for_signal(shutdown: CancellationToken) {
@@ -120,16 +127,30 @@ mod tests {
 
     #[test]
     fn cli_parses_run_and_export_countersigns() {
-        let cli = Cli::try_parse_from(["wrap-relay", "run", "--config", "/etc/wrap-relay.toml"]).unwrap();
-        assert!(matches!(cli.cmd, Cmd::Run { config } if config.as_path() == Path::new("/etc/wrap-relay.toml")));
+        let cli =
+            Cli::try_parse_from(["wrap-relay", "run", "--config", "/etc/wrap-relay.toml"]).unwrap();
+        assert!(
+            matches!(cli.cmd, Cmd::Run { config } if config.as_path() == Path::new("/etc/wrap-relay.toml"))
+        );
         let cli = Cli::try_parse_from(["wrap-relay", "run"]).unwrap();
         assert!(matches!(cli.cmd, Cmd::Run { config } if config == default_config()));
-        let cli = Cli::try_parse_from(["wrap-relay", "export-countersigns", "--host", "wrap://host/build-07"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "wrap-relay",
+            "export-countersigns",
+            "--host",
+            "wrap://host/build-07",
+        ])
+        .unwrap();
         match cli.cmd {
-            Cmd::ExportCountersigns { host, .. } => assert_eq!(host.to_string(), "wrap://host/build-07"),
+            Cmd::ExportCountersigns { host, .. } => {
+                assert_eq!(host.to_string(), "wrap://host/build-07")
+            }
             Cmd::Run { .. } => panic!("wrong command"),
         }
-        assert!(Cli::try_parse_from(["wrap-relay", "export-countersigns", "--host", "build-07"]).is_err());
+        assert!(
+            Cli::try_parse_from(["wrap-relay", "export-countersigns", "--host", "build-07"])
+                .is_err()
+        );
         assert!(Cli::try_parse_from(["wrap-relay", "export-countersigns"]).is_err());
     }
 }

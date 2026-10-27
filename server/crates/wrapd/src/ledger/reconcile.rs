@@ -55,9 +55,10 @@ pub(super) struct DiscardOutcome {
 /// A `completed` chunk entry whose stored `res` says `committed:true` keeps its success (9.6).
 fn keeps_success(entry: &Entry) -> bool {
     entry.state == State::Completed
-        && entry.result.as_ref().is_some_and(|r| {
-            r.ok && r.body.get("committed").and_then(Value::as_bool) == Some(true)
-        })
+        && entry
+            .result
+            .as_ref()
+            .is_some_and(|r| r.ok && r.body.get("committed").and_then(Value::as_bool) == Some(true))
 }
 
 /// The error stored on a discarded chunk (9.6: `not_found`, message `write_id discarded`).

@@ -28,16 +28,18 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
-    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileRenameInfo, FileRenameInfoEx, FileStandardInfo,
-    FlushFileBuffers, GetDriveTypeW, GetFileAttributesW, GetFileInformationByHandleEx, GetFileType,
-    GetFinalPathNameByHandleW, MoveFileExW, SetFileInformationByHandle, DELETE, FILE_ADD_FILE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_BASIC_INFO, FILE_CREATION_DISPOSITION, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    FILE_TYPE_DISK, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MOVE_FILE_FLAGS,
-    OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_DOS,
+    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileRenameInfo, FileRenameInfoEx,
+    FileStandardInfo, FlushFileBuffers, GetDriveTypeW, GetFileAttributesW,
+    GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW, MoveFileExW,
+    SetFileInformationByHandle, DELETE, FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_CREATION_DISPOSITION, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_GENERIC_READ,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FILE_TYPE_DISK, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MOVE_FILE_FLAGS, OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_DOS,
 };
 use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
@@ -102,7 +104,18 @@ pub fn create_file(
     let w = wide_nul(path.as_os_str());
     // SAFETY: `w` is a NUL-terminated UTF-16 string alive for the call; no security attributes
     // (non-inheritable), no template.
-    let h = unsafe { CreateFileW(PCWSTR(w.as_ptr()), access, share, None, disposition, flags, None) }.map_err(to_io)?;
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(w.as_ptr()),
+            access,
+            share,
+            None,
+            disposition,
+            flags,
+            None,
+        )
+    }
+    .map_err(to_io)?;
     // SAFETY: a handle just returned by `CreateFileW`.
     Ok(unsafe { from_win32(h) })
 }
@@ -165,8 +178,15 @@ fn query_info<T>(h: HANDLE, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Result<T> {
     // C information structs; the kernel fills it completely on success.
     let mut info: T = unsafe { zeroed() };
     // SAFETY: `info` is a valid buffer of `size_of::<T>()` bytes for the duration of the call.
-    unsafe { GetFileInformationByHandleEx(h, class, (&mut info as *mut T).cast::<c_void>(), size_of::<T>() as u32) }
-        .map_err(to_io)?;
+    unsafe {
+        GetFileInformationByHandleEx(
+            h,
+            class,
+            (&mut info as *mut T).cast::<c_void>(),
+            size_of::<T>() as u32,
+        )
+    }
+    .map_err(to_io)?;
     Ok(info)
 }
 
@@ -242,12 +262,20 @@ pub struct RelativeOpen {
 
 impl RelativeOpen {
     /// Attributes only (sizing an entry during the quota walk, 12.6).
-    pub const ATTRIBUTES: RelativeOpen = RelativeOpen { access: FILE_READ_ATTRIBUTES.0, follow_reparse: false };
+    pub const ATTRIBUTES: RelativeOpen = RelativeOpen {
+        access: FILE_READ_ATTRIBUTES.0,
+        follow_reparse: false,
+    };
     /// Listing a subdirectory (12.5 traversal).
-    pub const LIST: RelativeOpen =
-        RelativeOpen { access: FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0, follow_reparse: false };
+    pub const LIST: RelativeOpen = RelativeOpen {
+        access: FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0,
+        follow_reparse: false,
+    };
     /// Deleting an entry by handle ([`delete_by_handle`]).
-    pub const DELETE: RelativeOpen = RelativeOpen { access: DELETE.0 | FILE_READ_ATTRIBUTES.0, follow_reparse: false };
+    pub const DELETE: RelativeOpen = RelativeOpen {
+        access: DELETE.0 | FILE_READ_ATTRIBUTES.0,
+        follow_reparse: false,
+    };
 }
 
 /// `OBJECT_ATTRIBUTES` (ntdef.h); declared here because the `Wdk_Foundation` feature is not
@@ -281,12 +309,11 @@ extern "system" {
 
 /// Rejects anything that is not a single, plain directory entry name.
 fn validate_component(name: &str) -> io::Result<()> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains(['\\', '/', '\0', ':'])
-    {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain directory entry name"));
+    if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/', '\0', ':']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a plain directory entry name",
+        ));
     }
     Ok(())
 }
@@ -301,7 +328,11 @@ pub fn open_relative(dir: HANDLE, name: &str, flags: RelativeOpen) -> io::Result
     let mut name_w: Vec<u16> = name.encode_utf16().collect();
     let len_bytes = u16::try_from(name_w.len() * size_of::<u16>())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "entry name too long"))?;
-    let object_name = UNICODE_STRING { Length: len_bytes, MaximumLength: len_bytes, Buffer: PWSTR(name_w.as_mut_ptr()) };
+    let object_name = UNICODE_STRING {
+        Length: len_bytes,
+        MaximumLength: len_bytes,
+        Buffer: PWSTR(name_w.as_mut_ptr()),
+    };
     let attributes = ObjectAttributes {
         length: size_of::<ObjectAttributes>() as u32,
         root_directory: dir,
@@ -369,7 +400,14 @@ pub fn list_dir(h: HANDLE) -> io::Result<Vec<DirEntry>> {
     loop {
         // SAFETY: `buf` is `buf_bytes` long and 8-byte aligned; entries are read below with
         // bounds checks against `buf_bytes`.
-        let r = unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast::<c_void>(), buf_bytes as u32) };
+        let r = unsafe {
+            GetFileInformationByHandleEx(
+                h,
+                class,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf_bytes as u32,
+            )
+        };
         if let Err(e) = r {
             if win32_code(&e) == ERROR_NO_MORE_FILES.0 {
                 break;
@@ -385,7 +423,11 @@ pub fn list_dir(h: HANDLE) -> io::Result<Vec<DirEntry>> {
             }
             // SAFETY: `offset + header` lies within `buf` (checked above); `read_unaligned`
             // tolerates any alignment.
-            let info: FILE_FULL_DIR_INFO = unsafe { base.add(offset).cast::<FILE_FULL_DIR_INFO>().read_unaligned() };
+            let info: FILE_FULL_DIR_INFO = unsafe {
+                base.add(offset)
+                    .cast::<FILE_FULL_DIR_INFO>()
+                    .read_unaligned()
+            };
             let name_units = info.FileNameLength as usize / size_of::<u16>();
             let name_offset = offset + header;
             if name_offset + name_units * size_of::<u16>() > buf_bytes {
@@ -393,7 +435,8 @@ pub fn list_dir(h: HANDLE) -> io::Result<Vec<DirEntry>> {
             }
             // SAFETY: the name lies within `buf` (checked above); entries start on 8-byte
             // boundaries and the name offset is even, so the `u16` alignment holds.
-            let name_slice = unsafe { slice::from_raw_parts(base.add(name_offset).cast::<u16>(), name_units) };
+            let name_slice =
+                unsafe { slice::from_raw_parts(base.add(name_offset).cast::<u16>(), name_units) };
             let name = String::from_utf16_lossy(name_slice);
             if name != "." && name != ".." {
                 out.push(DirEntry {
@@ -426,7 +469,12 @@ enum RenameArg {
 
 /// `SetFileInformationByHandle(FileRenameInfo[Ex])` with a `FILE_RENAME_INFO` built in a
 /// pointer-aligned buffer.
-fn set_rename_info(h: HANDLE, new_verbatim: &Path, class: FILE_INFO_BY_HANDLE_CLASS, arg: RenameArg) -> io::Result<()> {
+fn set_rename_info(
+    h: HANDLE,
+    new_verbatim: &Path,
+    class: FILE_INFO_BY_HANDLE_CLASS,
+    arg: RenameArg,
+) -> io::Result<()> {
     let name: Vec<u16> = new_verbatim.as_os_str().encode_wide().collect();
     let name_bytes = name.len() * size_of::<u16>();
     let header = offset_of!(FILE_RENAME_INFO, FileName);
@@ -504,24 +552,38 @@ pub fn flush(h: HANDLE) -> io::Result<()> {
 /// following is deleted as the link itself (12.5).
 pub fn delete_by_handle(h: HANDLE) -> io::Result<()> {
     let ex = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0),
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0,
+        ),
     };
     // SAFETY: `ex` is a valid struct of the declared size for the call.
     let r = unsafe {
-        SetFileInformationByHandle(h, FileDispositionInfoEx, (&ex as *const FILE_DISPOSITION_INFO_EX).cast::<c_void>(), size_of::<FILE_DISPOSITION_INFO_EX>() as u32)
+        SetFileInformationByHandle(
+            h,
+            FileDispositionInfoEx,
+            (&ex as *const FILE_DISPOSITION_INFO_EX).cast::<c_void>(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
     }
     .map_err(to_io);
     match r {
         Ok(()) => return Ok(()),
         Err(e) if is_unsupported(&e) => {
-            tracing::debug!("FileDispositionInfoEx unavailable; falling back to FileDispositionInfo");
+            tracing::debug!(
+                "FileDispositionInfoEx unavailable; falling back to FileDispositionInfo"
+            );
         }
         Err(e) => return Err(e),
     }
     let plain = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: `plain` is a valid struct of the declared size for the call.
     unsafe {
-        SetFileInformationByHandle(h, FileDispositionInfo, (&plain as *const FILE_DISPOSITION_INFO).cast::<c_void>(), size_of::<FILE_DISPOSITION_INFO>() as u32)
+        SetFileInformationByHandle(
+            h,
+            FileDispositionInfo,
+            (&plain as *const FILE_DISPOSITION_INFO).cast::<c_void>(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
     }
     .map_err(to_io)
 }
@@ -605,7 +667,10 @@ mod tests {
         assert!(handle_is_directory(dir.as_win32()).unwrap());
         assert!(is_fixed_local_volume(&fp[4..]) || drive_type(&fp[4..]).is_some());
         let nul = open_for_canonicalise(&d.join("NUL").to_string_lossy(), false).unwrap();
-        assert!(!is_disk_file(nul.as_win32()).unwrap(), "13.4 step 3: a device is not a disk file");
+        assert!(
+            !is_disk_file(nul.as_win32()).unwrap(),
+            "13.4 step 3: a device is not a disk file"
+        );
         assert!(!is_reparse_point(&d.join("a.txt")).unwrap());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -624,10 +689,24 @@ mod tests {
         let fp = final_path(sub.as_win32()).unwrap();
         assert!(fp.to_ascii_lowercase().ends_with(r"\sub"));
         let files = list_dir(sub.as_win32()).unwrap();
-        assert_eq!(files, vec![DirEntry { name: "f.bin".into(), is_dir: false, is_reparse: false, size: 100, allocated: files[0].allocated }]);
+        assert_eq!(
+            files,
+            vec![DirEntry {
+                name: "f.bin".into(),
+                is_dir: false,
+                is_reparse: false,
+                size: 100,
+                allocated: files[0].allocated
+            }]
+        );
         assert!(open_relative(root.as_win32(), "..", RelativeOpen::LIST).is_err());
         assert!(open_relative(root.as_win32(), "sub\\f.bin", RelativeOpen::LIST).is_err());
-        assert!(open_relative(root.as_win32(), "missing", RelativeOpen::ATTRIBUTES).unwrap_err().raw_os_error() == Some(2));
+        assert!(
+            open_relative(root.as_win32(), "missing", RelativeOpen::ATTRIBUTES)
+                .unwrap_err()
+                .raw_os_error()
+                == Some(2)
+        );
 
         let f = create_file(
             &d.join("sub\\f.bin"),
@@ -660,21 +739,41 @@ mod tests {
         std::fs::create_dir(d.join("target")).unwrap();
         std::fs::write(d.join("target\\secret.txt"), b"x").unwrap();
         let status = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J", &d.join("link").to_string_lossy(), &d.join("target").to_string_lossy()])
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &d.join("link").to_string_lossy(),
+                &d.join("target").to_string_lossy(),
+            ])
             .status()
             .unwrap();
         assert!(status.success(), "mklink /J needs no privilege");
         let root = open_for_canonicalise(&d.to_string_lossy(), false).unwrap();
-        let link = list_dir(root.as_win32()).unwrap().into_iter().find(|e| e.name == "link").unwrap();
+        let link = list_dir(root.as_win32())
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "link")
+            .unwrap();
         assert!(link.is_reparse && link.is_dir);
-        assert!(is_reparse_point(&std::path::PathBuf::from(format!(r"\\?\{}", d.join("link").display()))).unwrap());
+        assert!(is_reparse_point(&std::path::PathBuf::from(format!(
+            r"\\?\{}",
+            d.join("link").display()
+        )))
+        .unwrap());
         let h = open_relative(root.as_win32(), "link", RelativeOpen::DELETE).unwrap();
         assert!(handle_is_reparse_point(h.as_win32()).unwrap());
         let fp = final_path(h.as_win32()).unwrap();
-        assert!(fp.to_ascii_lowercase().ends_with(r"\link"), "the link itself, not its target: {fp}");
+        assert!(
+            fp.to_ascii_lowercase().ends_with(r"\link"),
+            "the link itself, not its target: {fp}"
+        );
         delete_by_handle(h.as_win32()).unwrap();
         drop(h);
-        assert!(d.join("target\\secret.txt").exists(), "deleting the junction leaves the target alone");
+        assert!(
+            d.join("target\\secret.txt").exists(),
+            "deleting the junction leaves the target alone"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

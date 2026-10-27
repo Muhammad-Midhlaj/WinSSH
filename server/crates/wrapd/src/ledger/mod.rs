@@ -548,10 +548,7 @@ impl Ledger {
 
     /// The transfers a session opened and has not committed, for discard at session close
     /// (8.6 step 5, 9.6).
-    pub fn transfers_of_session(
-        &self,
-        sid: Sid,
-    ) -> Result<Vec<(WrapUri, RequestId)>, LedgerError> {
+    pub fn transfers_of_session(&self, sid: Sid) -> Result<Vec<(WrapUri, RequestId)>, LedgerError> {
         let txn = self.db.begin_read()?;
         let writes = txn.open_table(WRITES)?;
         let mut out = Vec::new();
@@ -621,9 +618,7 @@ impl Ledger {
     pub fn clean_stop(&self) -> Result<Option<bool>, LedgerError> {
         let txn = self.db.begin_read()?;
         let meta = txn.open_table(META)?;
-        Ok(meta
-            .get(META_LAST_CLEAN_STOP)?
-            .map(|g| g.value() == "true"))
+        Ok(meta.get(META_LAST_CLEAN_STOP)?.map(|g| g.value() == "true"))
     }
 }
 

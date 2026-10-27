@@ -673,10 +673,16 @@ fn manifest_path(bin: &Path, manifest: Option<&PathBuf>) -> PathBuf {
 /// configuration, a relative binary path, or an invalid `policy.toml`.
 pub fn plan_install(o: &InstallOptions) -> Result<Vec<Step>> {
     if !o.bin.is_absolute() {
-        bail!("the service binary path must be absolute: {}", o.bin.display());
+        bail!(
+            "the service binary path must be absolute: {}",
+            o.bin.display()
+        );
     }
     if !o.data_dir.is_absolute() {
-        bail!("the data directory must be absolute: {}", o.data_dir.display());
+        bail!(
+            "the data directory must be absolute: {}",
+            o.data_dir.display()
+        );
     }
     let data = &o.data_dir;
     let config_dst = data.join(CONFIG_FILE);
@@ -684,8 +690,7 @@ pub fn plan_install(o: &InstallOptions) -> Result<Vec<Step>> {
 
     // wrapd.toml: given, installed, or the 16.14 template.
     let (config_source, config_text) = if let Some(src) = &o.config {
-        let text = fs::read_to_string(src)
-            .with_context(|| format!("reading {}", src.display()))?;
+        let text = fs::read_to_string(src).with_context(|| format!("reading {}", src.display()))?;
         (FileSource::Copy(src.clone()), text)
     } else if config_dst.exists() {
         let text = fs::read_to_string(&config_dst)
@@ -705,14 +710,16 @@ pub fn plan_install(o: &InstallOptions) -> Result<Vec<Step>> {
     }
     if let Some(m) = o.mode {
         if m != cfg.mode() {
-            bail!("--mode {m} contradicts host.mode = {} in wrapd.toml", cfg.mode());
+            bail!(
+                "--mode {m} contradicts host.mode = {} in wrapd.toml",
+                cfg.mode()
+            );
         }
     }
 
     // policy.toml: given, installed, or the rule-less default.
     let (policy_source, policy_text) = if let Some(src) = &o.policy {
-        let text = fs::read_to_string(src)
-            .with_context(|| format!("reading {}", src.display()))?;
+        let text = fs::read_to_string(src).with_context(|| format!("reading {}", src.display()))?;
         (FileSource::Copy(src.clone()), text)
     } else if policy_dst.exists() {
         let text = fs::read_to_string(&policy_dst)
@@ -1214,8 +1221,8 @@ fn run_action(a: &Action, ctx: &mut Ctx) -> Result<Outcome> {
             },
         ),
         Action::AddMember { group, member } => {
-            let sid = sid::lookup_account(member)
-                .with_context(|| format!("looking up {member}"))?;
+            let sid =
+                sid::lookup_account(member).with_context(|| format!("looking up {member}"))?;
             Ok(
                 if accounts::add_group_member(group, &sid).context("NetLocalGroupAddMembers")? {
                     Outcome::Changed(format!("{member} added to {group}"))
@@ -1274,7 +1281,9 @@ fn run_action(a: &Action, ctx: &mut Ctx) -> Result<Outcome> {
         Action::Preshutdown => {
             let svc = open_service(ServiceAccess::CHANGE_CONFIG)?
                 .ok_or_else(|| anyhow!("service {SERVICE_NAME} is not registered"))?;
-            if crate::win::service::preshutdown_timeout_ms().ok().map(u64::from)
+            if crate::win::service::preshutdown_timeout_ms()
+                .ok()
+                .map(u64::from)
                 == Some(limits::PRESHUTDOWN_TIMEOUT_MS)
             {
                 return Ok(Outcome::Unchanged(format!(
@@ -1323,9 +1332,11 @@ fn run_action(a: &Action, ctx: &mut Ctx) -> Result<Outcome> {
             if to_remove.is_empty() {
                 return Ok(Outcome::Unchanged("not held".to_owned()));
             }
-            accounts::remove_account_rights(&sid, &to_remove)
-                .context("LsaRemoveAccountRights")?;
-            Ok(Outcome::Changed(format!("revoked {}", to_remove.join(", "))))
+            accounts::remove_account_rights(&sid, &to_remove).context("LsaRemoveAccountRights")?;
+            Ok(Outcome::Changed(format!(
+                "revoked {}",
+                to_remove.join(", ")
+            )))
         }
         Action::DeleteUser { name } => {
             let Ok(sid) = sid::lookup_account(name) else {
@@ -1561,7 +1572,9 @@ fn register_service(bin: &Path, config: &Path, profile: Profile) -> Result<Outco
     let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_CONFIG;
     let outcome = if let Some(svc) = open_service(access)? {
         svc.change_config(&info).context("ChangeServiceConfig")?;
-        Outcome::Changed("existing registration reconfigured (takes effect at next start)".to_owned())
+        Outcome::Changed(
+            "existing registration reconfigured (takes effect at next start)".to_owned(),
+        )
     } else {
         let m = manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
         m.create_service(&info, access).context("CreateService")?;
@@ -1588,7 +1601,10 @@ fn wait_state(
             return Ok(st);
         }
         if want == ServiceState::Running && st.current_state == ServiceState::Stopped {
-            bail!("service stopped during start (exit code {:?})", st.exit_code);
+            bail!(
+                "service stopped during start (exit code {:?})",
+                st.exit_code
+            );
         }
         if Instant::now() >= deadline {
             bail!(
@@ -1792,9 +1808,15 @@ fn install_manifest(manifest: &Path, bin: &Path) -> Result<Outcome> {
 
 fn uninstall_manifest(manifest: &Path) -> Result<Outcome> {
     if !manifest.is_file() {
-        return Ok(Outcome::Skipped(format!("{} not found", manifest.display())));
+        return Ok(Outcome::Skipped(format!(
+            "{} not found",
+            manifest.display()
+        )));
     }
-    let o = tool(&system32("wevtutil.exe"), &["um".to_owned(), quote(manifest)])?;
+    let o = tool(
+        &system32("wevtutil.exe"),
+        &["um".to_owned(), quote(manifest)],
+    )?;
     Ok(if o.status.success() {
         Outcome::Changed("manifest unregistered".to_owned())
     } else {
@@ -1828,9 +1850,8 @@ fn retention_task(bin: &Path, audit_dir: &Path, days: u32, ctx: &Ctx) -> Result<
         .as_deref()
         .ok_or_else(|| anyhow!("the {RETENTION_ACCOUNT} password was not set by step 2b"))?;
     let body = ps_encode(&retention_script(audit_dir, days, bin));
-    let action_args = format!(
-        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {body}"
-    );
+    let action_args =
+        format!("-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {body}");
     let script = format!(
         "$ErrorActionPreference = 'Stop'\n\
          $pw = $env:WRAP_TASK_SECRET\n\
@@ -1858,7 +1879,11 @@ fn retention_task(bin: &Path, audit_dir: &Path, days: u32, ctx: &Ctx) -> Result<
 fn task_exists() -> Result<bool> {
     let o = tool(
         &system32("schtasks.exe"),
-        &["/Query".to_owned(), "/TN".to_owned(), format!("\"{RETENTION_TASK}\"")],
+        &[
+            "/Query".to_owned(),
+            "/TN".to_owned(),
+            format!("\"{RETENTION_TASK}\""),
+        ],
     )?;
     Ok(o.status.success())
 }
@@ -1883,16 +1908,17 @@ fn remove_task() -> Result<Outcome> {
 }
 
 fn netsh(args: &[String]) -> Result<Output> {
-    let mut all = vec![
-        "advfirewall".to_owned(),
-        "firewall".to_owned(),
-    ];
+    let mut all = vec!["advfirewall".to_owned(), "firewall".to_owned()];
     all.extend_from_slice(args);
     tool(&system32("netsh.exe"), &all)
 }
 
 fn firewall_rule_exists() -> Result<bool> {
-    let o = netsh(&["show".to_owned(), "rule".to_owned(), format!("name=\"{FIREWALL_RULE}\"")])?;
+    let o = netsh(&[
+        "show".to_owned(),
+        "rule".to_owned(),
+        format!("name=\"{FIREWALL_RULE}\""),
+    ])?;
     Ok(o.status.success())
 }
 
@@ -1903,7 +1929,11 @@ fn firewall(program: &Path, port: u16, remote: &str) -> Result<Outcome> {
     let existed = firewall_rule_exists()?;
     if existed {
         // Replace rather than merge, so a changed port, program or scope converges.
-        let o = netsh(&["delete".to_owned(), "rule".to_owned(), format!("name=\"{FIREWALL_RULE}\"")])?;
+        let o = netsh(&[
+            "delete".to_owned(),
+            "rule".to_owned(),
+            format!("name=\"{FIREWALL_RULE}\""),
+        ])?;
         if !o.status.success() {
             bail!("netsh delete rule failed: {}", text(&o));
         }
@@ -1934,7 +1964,11 @@ fn remove_firewall() -> Result<Outcome> {
     if !firewall_rule_exists()? {
         return Ok(Outcome::Unchanged("no such rule".to_owned()));
     }
-    let o = netsh(&["delete".to_owned(), "rule".to_owned(), format!("name=\"{FIREWALL_RULE}\"")])?;
+    let o = netsh(&[
+        "delete".to_owned(),
+        "rule".to_owned(),
+        format!("name=\"{FIREWALL_RULE}\""),
+    ])?;
     if !o.status.success() {
         bail!("netsh delete rule failed: {}", text(&o));
     }
@@ -1947,7 +1981,12 @@ fn long_paths() -> Result<Outcome> {
     let reg = system32("reg.exe");
     let q = tool(
         &reg,
-        &["query".to_owned(), quote(Path::new(FS_KEY)), "/v".to_owned(), "LongPathsEnabled".to_owned()],
+        &[
+            "query".to_owned(),
+            quote(Path::new(FS_KEY)),
+            "/v".to_owned(),
+            "LongPathsEnabled".to_owned(),
+        ],
     )?;
     if q.status.success() && String::from_utf8_lossy(&q.stdout).contains("0x1") {
         return Ok(Outcome::Unchanged("already 1".to_owned()));
@@ -1976,18 +2015,29 @@ fn time_sync() -> Outcome {
     let mut problems = Vec::new();
     match tool(
         &system32("sc.exe"),
-        &["config".to_owned(), "w32time".to_owned(), "start=".to_owned(), "auto".to_owned()],
+        &[
+            "config".to_owned(),
+            "w32time".to_owned(),
+            "start=".to_owned(),
+            "auto".to_owned(),
+        ],
     ) {
         Ok(o) if o.status.success() => {}
         Ok(o) => problems.push(format!("sc config w32time: {}", text(&o))),
         Err(e) => problems.push(format!("{e:#}")),
     }
-    match tool(&system32("net.exe"), &["start".to_owned(), "w32time".to_owned()]) {
+    match tool(
+        &system32("net.exe"),
+        &["start".to_owned(), "w32time".to_owned()],
+    ) {
         Ok(o) if o.status.success() || text(&o).contains(NET_ALREADY_STARTED) => {}
         Ok(o) => problems.push(format!("net start w32time: {}", text(&o))),
         Err(e) => problems.push(format!("{e:#}")),
     }
-    match tool(&system32("w32tm.exe"), &["/resync".to_owned(), "/nowait".to_owned()]) {
+    match tool(
+        &system32("w32tm.exe"),
+        &["/resync".to_owned(), "/nowait".to_owned()],
+    ) {
         Ok(o) if o.status.success() => {}
         Ok(o) => problems.push(format!("w32tm /resync: {}", text(&o))),
         Err(e) => problems.push(format!("{e:#}")),
@@ -2007,7 +2057,10 @@ fn time_sync() -> Outcome {
 /// (15.1, 12.5) — then deletes it. Reparse points are never followed: they are removed as links.
 fn purge(dir: &Path) -> Result<Outcome> {
     if !dir.exists() {
-        return Ok(Outcome::Unchanged(format!("{} does not exist", dir.display())));
+        return Ok(Outcome::Unchanged(format!(
+            "{} does not exist",
+            dir.display()
+        )));
     }
     let aces = [
         Ace::allow(Sid::administrators(), FULL, OI | CI),
@@ -2082,13 +2135,17 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "1", "1", "2b", "2b", "2b", "2b", "2", "2", "2", "2", "2", "2", "3", "4", "4",
-                "5", "5", "5", "5", "6", "6", "6", "7", "7", "8", "9"
+                "1", "1", "2b", "2b", "2b", "2b", "2", "2", "2", "2", "2", "2", "3", "4", "4", "5",
+                "5", "5", "5", "6", "6", "6", "7", "7", "8", "9"
             ]
         );
         let text = render(&steps);
         // Planning has no side effects.
-        assert!(!o.data_dir.exists(), "plan_install created {}", o.data_dir.display());
+        assert!(
+            !o.data_dir.exists(),
+            "plan_install created {}",
+            o.data_dir.display()
+        );
         let has = |needle: &str| {
             assert!(text.contains(needle), "plan lacks {needle:?}:\n{text}");
         };
@@ -2125,7 +2182,10 @@ mod tests {
         let Some(Action::File {
             source: FileSource::Default(cfg_text),
             ..
-        }) = steps.iter().find(|s| matches!(&s.action, Action::File { path, .. } if path.ends_with(CONFIG_FILE))).map(|s| s.action.clone())
+        }) = steps
+            .iter()
+            .find(|s| matches!(&s.action, Action::File { path, .. } if path.ends_with(CONFIG_FILE)))
+            .map(|s| s.action.clone())
         else {
             panic!("no wrapd.toml step");
         };
@@ -2167,7 +2227,10 @@ mod tests {
         has("no inbound firewall rule in relay mode");
         has("service not started");
         has("install ");
-        assert!(text.contains(&format!("from {}", tmp.path().join("policy.toml").display())));
+        assert!(text.contains(&format!(
+            "from {}",
+            tmp.path().join("policy.toml").display()
+        )));
         assert!(!o.data_dir.exists());
     }
 
@@ -2207,7 +2270,10 @@ mod tests {
             purge: false,
         };
         let kept = render(&plan_uninstall(&u));
-        assert!(kept.starts_with("[ 9] stop service wrapd if running\n[ 5] delete service wrapd\n"), "{kept}");
+        assert!(
+            kept.starts_with("[ 9] stop service wrapd if running\n[ 5] delete service wrapd\n"),
+            "{kept}"
+        );
         for needle in [
             "delete scheduled task \"WRAP Audit Retention\"",
             "wevtutil um",
@@ -2233,15 +2299,25 @@ mod tests {
         .expect("scan");
         assert_eq!(f.users, ["Zed", "amy"]);
         assert!(f.hard_quota);
-        assert_eq!(scan_policy(DEFAULT_POLICY).expect("scan"), PolicyFacts::default());
+        assert_eq!(
+            scan_policy(DEFAULT_POLICY).expect("scan"),
+            PolicyFacts::default()
+        );
     }
 
     #[test]
     fn retention_script_quotes_paths() {
-        let s = retention_script(Path::new(r"C:\Data's\audit"), 30, Path::new(r"C:\WRAP\wrapd.exe"));
+        let s = retention_script(
+            Path::new(r"C:\Data's\audit"),
+            30,
+            Path::new(r"C:\WRAP\wrapd.exe"),
+        );
         assert!(s.contains(r"$dir = 'C:\Data''s\audit'"), "{s}");
         assert!(s.contains("AddDays(-30)"), "{s}");
-        assert!(s.contains(r"& 'C:\WRAP\wrapd.exe' audit-note retention $_.Name"), "{s}");
+        assert!(
+            s.contains(r"& 'C:\WRAP\wrapd.exe' audit-note retention $_.Name"),
+            "{s}"
+        );
         assert!(s.contains(r"'^wrap-(\d{8})'"), "{s}");
     }
 

@@ -10,9 +10,9 @@
 mod capture;
 mod file;
 mod records;
-mod verify;
 #[cfg(test)]
 mod tests;
+mod verify;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -217,7 +217,10 @@ pub fn redact_args(patterns: &[regex::Regex], args: &[String]) -> Vec<String> {
     args.iter()
         .map(|a| {
             if patterns.iter().any(|p| p.is_match(a)) {
-                format!("[redacted:sha256:{}]", hex::encode(Sha256::digest(a.as_bytes())))
+                format!(
+                    "[redacted:sha256:{}]",
+                    hex::encode(Sha256::digest(a.as_bytes()))
+                )
             } else {
                 a.clone()
             }
@@ -534,9 +537,8 @@ impl AuditLog {
         tokio::spawn(async move {
             let mut seal_every =
                 tokio::time::interval(std::time::Duration::from_millis(interval_ms.max(1)));
-            let mut flush_every = tokio::time::interval(std::time::Duration::from_millis(
-                limits::AUTH_FAIL_FLUSH_MS,
-            ));
+            let mut flush_every =
+                tokio::time::interval(std::time::Duration::from_millis(limits::AUTH_FAIL_FLUSH_MS));
             seal_every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             flush_every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             seal_every.tick().await;
@@ -691,7 +693,11 @@ impl AuditLog {
             return Ok(None);
         };
         let new_day = day_of(ts);
-        let new_index = if old.day == new_day { old.index.saturating_add(1) } else { 0 };
+        let new_index = if old.day == new_day {
+            old.index.saturating_add(1)
+        } else {
+            0
+        };
         let new_path = self.dir.join(file_name(&new_day, new_index));
         let rotate = Record::Rotate(Rotate {
             reason,
@@ -843,9 +849,9 @@ impl AuditLog {
                 w.written = true;
             }
         }
-        inner.auth.retain(|_, w| {
-            w.pending.is_some() || now < w.opened_at.saturating_add(window_ms)
-        });
+        inner
+            .auth
+            .retain(|_, w| w.pending.is_some() || now < w.opened_at.saturating_add(window_ms));
         due.sort_by(|a, b| a.0.cmp(&b.0));
         let mut wrote = false;
         for (_, af) in due {
@@ -867,7 +873,8 @@ impl AuditLog {
 /// The Event Log mirror of a record (16.12), if any. Strings: the record's `seq` and its compact
 /// JSON (a collector can verify without the message file).
 fn mirror(record: &Record, seq: u64) -> Vec<EventLogEvent> {
-    let json = String::from_utf8_lossy(&canonical_json(&Value::Object(record.to_map()))).into_owned();
+    let json =
+        String::from_utf8_lossy(&canonical_json(&Value::Object(record.to_map()))).into_owned();
     let strings = vec![seq.to_string(), json];
     let ev = |id: u16, level: Level| EventLogEvent {
         id,
@@ -877,7 +884,9 @@ fn mirror(record: &Record, seq: u64) -> Vec<EventLogEvent> {
     match record {
         Record::UncleanShutdown(_) => vec![ev(event_ids::UNCLEAN_SHUTDOWN, Level::Error)],
         Record::AuthFail(af) => {
-            if af.reason == AuthFailReason::CertTime || af.reasons.contains(&AuthFailReason::CertTime) {
+            if af.reason == AuthFailReason::CertTime
+                || af.reasons.contains(&AuthFailReason::CertTime)
+            {
                 vec![ev(event_ids::AUTH_FAIL_CERT_TIME, Level::Warning)]
             } else {
                 vec![ev(event_ids::AUTH_FAIL, Level::Warning)]
@@ -896,7 +905,11 @@ fn mirror(record: &Record, seq: u64) -> Vec<EventLogEvent> {
         }
         Record::CrlLoad(c) => vec![ev(
             event_ids::CRL_LOAD,
-            if c.ok { Level::Information } else { Level::Error },
+            if c.ok {
+                Level::Information
+            } else {
+                Level::Error
+            },
         )],
         Record::SessionOpen(_) => vec![ev(event_ids::SESSION_OPEN, Level::Information)],
         Record::SessionClose(_) => vec![ev(event_ids::SESSION_CLOSE, Level::Information)],

@@ -17,17 +17,16 @@ use windows::Win32::Foundation::{
     ERROR_NO_SUCH_MEMBER, NTSTATUS, STATUS_OBJECT_NAME_NOT_FOUND,
 };
 use windows::Win32::NetworkManagement::NetManagement::{
-    NetApiBufferFree, NetLocalGroupAdd, NetLocalGroupAddMembers, NetLocalGroupDel,
-    NetLocalGroupDelMembers, NetUserAdd, NetUserDel, NetUserGetInfo, NetUserSetInfo,
-    LOCALGROUP_INFO_1, LOCALGROUP_MEMBERS_INFO_0, NERR_GroupExists, NERR_GroupNotFound,
-    NERR_UserExists, NERR_UserNotFound, UF_DONT_EXPIRE_PASSWD, UF_PASSWD_CANT_CHANGE, UF_SCRIPT,
+    NERR_GroupExists, NERR_GroupNotFound, NERR_UserExists, NERR_UserNotFound, NetApiBufferFree,
+    NetLocalGroupAdd, NetLocalGroupAddMembers, NetLocalGroupDel, NetLocalGroupDelMembers,
+    NetUserAdd, NetUserDel, NetUserGetInfo, NetUserSetInfo, LOCALGROUP_INFO_1,
+    LOCALGROUP_MEMBERS_INFO_0, UF_DONT_EXPIRE_PASSWD, UF_PASSWD_CANT_CHANGE, UF_SCRIPT,
     USER_INFO_1, USER_INFO_1003, USER_PRIV_USER,
 };
 use windows::Win32::Security::Authentication::Identity::{
-    LsaAddAccountRights, LsaClose, LsaEnumerateAccountRights, LsaFreeMemory,
-    LsaNtStatusToWinError, LsaOpenPolicy, LsaRemoveAccountRights, LSA_HANDLE,
-    LSA_OBJECT_ATTRIBUTES, LSA_UNICODE_STRING, POLICY_CREATE_ACCOUNT, POLICY_LOOKUP_NAMES,
-    POLICY_VIEW_LOCAL_INFORMATION,
+    LsaAddAccountRights, LsaClose, LsaEnumerateAccountRights, LsaFreeMemory, LsaNtStatusToWinError,
+    LsaOpenPolicy, LsaRemoveAccountRights, LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LSA_UNICODE_STRING,
+    POLICY_CREATE_ACCOUNT, POLICY_LOOKUP_NAMES, POLICY_VIEW_LOCAL_INFORMATION,
 };
 
 use super::sid::Sid;
@@ -261,8 +260,8 @@ impl Policy {
     fn open() -> io::Result<Policy> {
         let attrs = LSA_OBJECT_ATTRIBUTES::default();
         let mut h = LSA_HANDLE::default();
-        let access = (POLICY_CREATE_ACCOUNT | POLICY_LOOKUP_NAMES | POLICY_VIEW_LOCAL_INFORMATION)
-            as u32;
+        let access =
+            (POLICY_CREATE_ACCOUNT | POLICY_LOOKUP_NAMES | POLICY_VIEW_LOCAL_INFORMATION) as u32;
         // SAFETY: `attrs` is a zeroed LSA_OBJECT_ATTRIBUTES (as documented); `h` is a valid
         // out-pointer.
         let st = unsafe { LsaOpenPolicy(None, &attrs, access, &mut h) };
