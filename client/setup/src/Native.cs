@@ -80,5 +80,9 @@ namespace WrapSetup
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern bool DeleteFile(string path);
+
+        // The system's OEM code page: what a new console (also a hidden one) starts with.
+        [DllImport("kernel32.dll")]
+        public static extern uint GetOEMCP();
     }
 }

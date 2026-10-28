@@ -47,7 +47,8 @@ namespace WrapSetup
         public string AgentUri;
         public string Thumbprint;
         public DateTime NotAfter;      // local time
-        public bool WrongPassword;
+        public bool WrongPassword;     // the password box needs (another) password
+        public bool NeedsPassword;     // no password typed yet for a protected file
 
         static PfxCheck Make(CheckState s, string message)
         {
@@ -74,10 +75,13 @@ namespace WrapSetup
             {
                 if (Credentials.IsWrongPassword(e))
                 {
-                    PfxCheck c = Make(CheckState.Error, string.IsNullOrEmpty(password)
-                        ? "This file is protected by a password. Enter it below."
-                        : "The password is not correct for this file.");
+                    // No password yet is the normal next step, not a mistake.
+                    bool none = string.IsNullOrEmpty(password);
+                    PfxCheck c = none
+                        ? Make(CheckState.Empty, "This file is protected by a password: type it in the Password box.")
+                        : Make(CheckState.Error, "The password is not correct for this file.");
                     c.WrongPassword = true;
+                    c.NeedsPassword = none;
                     return c;
                 }
                 return Make(CheckState.Error, "This is not a certificate file setup can read (.pfx or .p12): " + e.Message.Trim());

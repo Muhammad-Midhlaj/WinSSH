@@ -62,6 +62,7 @@
     <li>On <b>Connect to your WRAP host</b>, choose the <code>.pfx</code> and enter its password, choose the trust folder, enter the host's address and name, and click <b>Test connection</b>. Setup checks everything as you type and explains any problem in plain words. <b>Next</b> imports the certificate into your certificate store and remembers the connection; the password is not stored.</li>
     <li>Open <b>WRAP Shell</b> from the Start menu: PowerShell, already connected to your host.</li>
   </ol>
+  <p>Used the earlier console installer? Run this setup: it finds that copy and offers <b>Finish installing</b> (adds WRAP Shell and the Start menu shortcuts) or <b>Install just for me</b>.</p>
   <p>Run setup again, or <b>WRAP Client Setup</b> in the Start menu, to import a renewed certificate, repair, update or uninstall. WRAP Client is also listed in <b>Settings &gt; Apps</b>. Scripts can install with <code>wrap-client-setup.exe --quiet</code>; <code>--help</code> lists every option.</p>
   <p class="note">With the zip instead: extract it, run <code>Get-ChildItem .\WrapClient -Recurse | Unblock-File</code>, then <code>Import-Module .\WrapClient\WrapClient.psd1</code>.</p>
 

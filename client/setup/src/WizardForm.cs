@@ -86,6 +86,8 @@ namespace WrapSetup
         public PageId StartPage = PageId.Welcome;
         public InstalledState Installed;
         public PolicyInfo Policy;                  // null while it is being read
+        public string PwshForUser;                 // PowerShell 7 for this user (Store alias included), or null
+        public string PwshForMachine;              // a machine-wide PowerShell 7, or null
         public ConnectionProfile Saved;
         public PfxCheck SavedCert;                 // the saved certificate as found in the store
         public List<string> WrapCertificates = new List<string>();
@@ -120,6 +122,7 @@ namespace WrapSetup
         public volatile bool Testing;
         public volatile bool CancelTest;
         public bool ShowTestDetails;
+        public bool ShowPasswordError;             // the user is done typing the password
         public bool ConnectionHasBack;
         public string SaveError;
 
@@ -129,11 +132,14 @@ namespace WrapSetup
         public bool CreateDesktopShortcut;
         public bool OpenShellNow;
         public InstallScope ShellScope = InstallScope.CurrentUser;
+        public bool ShellAvailable;                // WRAP Shell exists in ShellScope
 
         public static WizardModel Detect(CommandLine cl)
         {
             WizardModel m = new WizardModel();
             m.Installed = InstalledState.Detect();
+            m.PwshForUser = PowerShellLocator.FindPwsh(true);
+            m.PwshForMachine = PowerShellLocator.FindPwsh(false);
             m.ReloadConnection();
             if (cl.Uninstall)
             {
@@ -141,6 +147,7 @@ namespace WrapSetup
                 bool wantMachine = cl.AllUsers;
                 m.RemoveMachine = m.Installed.Machine.Installed && (wantMachine || !m.Installed.User.Installed);
                 m.RemoveUser = m.Installed.User.Installed && (!wantMachine || !m.Installed.Machine.Installed);
+                m.RemoveCertificate = !cl.KeepCertificate;
             }
             else if (m.Installed.Any)
             {
@@ -169,9 +176,24 @@ namespace WrapSetup
             catch (Exception) { WrapCertificates = new List<string>(); }
         }
 
-        public InstallScope InstalledScopeForShell()
+        // The scope the maintenance page works on first: the user's own installation when there
+        // is one, else the one for all users.
+        public InstallScope PrimaryScope()
         {
             return Installed.User.Installed || !Installed.Machine.Installed ? InstallScope.CurrentUser : InstallScope.AllUsers;
+        }
+
+        // The scope whose WRAP Shell to offer: one that has it, the user's own first.
+        public InstallScope InstalledScopeForShell()
+        {
+            if (Installed.User.HasShell) return InstallScope.CurrentUser;
+            if (Installed.Machine.HasShell) return InstallScope.AllUsers;
+            return PrimaryScope();
+        }
+
+        public string PwshForScope(InstallScope s)
+        {
+            return s == InstallScope.CurrentUser ? PwshForUser : PwshForMachine;
         }
     }
 
@@ -564,7 +586,10 @@ namespace WrapSetup
                 e.Cancel = true;
                 if (Model.Elevating)
                 {
-                    MessageBox.Show(this, "Setup is waiting for its administrator part to finish. It closes by itself in a moment.",
+                    // The administrator part cannot be stopped from here; close when it is done.
+                    closeWhenDone = true;
+                    MessageBox.Show(this, "Setup will close as soon as its administrator part has finished, usually within a few seconds. " +
+                        "If Windows is still asking for administrator permission, answer that prompt first.",
                         Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
@@ -662,8 +687,7 @@ namespace WrapSetup
                 if (oc.UacCancelled)
                 {
                     r = new OperationReport();
-                    r.Error = "Administrator permission was not given, so nothing was changed." +
-                        (Model.Operation == OperationKind.Install ? " To install without administrator rights, go back and choose \"Just for me\"." : "");
+                    r.Error = UacDeclinedText(Model.Operation, Model.Installed.User.Installed);
                     Model.UacCancelled = true;
                 }
                 else if (oc.LaunchError != null)
@@ -686,6 +710,16 @@ namespace WrapSetup
                     try { FileUtil.DeleteDirectory(Path.GetDirectoryName(ownCopy)); } catch (Exception) { }
                 }
             }
+        }
+
+        // What to say when the UAC prompt was declined, with the way forward that needs no
+        // administrator rights.
+        public static string UacDeclinedText(OperationKind op, bool userCopyInstalled)
+        {
+            string s = "Administrator permission was not given, so nothing was changed.";
+            if (op == OperationKind.Install) s += " To install without administrator rights, go back and choose \"Just for me\".";
+            else if (op == OperationKind.Uninstall && userCopyInstalled) s += " To remove only your own copy, go back and clear \"For all users\".";
+            return s;
         }
 
         public void StartInstall()
@@ -733,11 +767,11 @@ namespace WrapSetup
             }
             m.Summary = new List<ResultItem>(report.Items);
             PolicyInfo p = m.Policy;
-            if (p != null && p.Known && p.BlocksModules && !o.SetExecutionPolicy)
+            // (The install report itself says when Group Policy blocks Windows PowerShell 5.1.)
+            if (p != null && p.Known && p.BlocksModules && !p.ControlledByGroupPolicy && !o.SetExecutionPolicy)
             {
-                m.Summary.Add(new ResultItem(ItemState.Warning, p.ControlledByGroupPolicy
-                    ? "Group Policy keeps Windows PowerShell 5.1 from loading the module outside WRAP Shell. PowerShell 7 is not affected."
-                    : "Windows PowerShell 5.1's execution policy (" + p.Effective + ") still blocks the module outside WRAP Shell. PowerShell 7 is not affected."));
+                m.Summary.Add(new ResultItem(ItemState.Warning,
+                    "Windows PowerShell 5.1's execution policy (" + p.Effective + ") still blocks the module outside WRAP Shell. PowerShell 7 is not affected."));
             }
             m.ShellScope = o.Scope;
             m.Finished = FinishedKind.Installed;
@@ -746,7 +780,7 @@ namespace WrapSetup
             {
                 m.Summary.Add(new ResultItem(ItemState.Done, "Your saved connection to " + m.Saved.HostUri + " is unchanged"));
                 m.OpenShellNow = true;
-                Go(PageId.Finished);
+                GoFinished();
             }
             else
             {
@@ -811,6 +845,15 @@ namespace WrapSetup
             }
             m.Summary = new List<ResultItem>(report.Items);
             m.Finished = FinishedKind.Uninstalled;
+            GoFinished();
+        }
+
+        // The Finished page, offering WRAP Shell only when it is really there.
+        void GoFinished()
+        {
+            WizardModel m = Model;
+            m.ShellAvailable = m.Finished != FinishedKind.Uninstalled && Shortcuts.ShellReady(m.ShellScope);
+            if (!m.ShellAvailable) { m.OpenShellNow = false; m.CreateDesktopShortcut = false; }
             Go(PageId.Finished);
         }
 
@@ -842,16 +885,23 @@ namespace WrapSetup
             m.Test = null;
             page.Refresh();
             ConnectionTestResult result = null;
+            PolicyInfo policy = m.Policy;
             lastBackgroundError = null;
-            RunInBackground(delegate { result = ConnectionTester.Run(p, cert, password, delegate { return Model.CancelTest; }); }, delegate
+            RunInBackground(delegate { result = ConnectionTester.Run(p, cert, password, delegate { return Model.CancelTest; }, policy); }, delegate
             {
                 m.Testing = false;
                 if (result == null)
                 {
                     result = new ConnectionTestResult();
+                    result.Kind = "internal";
                     result.Summary = "The test could not run: " + (lastBackgroundError != null ? lastBackgroundError.Message : "unknown error");
                     result.Details = lastBackgroundError != null ? lastBackgroundError.ToString() : "";
                 }
+                else if (m.CancelTest && !result.Success)
+                {
+                    result = ConnectionTestResult.Cancel();
+                }
+                m.CancelTest = false;
                 m.Test = result;
                 if (current == PageId.Connection) page.Refresh();
             });
@@ -896,8 +946,8 @@ namespace WrapSetup
             }
             d.Password = "";
             items.Add(new ResultItem(ItemState.Done, "Saved the connection to " + p.HostUri + " " + p.Where + " (trust files in " + UserData.TrustDir + ")"));
-            if (m.Test == null) items.Add(new ResultItem(ItemState.Info, "The connection was not tested; WRAP Shell will show any problem when it connects"));
-            else if (m.Test.Success) items.Add(new ResultItem(ItemState.Done, "Connection tested: " + m.Test.Summary + " " + m.Test.Allowed));
+            if (m.Test == null || m.Test.Cancelled) items.Add(new ResultItem(ItemState.Info, "The connection was not tested; WRAP Shell will show any problem when it connects"));
+            else if (m.Test.Success) items.Add(new ResultItem(ItemState.Done, m.Test.ChecklistText()));
             else items.Add(new ResultItem(ItemState.Warning, "The connection test failed: " + m.Test.Summary));
             if (m.Finished == FinishedKind.Installed && current == PageId.Connection && !m.ConnectionHasBack)
             {
@@ -911,7 +961,7 @@ namespace WrapSetup
             }
             m.ReloadConnection();
             m.OpenShellNow = true;
-            Go(PageId.Finished);
+            GoFinished();
         }
 
         public void SkipConnection()
@@ -924,34 +974,34 @@ namespace WrapSetup
             }
             m.Summary.Add(new ResultItem(ItemState.Info, "No connection was set up. Open \"WRAP Client Setup\" from the Start menu when you have your certificate and trust files."));
             m.OpenShellNow = false;
-            Go(PageId.Finished);
+            GoFinished();
         }
 
         public void Finish()
         {
             WizardModel m = Model;
-            if (m.Finished != FinishedKind.Uninstalled && m.Installed.Any)
+            if (m.Finished != FinishedKind.Uninstalled && m.ShellAvailable && (m.CreateDesktopShortcut || m.OpenShellNow))
             {
-                InstallLayout l = InstallLayout.For(m.ShellScope);
-                try
+                InstallLayout l = null;
+                try { l = InstallLayout.For(m.ShellScope); }
+                catch (SetupException e) { MessageBox.Show(this, e.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                if (l != null && !Shortcuts.ShellReady(l))
                 {
-                    if (m.CreateDesktopShortcut) Shortcuts.CreateDesktop(l);
+                    MessageBox.Show(this, "WRAP Shell is no longer installed " + (m.ShellScope == InstallScope.CurrentUser ? "for you" : "for all users") +
+                        ". Run setup again and choose Repair.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    l = null;
                 }
-                catch (Exception e)
+                if (l != null && m.CreateDesktopShortcut)
                 {
-                    MessageBox.Show(this, "The desktop shortcut could not be created: " + e.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
-                if (m.OpenShellNow)
-                {
-                    try
+                    try { Shortcuts.CreateDesktop(l); }
+                    catch (Exception e)
                     {
-                        string exe, args;
-                        Shortcuts.ShellCommand(l, true, out exe, out args);
-                        ProcessStartInfo psi = new ProcessStartInfo(exe, args);
-                        psi.UseShellExecute = true;
-                        psi.WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                        using (Process.Start(psi)) { }
+                        MessageBox.Show(this, "The desktop shortcut could not be created: " + e.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
+                }
+                if (l != null && m.OpenShellNow)
+                {
+                    try { Shortcuts.OpenShell(l); }
                     catch (Exception e)
                     {
                         MessageBox.Show(this, "WRAP Shell could not be started: " + e.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);

@@ -37,6 +37,14 @@ namespace WrapSetup
             return s;
         }
 
+        protected void Gap(TableLayoutPanel col, int logical)
+        {
+            Panel gap = new Panel();
+            gap.Height = Ui.Px(logical);
+            gap.Margin = Padding.Empty;
+            UiKit.AddRow(col, gap);
+        }
+
         protected static string ScopeWords(InstallScope s)
         {
             return s == InstallScope.CurrentUser ? "for you" : "for all users";
@@ -58,22 +66,25 @@ namespace WrapSetup
         CheckBox policy;
         SystemButton install;
 
-        bool InstalledSameOrNewer
-        {
-            get
-            {
-                ScopeState s = M.Installed.Get(M.Scope);
-                return s.Installed && s.Highest != null && s.Highest >= Product.ParsedVersion;
-            }
-        }
+        ScopeState Chosen { get { return M.Installed.Get(M.Scope); } }
+
+        // Below zero: nothing or an older version in the chosen scope; zero: this version;
+        // above zero: a newer version (installing goes back to this one).
+        int Compare { get { return Chosen.Installed ? Chosen.CompareToSetup() : -1; } }
+
+        bool Incomplete { get { return Chosen.Installed && !Chosen.Complete; } }
+
+        // Why installing cannot work here (Group Policy and no PowerShell 7), or null.
+        string Blocker { get { return InstallEngine.Blocker(M.Scope, M.Policy, M.PwshForScope(M.Scope)); } }
 
         public override string Title
         {
             get
             {
-                if (!M.UpdateMode) return "Install WRAP Client " + Product.Version;
-                if (!M.Installed.Get(M.Scope).Installed) return "Install WRAP Client " + Product.Version;
-                return InstalledSameOrNewer ? "Repair WRAP Client " + Product.Version : "Update WRAP Client to " + Product.Version;
+                if (!M.UpdateMode || !Chosen.Installed) return "Install WRAP Client " + Product.Version;
+                if (Compare > 0) return "Replace WRAP Client " + Chosen.VersionText + " with version " + Product.Version;
+                if (Incomplete) return "Finish installing WRAP Client " + Product.Version;
+                return Compare == 0 ? "Repair WRAP Client " + Product.Version : "Update WRAP Client to " + Product.Version;
             }
         }
 
@@ -93,7 +104,15 @@ namespace WrapSetup
             {
                 foreach (ScopeState s in new ScopeState[] { M.Installed.User, M.Installed.Machine })
                 {
-                    if (s.Installed) Status(col, ItemState.Info, "Installed now: version " + s.VersionText + " " + ScopeWords(s.Scope) + ".");
+                    if (!s.Installed) continue;
+                    if (s.Complete) Status(col, ItemState.Info, "Installed now: version " + s.VersionText + " " + ScopeWords(s.Scope) + ".");
+                    else Status(col, ItemState.Info, "Installed now: version " + s.VersionText + " " + ScopeWords(s.Scope) +
+                        ", the module only (no WRAP Shell or Start menu shortcuts).");
+                }
+                if (Compare > 0)
+                {
+                    Status(col, ItemState.Warning, "The installed version " + Chosen.VersionText + " is newer than this setup (" + Product.Version +
+                        "). Continuing replaces it with the older version.");
                 }
             }
 
@@ -127,11 +146,14 @@ namespace WrapSetup
                 UiKit.AddRow(col, UiKit.Note(Ui, "It blocks script modules now (execution policy " + p.Effective +
                     "). PowerShell 7 needs no change, and WRAP Shell works either way."));
             }
-            else if (p.Known && p.BlocksModules)
+            else if (p.GroupPolicyBlocks)
             {
                 UiKit.AddRow(col, UiKit.Heading(Ui, "Windows PowerShell 5.1"));
-                Status(col, ItemState.Warning, "Group Policy sets Windows PowerShell's execution policy to " + p.GroupPolicyValue +
-                    ", which blocks the module there, and setup cannot change it. Use PowerShell 7: WRAP Shell starts it when it is installed.");
+                string blocker = Blocker;
+                if (blocker != null) Status(col, ItemState.Failed, blocker);
+                else Status(col, ItemState.Warning, "Group Policy sets Windows PowerShell's execution policy to " + p.GroupPolicyValue +
+                    ", so Windows PowerShell 5.1 cannot load WrapClient, and setup cannot change that. PowerShell 7 is not affected: " +
+                    "WRAP Shell and the connection test will use it.");
             }
             return col;
         }
@@ -152,8 +174,19 @@ namespace WrapSetup
 
         string InstallText()
         {
-            if (!M.UpdateMode || !M.Installed.Get(M.Scope).Installed) return "&Install";
-            return InstalledSameOrNewer ? "&Repair" : "&Update";
+            if (!M.UpdateMode || !Chosen.Installed) return "&Install";
+            if (Compare > 0) return "&Replace";
+            if (Incomplete) return "&Install";
+            return Compare == 0 ? "&Repair" : "&Update";
+        }
+
+        // Going back to an older version needs a clear yes.
+        bool ConfirmDowngrade()
+        {
+            if (!Chosen.Installed || Compare <= 0) return true;
+            return MessageBox.Show(F, "WRAP Client " + Chosen.VersionText + " is installed " + ScopeWords(M.Scope) +
+                ", and this setup has the older version " + Product.Version + ".\n\nReplace it with the older version?",
+                F.Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
         }
 
         public override void AddButtons()
@@ -162,15 +195,19 @@ namespace WrapSetup
             {
                 F.AddButton("&Back", delegate { M.UpdateMode = false; F.Go(PageId.Maintenance); }, false);
             }
-            install = F.AddButton(InstallText(), delegate { F.StartInstall(); }, true);
+            install = F.AddButton(InstallText(), delegate { if (ConfirmDowngrade()) F.StartInstall(); }, true);
             install.Shield = M.Scope == InstallScope.AllUsers;
-            install.Enabled = M.Policy != null;   // the policy choice shows once it is known
+            // The policy choice shows once it is known; Group Policy without PowerShell 7 leaves
+            // nothing that could load the module.
+            install.Enabled = M.Policy != null && Blocker == null;
             F.AddButton("Cancel", delegate { F.Close(); }, false);
         }
 
         public override void Shown()
         {
-            install.Focus();
+            if (install.Enabled) install.Focus();
+            else if (M.Scope == InstallScope.CurrentUser) me.Focus();
+            else all.Focus();
         }
     }
 
@@ -178,7 +215,7 @@ namespace WrapSetup
 
     sealed class MaintenancePage : WizardPage
     {
-        ChoiceButton update;
+        ChoiceButton first;
 
         public override string Title { get { return "WRAP Client is installed"; } }
 
@@ -193,20 +230,33 @@ namespace WrapSetup
             }
         }
 
+        void ScopeStatus(TableLayoutPanel col, ScopeState s)
+        {
+            string who = s.Scope == InstallScope.CurrentUser ? "Installed for you" : "Installed for all users";
+            if (s.Complete)
+            {
+                Status(col, ItemState.Info, who + ": version " + s.VersionText + ", for Windows PowerShell 5.1" +
+                    (s.Scope == InstallScope.AllUsers || s.PowerShellVersions.Count > 0 ? " and PowerShell 7." : " (not yet for PowerShell 7)."));
+            }
+            else if (!s.Registered && !s.HasShell)
+            {
+                Status(col, ItemState.Warning, who + ": version " + s.VersionText + " by an earlier installer, which added only the module: " +
+                    "no WRAP Shell, Start menu shortcuts or Apps & Features entry.");
+            }
+            else
+            {
+                Status(col, ItemState.Warning, who + ": version " + s.VersionText + ", but " +
+                    (!s.HasModule ? "the module is missing" : !s.HasShell ? "WRAP Shell or its Start menu shortcut is missing" : "it is not listed in Apps & Features") +
+                    ". Repair puts it right.");
+            }
+        }
+
         public override Control Build()
         {
             TableLayoutPanel col = UiKit.Column(Ui);
             InstalledState s = M.Installed;
-            if (s.User.Installed)
-            {
-                Status(col, ItemState.Info, "Installed for you: version " + s.User.VersionText + ", for Windows PowerShell 5.1" +
-                    (s.User.PowerShellVersions.Count > 0 ? " and PowerShell 7." : " (not yet for PowerShell 7)."));
-            }
-            if (s.Machine.Installed)
-            {
-                Status(col, ItemState.Info, "Installed for all users: version " + s.Machine.VersionText +
-                    (s.Machine.Registered ? "." : ", by an earlier installer (not listed in Apps & Features)."));
-            }
+            if (s.User.Installed) ScopeStatus(col, s.User);
+            if (s.Machine.Installed) ScopeStatus(col, s.Machine);
             if (M.Saved == null)
             {
                 Status(col, ItemState.Info, "No connection is set up yet.");
@@ -226,39 +276,66 @@ namespace WrapSetup
                     "Connection to " + M.Saved.HostUri + " " + M.Saved.Where + " as " + M.SavedCert.AgentUri +
                     "; certificate valid until " + Names.FormatDate(M.SavedCert.NotAfter) + " (" + Names.TimeLeft(M.SavedCert.NotAfter) + ").");
             }
+            Gap(col, 6);
 
-            Panel gap = new Panel();
-            gap.Height = Ui.Px(6);
-            gap.Margin = Padding.Empty;
-            UiKit.AddRow(col, gap);
-
-            InstallScope scope = M.InstalledScopeForShell();
+            InstallScope scope = M.PrimaryScope();
             ScopeState st = M.Installed.Get(scope);
-            Version have = st.Highest;
+            int cmp = st.CompareToSetup();
+            string kept = M.Saved != null ? " Your connection is kept." : "";
             string title, note;
-            if (have != null && have < Product.ParsedVersion)
+            if (cmp > 0)
+            {
+                title = "&Replace with the older version " + Product.Version;
+                note = "Version " + st.VersionText + " is installed " + ScopeWords(scope) + ", which is newer than this setup. " +
+                    "This puts version " + Product.Version + " in its place." + kept;
+            }
+            else if (!st.Complete)
+            {
+                title = "&Finish installing " + ScopeWords(scope);
+                note = "Installs version " + Product.Version + " with WRAP Shell, the Start menu shortcuts and the Apps & Features entry." + kept +
+                    (scope == InstallScope.AllUsers ? " Needs administrator rights." : "");
+            }
+            else if (cmp < 0)
             {
                 title = "&Update to version " + Product.Version;
-                note = "Replace version " + st.VersionText + " " + ScopeWords(scope) + ". Your connection is kept.";
+                note = "Replace version " + st.VersionText + " " + ScopeWords(scope) + "." + kept;
             }
             else
             {
                 title = "&Repair version " + Product.Version;
-                note = "Install this version again " + ScopeWords(scope) + ", replacing the installed files. Your connection is kept.";
+                note = "Install this version again " + ScopeWords(scope) + ", replacing the installed files." + kept;
             }
-            update = new ChoiceButton(Ui, title, note);
-            update.Name = "cmd-update";
-            update.Shield = scope == InstallScope.AllUsers;
-            update.Click += delegate
+            first = new ChoiceButton(Ui, title, note);
+            first.Name = "cmd-update";
+            first.Shield = scope == InstallScope.AllUsers;
+            first.Click += delegate
             {
                 M.UpdateMode = true;
                 M.Scope = scope;
                 F.Go(PageId.Welcome);
             };
-            UiKit.AddRow(col, update);
+            UiKit.AddRow(col, first);
 
+            // Only an incomplete copy for all users, from the old console installer: offer the
+            // way that needs no administrator rights too.
+            if (scope == InstallScope.AllUsers && !st.Complete && !M.Installed.User.Installed)
+            {
+                ChoiceButton mine = new ChoiceButton(Ui, "Install &just for me",
+                    "No administrator rights needed. Installs version " + Product.Version + " and WRAP Shell into your own folders; the copy for all users stays as it is.");
+                mine.Name = "cmd-install-me";
+                mine.Click += delegate
+                {
+                    M.UpdateMode = true;
+                    M.Scope = InstallScope.CurrentUser;
+                    F.Go(PageId.Welcome);
+                };
+                UiKit.AddRow(col, mine);
+            }
+
+            bool shell = M.Installed.User.HasShell || M.Installed.Machine.HasShell;
             ChoiceButton connect = new ChoiceButton(Ui, "&Set up the connection",
-                "Choose your agent certificate, trust files and host, and test the connection.");
+                "Choose your agent certificate, trust files and host, and test the connection." +
+                (shell ? "" : " WRAP Shell uses it once it is installed."));
             connect.Name = "cmd-connect";
             connect.Click += delegate
             {
@@ -272,7 +349,9 @@ namespace WrapSetup
             remove.Click += delegate
             {
                 M.RemoveUser = M.Installed.User.Installed;
-                M.RemoveMachine = M.Installed.Machine.Installed;
+                // Removing the all-users copy needs administrator rights: preselected only when
+                // it is the only one, or setup already has those rights.
+                M.RemoveMachine = M.Installed.Machine.Installed && (!M.Installed.User.Installed || Elevation.IsElevated);
                 M.UninstallHasBack = true;
                 F.Go(PageId.Uninstall);
             };
@@ -287,7 +366,7 @@ namespace WrapSetup
 
         public override void Shown()
         {
-            update.Focus();
+            first.Focus();
         }
     }
 
@@ -405,7 +484,13 @@ namespace WrapSetup
         {
             if (M.Running)
             {
-                if (!M.Elevating && F.ConfirmStop()) M.CancelRequested = true;
+                // Takes effect at the next step boundary (install and uninstall both check).
+                if (!M.Elevating && !M.CancelRequested && F.ConfirmStop())
+                {
+                    M.CancelRequested = true;
+                    step.Text = "Stopping after the current step...";
+                    if (cancel != null) cancel.Enabled = false;
+                }
                 return;
             }
             F.Close();
@@ -417,14 +502,18 @@ namespace WrapSetup
     sealed class ConnectionPage : WizardPage
     {
         TextBox pfx, password, trust, address, port, hostName, relayAddress, relayPort, relayName, details;
-        StatusLine pfxStatus, trustStatus, hostStatus, testStatus, saveStatus;
+        StatusLine pfxStatus, trustStatus, addressStatus, relayAddressStatus, relayNameStatus, hostStatus, testStatus, saveStatus;
         RadioButton direct, relay;
         SystemButton test, next, back, skip, browsePfx, browseTrust;
         LinkLabel detailsLink;
         readonly List<Control> directRow = new List<Control>();
         readonly List<Control> relayRows = new List<Control>();
         Timer debounce;
+        Timer passwordPause;
         bool loading;
+
+        // A typing pause long enough to check a password without interrupting it.
+        const int PasswordPauseMs = 1500;
 
         public override string Title { get { return "Connect to your WRAP host"; } }
 
@@ -448,6 +537,16 @@ namespace WrapSetup
             row++;
             grid.RowCount = row + 1;
             grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        }
+
+        // A status line under the field(s) of the current row.
+        StatusLine FieldStatus()
+        {
+            NextRow();
+            StatusLine s = new StatusLine(Ui);
+            s.Clear();
+            Cell(s, 1, 2);
+            return s;
         }
 
         // A text box with a fixed leading text (wrap://host/) or a trailing port box.
@@ -493,6 +592,14 @@ namespace WrapSetup
             return t;
         }
 
+        // Shows the end of a long path (the file or folder name) rather than its beginning.
+        static void ShowEnd(TextBox t)
+        {
+            if (!t.IsHandleCreated || t.TextLength == 0) return;
+            t.Select(t.TextLength, 0);
+            t.ScrollToCaret();
+        }
+
         public override Control Build()
         {
             loading = true;
@@ -517,8 +624,11 @@ namespace WrapSetup
             Cell(UiKit.FieldLabel(Ui, "&Certificate file:"), 0, 1);
             pfx = UiKit.Input(Ui, "Certificate file", d.PfxPath);
             pfx.Name = "pfx";
+            pfx.HandleCreated += delegate { ShowEnd(pfx); };
             Cell(pfx, 1, 1);
             browsePfx = new SystemButton(Ui, "Br&owse...");
+            browsePfx.Name = "browse-pfx";
+            browsePfx.AccessibleName = "Browse for the certificate file";
             browsePfx.Margin = Ui.Pad(8, 2, 0, 2);
             browsePfx.MinimumSize = new Size(Ui.Px(80), Ui.Px(25));
             browsePfx.Click += delegate { BrowsePfx(); };
@@ -539,8 +649,11 @@ namespace WrapSetup
             Cell(UiKit.FieldLabel(Ui, "&Trust folder:"), 0, 1);
             trust = UiKit.Input(Ui, "Trust folder", d.TrustDir);
             trust.Name = "trust";
+            trust.HandleCreated += delegate { ShowEnd(trust); };
             Cell(trust, 1, 1);
             browseTrust = new SystemButton(Ui, "Brow&se...");
+            browseTrust.Name = "browse-trust";
+            browseTrust.AccessibleName = "Browse for the trust folder";
             browseTrust.Margin = Ui.Pad(8, 2, 0, 2);
             browseTrust.MinimumSize = new Size(Ui.Px(80), Ui.Px(25));
             browseTrust.Click += delegate { BrowseTrust(); };
@@ -584,6 +697,7 @@ namespace WrapSetup
             Control addrRow = Cell(Inline(address, portLabel, port), 1, 2);
             directRow.Add(addrLabel);
             directRow.Add(addrRow);
+            addressStatus = FieldStatus();
 
             NextRow();
             Label raLabel = UiKit.FieldLabel(Ui, "R&elay address:");
@@ -598,6 +712,7 @@ namespace WrapSetup
             Control raRow = Cell(Inline(relayAddress, rpLabel, relayPort), 1, 2);
             relayRows.Add(raLabel);
             relayRows.Add(raRow);
+            relayAddressStatus = FieldStatus();
 
             NextRow();
             Label rnLabel = UiKit.FieldLabel(Ui, "Relay na&me:");
@@ -608,6 +723,7 @@ namespace WrapSetup
             Control rnRow = Cell(Inline(Prefix("wrap://relay/"), relayName), 1, 2);
             relayRows.Add(rnLabel);
             relayRows.Add(rnRow);
+            relayNameStatus = FieldStatus();
 
             NextRow();
             Cell(UiKit.FieldLabel(Ui, "&Host name:"), 0, 1);
@@ -615,18 +731,15 @@ namespace WrapSetup
             hostName.Name = "host-name";
             hostName.Width = 0;
             Cell(Inline(Prefix("wrap://host/"), hostName), 1, 2);
-            NextRow();
-            hostStatus = new StatusLine(Ui);
-            Cell(hostStatus, 1, 2);
+            hostStatus = FieldStatus();
 
-            // The test button with its result and the details link beside it.
+            // The test button with its result; the details link sits under the result's text.
             NextRow();
             TableLayoutPanel testRow = new TableLayoutPanel();
             testRow.ColumnCount = 2;
-            testRow.RowCount = 2;
+            testRow.RowCount = 1;
             testRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             testRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            testRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             testRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             testRow.AutoSize = true;
             testRow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -639,7 +752,6 @@ namespace WrapSetup
             test.Anchor = AnchorStyles.Left | AnchorStyles.Top;
             test.Click += delegate { Test(); };
             testRow.Controls.Add(test, 0, 0);
-            testRow.SetRowSpan(test, 2);
             testStatus = new StatusLine(Ui);
             testStatus.Margin = Ui.Pad(0, 4, 0, 0);
             testRow.Controls.Add(testStatus, 1, 0);
@@ -656,7 +768,7 @@ namespace WrapSetup
                 Refresh();
                 if (M.ShowTestDetails) F.ScrollIntoView(details);
             };
-            testRow.Controls.Add(detailsLink, 1, 1);
+            testStatus.AddLink(detailsLink);
             Cell(testRow, 1, 2);
             NextRow();
             details = new TextBox();
@@ -675,7 +787,26 @@ namespace WrapSetup
             Cell(saveStatus, 0, 3);
 
             pfx.TextChanged += delegate { if (loading) return; d.PfxPath = pfx.Text; Debounce(); };
-            password.TextChanged += delegate { if (loading) return; d.Password = password.Text; Debounce(); };
+            // The password is checked when the user pauses for a while or leaves the box, and a
+            // wrong one is called wrong only then: not after every few letters.
+            password.TextChanged += delegate
+            {
+                if (loading) return;
+                d.Password = password.Text;
+                M.ShowPasswordError = false;
+                M.Test = null;
+                debounce.Stop();
+                passwordPause.Stop();
+                passwordPause.Start();
+            };
+            password.Leave += delegate
+            {
+                // (Also raised while a rebuild takes the page down: ignore that.)
+                if (loading || M.Testing || grid.Parent == null || grid.IsDisposed) return;
+                M.ShowPasswordError = true;
+                passwordPause.Stop();
+                if (d.PfxPath.Trim().Length > 0) Validate();
+            };
             trust.TextChanged += delegate { if (loading) return; d.TrustDir = trust.Text; Debounce(); };
             direct.CheckedChanged += delegate { if (loading || !direct.Checked) return; d.Mode = ConnectionMode.Direct; ModeChanged(); };
             relay.CheckedChanged += delegate { if (loading || !relay.Checked) return; d.Mode = ConnectionMode.Relay; ModeChanged(); };
@@ -701,7 +832,10 @@ namespace WrapSetup
             debounce = new Timer();
             debounce.Interval = 400;
             debounce.Tick += delegate { debounce.Stop(); Validate(); };
-            grid.Disposed += delegate { debounce.Dispose(); };
+            passwordPause = new Timer();
+            passwordPause.Interval = PasswordPauseMs;
+            passwordPause.Tick += delegate { passwordPause.Stop(); Validate(); };
+            grid.Disposed += delegate { debounce.Dispose(); passwordPause.Dispose(); };
 
             loading = false;
             ApplyMode();
@@ -729,7 +863,7 @@ namespace WrapSetup
         {
             M.Test = null;
             if (M.ShowHostProblems) ShowState();
-            else { testStatus.Clear(); detailsLink.Visible = false; details.Visible = false; }
+            else { testStatus.Clear(); details.Visible = false; }
         }
 
         void ModeChanged()
@@ -755,13 +889,35 @@ namespace WrapSetup
             ShowState();
         }
 
+        static void SetField(StatusLine s, List<FieldProblem> problems, params HostField[] fields)
+        {
+            List<string> mine = new List<string>();
+            foreach (FieldProblem p in problems)
+            {
+                if (Array.IndexOf(fields, p.Field) >= 0) mine.Add(p.Message);
+            }
+            if (mine.Count == 0) s.Clear();
+            else s.Set(ItemState.Failed, string.Join("\r\n", mine.ToArray()));
+        }
+
+        // A screen reader reads a box's description when the focus lands on it: that carries
+        // the message about the box.
+        static void Describe(StatusLine s, params Control[] boxes)
+        {
+            string spoken = s.Spoken;
+            foreach (Control c in boxes) c.AccessibleDescription = spoken;
+        }
+
         void ShowState()
         {
             ConnectionDraft d = M.Draft;
             // Certificate
             if (M.Pfx != null)
             {
-                pfxStatus.Set(UiKit.FromCheck(M.Pfx.State), M.Pfx.Message);
+                if (M.Pfx.WrongPassword && !M.ShowPasswordError && !M.Pfx.NeedsPassword)
+                    pfxStatus.Set(ItemState.Info, "Type the password for this file.");   // still typing
+                else
+                    pfxStatus.Set(UiKit.FromCheck(M.Pfx.State), M.Pfx.Message);
             }
             else if (d.KeepThumbprint != null && M.SavedCert != null)
             {
@@ -778,37 +934,49 @@ namespace WrapSetup
                 trustStatus.Set(ItemState.Info, "Choose the folder with root.crt and hosts-ca.crt from your WRAP administrator.");
             else
                 trustStatus.Set(UiKit.FromCheck(t.State), t.Message);
-            // Host fields
-            List<string> problems = M.ShowHostProblems ? d.ToProfile().Problems() : new List<string>();
-            if (problems.Count > 0) hostStatus.Set(ItemState.Failed, string.Join(" ", problems.ToArray()));
-            else hostStatus.Clear();
+            // Host fields: each problem under its own box.
+            List<FieldProblem> problems = M.ShowHostProblems ? d.ToProfile().Problems() : new List<FieldProblem>();
+            SetField(addressStatus, problems, HostField.Address, HostField.Port);
+            SetField(relayAddressStatus, problems, HostField.RelayAddress, HostField.RelayPort);
+            SetField(relayNameStatus, problems, HostField.RelayName);
+            SetField(hostStatus, problems, HostField.HostName);
             // Test
             bool busy = M.Testing;
             if (busy)
             {
                 ConnectionProfile p = d.ToProfile();
-                testStatus.SetBusy("Connecting to " + p.HostUri + " " + p.Where + "...");
+                testStatus.SetBusy(M.CancelTest ? "Stopping the test..." : "Connecting to " + p.HostUri + " " + p.Where + "...");
             }
             else if (M.Test != null)
             {
-                testStatus.Set(M.Test.Success ? ItemState.Done : ItemState.Failed,
-                    M.Test.Success ? M.Test.Summary + " " + M.Test.Allowed : M.Test.Summary);
+                testStatus.Set(M.Test.Success ? ItemState.Done : M.Test.Cancelled ? ItemState.Info : ItemState.Failed, M.Test.StatusText());
             }
             else
             {
                 testStatus.Clear();
             }
-            detailsLink.Visible = !busy && M.Test != null && !string.IsNullOrEmpty(M.Test.Details);
+            // (A local, not detailsLink.Visible: that reads false until the page is on screen.)
+            bool hasDetails = !busy && M.Test != null && !M.Test.Cancelled && !string.IsNullOrEmpty(M.Test.Details);
+            detailsLink.Visible = hasDetails;
             detailsLink.Text = M.ShowTestDetails ? "Hide details" : "Show details";
-            details.Visible = detailsLink.Visible && M.ShowTestDetails;
+            details.Visible = hasDetails && M.ShowTestDetails;
             details.Text = M.Test != null ? (M.Test.Details ?? "").Replace("\r\n", "\n").Replace("\n", "\r\n") : "";
             if (string.IsNullOrEmpty(M.SaveError)) saveStatus.Clear();
             else saveStatus.Set(ItemState.Failed, M.SaveError);
 
+            Describe(pfxStatus, pfx, password);
+            Describe(trustStatus, trust);
+            Describe(addressStatus, address, port);
+            Describe(relayAddressStatus, relayAddress, relayPort);
+            Describe(relayNameStatus, relayName);
+            Describe(hostStatus, hostName);
+            Describe(testStatus, test);
+
             foreach (Control c in new Control[] { pfx, password, trust, browsePfx, browseTrust, direct, relay, address, port, hostName, relayAddress, relayPort, relayName })
                 c.Enabled = !busy;
-            test.Enabled = !busy;
-            test.Text = busy ? "Testing..." : "Test connect&ion";
+            // While testing, the test button stops the test (so does Esc).
+            test.Enabled = !busy || !M.CancelTest;
+            test.Text = busy ? (M.CancelTest ? "Stopping..." : "S&top test") : "Test connect&ion";
             if (next != null) next.Enabled = !busy;
             if (skip != null) skip.Enabled = !busy;
             if (back != null) back.Enabled = !busy;
@@ -830,6 +998,7 @@ namespace WrapSetup
                 if (current.Length > 0 && File.Exists(current)) dlg.InitialDirectory = Path.GetDirectoryName(current);
                 if (dlg.ShowDialog(F) != DialogResult.OK) return;
                 pfx.Text = dlg.FileName;
+                ShowEnd(pfx);
                 // Administrators often hand out the .pfx together with the trust files.
                 if (M.Draft.TrustDir.Trim().Length == 0)
                 {
@@ -839,10 +1008,12 @@ namespace WrapSetup
                         if (File.Exists(Path.Combine(candidate, "root.crt")) && File.Exists(Path.Combine(candidate, "hosts-ca.crt")))
                         {
                             trust.Text = candidate;
+                            ShowEnd(trust);
                             break;
                         }
                     }
                 }
+                M.ShowPasswordError = false;
                 password.Focus();
                 debounce.Stop();
                 Validate();
@@ -862,8 +1033,22 @@ namespace WrapSetup
                     dlg.InitialDirectory = Path.GetDirectoryName(M.Draft.PfxPath.Trim().Trim('"'));
                 if (dlg.ShowDialog(F) != DialogResult.OK) return;
                 trust.Text = Path.GetDirectoryName(dlg.FileName);
+                ShowEnd(trust);
                 debounce.Stop();
                 Validate();
+            }
+        }
+
+        Control BoxFor(HostField f)
+        {
+            switch (f)
+            {
+                case HostField.Address: return address;
+                case HostField.Port: return port;
+                case HostField.RelayAddress: return relayAddress;
+                case HostField.RelayPort: return relayPort;
+                case HostField.RelayName: return relayName;
+                default: return hostName;
             }
         }
 
@@ -871,6 +1056,8 @@ namespace WrapSetup
         bool Ready()
         {
             debounce.Stop();
+            passwordPause.Stop();
+            M.ShowPasswordError = true;
             Validate();
             M.ShowHostProblems = true;
             ShowState();
@@ -880,24 +1067,22 @@ namespace WrapSetup
             if (!certOk)
             {
                 if (M.Pfx == null) pfxStatus.Set(ItemState.Failed, "Choose your agent certificate (.pfx file) first.");
+                else if (M.Pfx.NeedsPassword) pfxStatus.Set(ItemState.Failed, "Enter the password for this certificate file in the Password box.");
+                Describe(pfxStatus, pfx, password);
                 (M.Pfx != null && M.Pfx.WrongPassword ? password : pfx).Focus();
                 return false;
             }
             if (M.Trust == null || M.Trust.State != CheckState.Ok)
             {
                 if (M.Trust == null || M.Trust.State == CheckState.Empty) trustStatus.Set(ItemState.Failed, "Choose the folder with your trust files first.");
+                Describe(trustStatus, trust);
                 trust.Focus();
                 return false;
             }
-            if (d.ToProfile().Problems().Count > 0)
+            List<FieldProblem> problems = d.ToProfile().Problems();
+            if (problems.Count > 0)
             {
-                ConnectionProfile p = d.ToProfile();
-                if (d.Mode == ConnectionMode.Direct && p.Problems()[0].Contains("address")) address.Focus();
-                else if (d.Mode == ConnectionMode.Direct && p.Problems()[0].Contains("port")) port.Focus();
-                else if (d.Mode == ConnectionMode.Relay && p.Problems()[0].Contains("relay's address")) relayAddress.Focus();
-                else if (d.Mode == ConnectionMode.Relay && p.Problems()[0].Contains("relay port")) relayPort.Focus();
-                else if (p.Problems()[0].Contains("relay's WRAP name")) relayName.Focus();
-                else hostName.Focus();
+                BoxFor(problems[0].Field).Focus();
                 return false;
             }
             return true;
@@ -905,6 +1090,12 @@ namespace WrapSetup
 
         void Test()
         {
+            if (M.Testing)
+            {
+                M.CancelTest = true;
+                ShowState();
+                return;
+            }
             if (!Ready()) return;
             M.SaveError = null;
             F.StartTest();
@@ -913,7 +1104,7 @@ namespace WrapSetup
         void Next()
         {
             if (!Ready()) return;
-            if (M.Test != null && !M.Test.Success)
+            if (M.Test != null && !M.Test.Success && !M.Test.Cancelled)
             {
                 if (MessageBox.Show(F, "The connection test failed:\n\n" + M.Test.Summary + "\n\nSave these settings anyway?", F.Text,
                     MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
@@ -938,7 +1129,7 @@ namespace WrapSetup
 
         public override void Escape()
         {
-            if (M.Testing) { M.CancelTest = true; return; }
+            if (M.Testing) { M.CancelTest = true; ShowState(); return; }
             if (M.ConnectionHasBack) F.Close();   // from the maintenance page: Cancel
             else F.SkipConnection();
         }
@@ -969,6 +1160,8 @@ namespace WrapSetup
             {
                 if (M.Finished == FinishedKind.Uninstalled)
                     return M.Installed.Any ? "The parts you kept are still installed." : "WRAP Client is no longer on this computer.";
+                if (!M.ShellAvailable)
+                    return "WRAP Shell is not installed yet, so there is nothing to open from the Start menu.";
                 return "Open WRAP Shell from the Start menu whenever you want to work on your host.";
             }
         }
@@ -977,24 +1170,28 @@ namespace WrapSetup
         {
             TableLayoutPanel col = UiKit.Column(Ui);
             foreach (ResultItem i in M.Summary) Status(col, i.State, i.Text);
-            if (M.Finished != FinishedKind.Uninstalled && M.Installed.Any)
+            if (M.Finished == FinishedKind.Uninstalled || !M.Installed.Any) return col;
+            if (!M.ShellAvailable)
             {
-                Panel gap = new Panel();
-                gap.Height = Ui.Px(8);
-                gap.Margin = Padding.Empty;
-                UiKit.AddRow(col, gap);
-                if (!File.Exists(UserData.DesktopShortcut))
-                {
-                    CheckBox desktop = UiKit.Check(Ui, "Create a &desktop shortcut for WRAP Shell", M.CreateDesktopShortcut);
-                    desktop.Name = "desktop";
-                    desktop.CheckedChanged += delegate { M.CreateDesktopShortcut = desktop.Checked; };
-                    UiKit.AddRow(col, desktop);
-                }
-                CheckBox open = UiKit.Check(Ui, "&Open WRAP Shell now", M.OpenShellNow);
-                open.Name = "open";
-                open.CheckedChanged += delegate { M.OpenShellNow = open.Checked; };
-                UiKit.AddRow(col, open);
+                // The old console installer left only the module: say how to get WRAP Shell.
+                Status(col, ItemState.Warning, "WRAP Shell is not installed " + ScopeWords(M.ShellScope) +
+                    ": the earlier installer added only the module. Run this setup again and choose \"Finish installing\"" +
+                    (M.ShellScope == InstallScope.AllUsers && !M.Installed.User.Installed ? " (or \"Install just for me\")" : "") +
+                    " to add WRAP Shell and its Start menu shortcuts; it will use this connection.");
+                return col;
             }
+            Gap(col, 8);
+            if (!File.Exists(UserData.DesktopShortcut))
+            {
+                CheckBox desktop = UiKit.Check(Ui, "Create a &desktop shortcut for WRAP Shell", M.CreateDesktopShortcut);
+                desktop.Name = "desktop";
+                desktop.CheckedChanged += delegate { M.CreateDesktopShortcut = desktop.Checked; };
+                UiKit.AddRow(col, desktop);
+            }
+            CheckBox open = UiKit.Check(Ui, "&Open WRAP Shell now", M.OpenShellNow);
+            open.Name = "open";
+            open.CheckedChanged += delegate { M.OpenShellNow = open.Checked; };
+            UiKit.AddRow(col, open);
             return col;
         }
 
@@ -1070,10 +1267,7 @@ namespace WrapSetup
             string note = PolicyNote();
             if (note != null)
             {
-                Panel gap = new Panel();
-                gap.Height = Ui.Px(6);
-                gap.Margin = Padding.Empty;
-                UiKit.AddRow(col, gap);
+                Gap(col, 6);
                 Status(col, ItemState.Info, note);
             }
             return col;

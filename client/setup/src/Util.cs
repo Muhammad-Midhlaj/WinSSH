@@ -121,6 +121,7 @@ namespace WrapSetup
         public string StdErr = "";
         public bool TimedOut;
         public bool Cancelled;
+        public bool Killed;      // it did not end by itself and was terminated
     }
 
     static class ProcessRunner
@@ -131,6 +132,15 @@ namespace WrapSetup
         public static ProcessResult Run(string exe, string arguments, string stdin, int timeoutMs,
             IDictionary<string, string> env, Func<bool> cancelled)
         {
+            return Run(exe, arguments, stdin, timeoutMs, env, cancelled, null, 0);
+        }
+
+        // As above, but on a timeout or a cancel it first calls `requestStop` (which asks the
+        // child to finish by itself, so its own clean-up runs) and kills it only when it has not
+        // ended `graceMs` later (with `graceMs` 0 or less it kills at once).
+        public static ProcessResult Run(string exe, string arguments, string stdin, int timeoutMs,
+            IDictionary<string, string> env, Func<bool> cancelled, Action requestStop, int graceMs)
+        {
             ProcessStartInfo psi = new ProcessStartInfo(exe, arguments);
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
@@ -138,7 +148,7 @@ namespace WrapSetup
             psi.RedirectStandardInput = true;
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
-            Encoding oem = OemEncoding();
+            Encoding oem = ConsoleEncoding();
             psi.StandardOutputEncoding = oem;
             psi.StandardErrorEncoding = oem;
             // Never the setup program's own folder: an uninstall may be removing it.
@@ -175,15 +185,31 @@ namespace WrapSetup
                 }
                 catch (IOException) { }
                 DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+                DateTime graceEnd = DateTime.MaxValue;
                 bool exited = false;
+                bool stopping = false;
                 while (true)
                 {
                     if (p.WaitForExit(150)) { exited = true; break; }
-                    if (cancelled != null && cancelled()) { r.Cancelled = true; break; }
-                    if (DateTime.UtcNow >= deadline) { r.TimedOut = true; break; }
+                    if (!stopping)
+                    {
+                        bool c = cancelled != null && cancelled();
+                        bool t = !c && DateTime.UtcNow >= deadline;
+                        if (!c && !t) continue;
+                        if (c) r.Cancelled = true; else r.TimedOut = true;
+                        if (requestStop == null || graceMs <= 0) break;   // no grace: kill right away
+                        try { requestStop(); } catch (Exception) { }
+                        stopping = true;
+                        graceEnd = DateTime.UtcNow.AddMilliseconds(Math.Max(0, graceMs));
+                    }
+                    else if (DateTime.UtcNow >= graceEnd)
+                    {
+                        break;
+                    }
                 }
                 if (!exited)
                 {
+                    r.Killed = true;
                     try { p.Kill(); } catch (Exception) { }
                     p.WaitForExit(5000);
                 }
@@ -198,10 +224,33 @@ namespace WrapSetup
             return r;
         }
 
-        static Encoding OemEncoding()
+        // The code page of the console a hidden child gets: the system's OEM code page (not the
+        // user's format locale). Structured results never depend on it: the scripts send them
+        // as base64 of UTF-8.
+        static Encoding ConsoleEncoding()
         {
-            try { return Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage); }
+            try { return Encoding.GetEncoding((int)Native.GetOEMCP()); }
             catch (Exception) { return Encoding.Default; }
+        }
+
+        // The decoded UTF-8 JSON object of the last "<prefix>" + base64 line in `output`, or null.
+        public static Dictionary<string, object> LastTaggedJson(string output, string prefix)
+        {
+            Dictionary<string, object> found = null;
+            foreach (string l in (output ?? "").Split('\n'))
+            {
+                string t = l.Trim();
+                if (!t.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                try
+                {
+                    Dictionary<string, object> d = Json.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(t.Substring(prefix.Length))));
+                    if (d != null) found = d;
+                }
+                catch (FormatException) { }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+            }
+            return found;
         }
 
         // Quotes one argument for CreateProcess / CommandLineToArgvW.
@@ -231,20 +280,47 @@ namespace WrapSetup
             return Path.GetFullPath(path).TrimEnd('\\');
         }
 
-        public static bool SamePath(string a, string b)
+        // The full form of `path`, or null when it is not a usable path (illegal characters,
+        // an unsupported format, too long).
+        static string TryFull(string path)
         {
-            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
-            return string.Equals(Full(a), Full(b), StringComparison.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(path)) return null;
+            try { return Full(path); }
+            catch (ArgumentException) { return null; }
+            catch (NotSupportedException) { return null; }
+            catch (PathTooLongException) { return null; }
+            catch (System.Security.SecurityException) { return null; }
         }
 
-        // True when `path` is `dir` or lies below it.
+        public static bool SamePath(string a, string b)
+        {
+            string fa = TryFull(a), fb = TryFull(b);
+            if (fa == null || fb == null) return false;
+            return string.Equals(fa, fb, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // True when `path` is `dir` or lies below it; false when either is not a usable path.
         public static bool IsUnder(string path, string dir)
         {
-            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(dir)) return false;
-            string p = Full(path);
-            string d = Full(dir);
+            string p = TryFull(path), d = TryFull(dir);
+            if (p == null || d == null) return false;
             return string.Equals(p, d, StringComparison.OrdinalIgnoreCase) ||
                 p.StartsWith(d + "\\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // A junction, symbolic link or other reparse point: removing it must never touch
+        // what it points to.
+        public static bool IsReparsePoint(string path)
+        {
+            try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        // Removes the link `dir` itself (not its target's contents).
+        public static void Unlink(string dir)
+        {
+            Directory.Delete(dir, false);
         }
 
         // Writes through a temporary file in the same folder and then replaces the target, so a
@@ -289,6 +365,8 @@ namespace WrapSetup
             throw last;
         }
 
+        // Deletes `dir` and everything in it. A link (junction, symbolic link) is removed as a
+        // link, here and anywhere below: the files it points to stay untouched.
         public static void DeleteDirectory(string dir)
         {
             if (!Directory.Exists(dir)) return;
@@ -297,8 +375,8 @@ namespace WrapSetup
             {
                 try
                 {
-                    ClearReadOnly(dir);
-                    Directory.Delete(dir, true);
+                    if (IsReparsePoint(dir)) { Unlink(dir); return; }
+                    DeleteTree(dir);
                     return;
                 }
                 catch (DirectoryNotFoundException) { return; }
@@ -309,19 +387,31 @@ namespace WrapSetup
             if (Directory.Exists(dir)) throw last;
         }
 
-        static void ClearReadOnly(string dir)
+        // Depth first; never enters a reparse point.
+        static void DeleteTree(string dir)
         {
-            foreach (string f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+            foreach (string d in Directory.GetDirectories(dir))
+            {
+                if (IsReparsePoint(d)) Unlink(d);
+                else DeleteTree(d);
+            }
+            foreach (string f in Directory.GetFiles(dir))
             {
                 FileAttributes a = File.GetAttributes(f);
-                if ((a & FileAttributes.ReadOnly) != 0) File.SetAttributes(f, a & ~FileAttributes.ReadOnly);
+                if ((a & FileAttributes.ReadOnly) != 0 && (a & FileAttributes.ReparsePoint) == 0)
+                    File.SetAttributes(f, a & ~FileAttributes.ReadOnly);
+                File.Delete(f);
             }
+            FileAttributes self = File.GetAttributes(dir);
+            if ((self & FileAttributes.ReadOnly) != 0) File.SetAttributes(dir, self & ~FileAttributes.ReadOnly);
+            Directory.Delete(dir, false);
         }
 
         public static void DeleteFile(string path)
         {
             if (!File.Exists(path)) return;
-            File.SetAttributes(path, FileAttributes.Normal);
+            // A link is deleted as it is: changing its attributes could reach the target.
+            if (!IsReparsePoint(path)) File.SetAttributes(path, FileAttributes.Normal);
             File.Delete(path);
         }
 
@@ -336,14 +426,21 @@ namespace WrapSetup
             catch (UnauthorizedAccessException) { }
         }
 
+        // The size of the files below `dir`, not counting what links point to.
         public static long DirectorySize(string dir)
         {
-            if (!Directory.Exists(dir)) return 0;
+            if (!Directory.Exists(dir) || IsReparsePoint(dir)) return 0;
             long total = 0;
-            foreach (string f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+            try
             {
-                try { total += new FileInfo(f).Length; } catch (IOException) { }
+                foreach (string f in Directory.GetFiles(dir))
+                {
+                    try { total += new FileInfo(f).Length; } catch (IOException) { }
+                }
+                foreach (string d in Directory.GetDirectories(dir)) total += DirectorySize(d);
             }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
             return total;
         }
 

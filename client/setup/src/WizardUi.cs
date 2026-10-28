@@ -260,31 +260,60 @@ namespace WrapSetup
             Controls.Add(text, 1, 0);
         }
 
-        public string Message { get { return text.Text; } }
+        // Whether the line has something to show (Visible reads false until it is on screen).
+        bool shown;
+
+        public string Message { get { return shown ? text.Text : ""; } }
+
+        // What a screen reader should hear for this line: "Error: ...", or null when hidden.
+        public string Spoken { get { return shown && text.Text.Length > 0 ? AccessibleName : null; } }
+
+        // A link under the message, aligned with its text (not with the glyph).
+        public void AddLink(LinkLabel link)
+        {
+            RowCount = 2;
+            RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            Controls.Add(link, 1, 1);
+        }
 
         public void Set(ItemState state, string message)
         {
             glyph.Text = ui.Glyph != null ? UiKit.GlyphFor(state) : UiKit.FallbackFor(state);
             glyph.ForeColor = state == ItemState.Done || state == ItemState.Info ? SystemColors.HotTrack : SystemColors.WindowText;
             glyph.AccessibleName = state == ItemState.Done ? "OK" : state == ItemState.Failed ? "Error" : state.ToString();
+            string spoken = (state == ItemState.Done ? "OK" : state == ItemState.Failed ? "Error" : state.ToString()) + ": " + message;
+            bool changed = text.Text != message || AccessibleName != spoken;
             text.Text = message;
-            AccessibleName = state.ToString() + ": " + message;
-            Visible = !string.IsNullOrEmpty(message);
+            AccessibleName = spoken;
+            shown = !string.IsNullOrEmpty(message);
+            Visible = shown;
+            if (changed) Announce();
         }
 
         public void SetBusy(string message)
         {
             glyph.Text = ui.Glyph != null ? UiKit.GlyphBusy : "...";
             glyph.ForeColor = SystemColors.HotTrack;
+            bool changed = text.Text != message;
             text.Text = message;
             AccessibleName = message;
+            shown = true;
             Visible = true;
+            if (changed) Announce();
         }
 
         public void Clear()
         {
             text.Text = "";
+            shown = false;
             Visible = false;
+        }
+
+        // Tells accessibility clients that the line changed (screen readers that follow the
+        // focus also get it through the AccessibleDescription of the box it belongs to).
+        void Announce()
+        {
+            if (IsHandleCreated && shown) AccessibilityNotifyClients(AccessibleEvents.NameChange, -1);
         }
     }
 

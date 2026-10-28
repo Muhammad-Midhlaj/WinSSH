@@ -32,7 +32,13 @@ try {
     Import-Module WrapClient -ErrorAction Stop
 } catch {
     Write-Host "WRAP Shell could not load the WrapClient module: $($_.Exception.Message)" -ForegroundColor Red
-    Write-Host 'Open "WRAP Client Setup" from the Start menu and choose Update / Repair.'
+    if ($_.Exception -is [System.Management.Automation.PSSecurityException]) {
+        # -ExecutionPolicy Bypass does not override Group Policy.
+        Write-Host 'Group Policy on this computer keeps Windows PowerShell from loading it. Install PowerShell 7'
+        Write-Host '(for example: winget install Microsoft.PowerShell), then open "WRAP Client Setup" and choose Repair.'
+    } else {
+        Write-Host 'Open "WRAP Client Setup" from the Start menu and choose Update / Repair.'
+    }
     return
 }
 $module = Get-Module WrapClient
@@ -47,7 +53,9 @@ if (-not (Test-Path -LiteralPath $ConnectionFile)) {
 }
 
 try {
-    $c = Get-Content -LiteralPath $ConnectionFile -Raw | ConvertFrom-Json
+    # Setup writes UTF-8 (with a BOM); say so anyway, as Windows PowerShell 5.1 would read a
+    # file without one in the ANSI code page and garble a path like C:\Users\Jörg.
+    $c = Get-Content -LiteralPath $ConnectionFile -Raw -Encoding UTF8 | ConvertFrom-Json
 } catch {
     Write-Host "Cannot read $ConnectionFile ($($_.Exception.Message)). Run WRAP Client Setup again." -ForegroundColor Red
     return

@@ -131,10 +131,21 @@ namespace WrapSetup
         public List<Version> WindowsPowerShellVersions = new List<Version>();
         public List<Version> PowerShellVersions = new List<Version>();
         public string RegisteredVersion;
+        public bool HasShell;            // WRAP Shell and its Start menu shortcut are there
 
         public bool HasModule { get { return WindowsPowerShellVersions.Count > 0 || PowerShellVersions.Count > 0; } }
         public bool Installed { get { return HasModule || RegisteredVersion != null; } }
         public bool Registered { get { return RegisteredVersion != null; } }
+
+        // Installed by this setup with everything it adds. The old console installer left only
+        // the module (no WRAP Shell, shortcuts or Apps & Features entry).
+        public bool Complete { get { return HasModule && HasShell && Registered; } }
+
+        public int CompareToSetup()
+        {
+            Version v = Highest;
+            return v == null ? -1 : v.CompareTo(Product.ParsedVersion);
+        }
 
         public Version Highest
         {
@@ -173,6 +184,7 @@ namespace WrapSetup
             catch (SetupException) { return s; }
             s.WindowsPowerShellVersions = ModuleVersions(l.WindowsPowerShellModuleRoot);
             if (l.PowerShellModuleRoot != null) s.PowerShellVersions = ModuleVersions(l.PowerShellModuleRoot);
+            s.HasShell = Shortcuts.ShellReady(l);
             try
             {
                 using (RegistryKey k = l.Hive.OpenSubKey(Product.UninstallKeyPath))
@@ -278,6 +290,19 @@ namespace WrapSetup
             return Encoding.UTF8.GetString(Read(name)).TrimStart('﻿');
         }
 
+        // A script to pass with -EncodedCommand, without its leading <# ... #> comment: the
+        // command line has room for about 32,000 characters.
+        public static string ReadScriptForCommandLine(string name)
+        {
+            string s = ReadText(name);
+            if (s.StartsWith("<#", StringComparison.Ordinal))
+            {
+                int end = s.IndexOf("#>", StringComparison.Ordinal);
+                if (end > 0) s = s.Substring(end + 2).TrimStart('\r', '\n');
+            }
+            return s;
+        }
+
         public static Stream Open(string name)
         {
             return Assembly.GetExecutingAssembly().GetManifestResourceStream(name);
@@ -344,38 +369,137 @@ namespace WrapSetup
 
         public static string EncodedCommandArgs(string script, bool bypass)
         {
+            return EncodedCommandArgs(script, bypass ? "Bypass" : null);
+        }
+
+        // `processPolicy`: the -ExecutionPolicy for this process only (it never changes a
+        // stored policy), or null for none.
+        public static string EncodedCommandArgs(string script, string processPolicy)
+        {
             string b64 = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-            return "-NoLogo -NoProfile -NonInteractive " + (bypass ? "-ExecutionPolicy Bypass " : "") + "-EncodedCommand " + b64;
+            string args = "-NoLogo -NoProfile -NonInteractive " + (processPolicy != null ? "-ExecutionPolicy " + processPolicy + " " : "") +
+                "-EncodedCommand " + b64;
+            if (args.Length > 31000) throw new InvalidOperationException("internal: the script is too long for a command line (" + args.Length + " characters)");
+            return args;
+        }
+
+        public static bool IsWindowsPowerShell(string exe)
+        {
+            return FileUtil.SamePath(exe, WindowsPowerShell);
+        }
+
+        // The process policy a script that loads the module runs with: Bypass. Group Policy
+        // outranks it (and --diag-simulate-group-policy imitates that for Windows PowerShell).
+        static string ModulePolicyFor(string exe)
+        {
+            if (TestHooks.SimulatedGroupPolicy != null && IsWindowsPowerShell(exe)) return TestHooks.SimulatedGroupPolicy;
+            return "Bypass";
         }
 
         // Runs a fixed script (never built from user input) and returns its output.
         public static ProcessResult RunScript(string exe, string script, bool bypass, string stdin, int timeoutMs, Func<bool> cancelled)
         {
-            return ProcessRunner.Run(exe, EncodedCommandArgs(script, bypass), stdin, timeoutMs, CleanEnvironment(), cancelled);
+            return ProcessRunner.Run(exe, EncodedCommandArgs(script, bypass ? ModulePolicyFor(exe) : null), stdin, timeoutMs,
+                CleanEnvironment(), cancelled);
         }
 
-        // Imports the installed module by name, exactly as a user's shell would, and returns
-        // "<version>|<module folder>|<PowerShell version>".
-        public static string VerifyImport(string exe, out string error)
+        // The same with a polite stop: see ProcessRunner.Run.
+        public static ProcessResult RunScript(string exe, string script, string stdin, int timeoutMs, Func<bool> cancelled,
+            Action requestStop, int graceMs)
         {
-            string script =
-                "$ErrorActionPreference = 'Stop'\n" +
-                "Import-Module " + Product.ModuleName + " -RequiredVersion " + Product.Version + "\n" +
-                "$m = Get-Module " + Product.ModuleName + "\n" +
-                "'WRAPIMPORT=' + $m.Version.ToString() + '|' + $m.ModuleBase + '|' + $PSVersionTable.PSVersion.ToString()\n";
-            ProcessResult r = RunScript(exe, script, true, null, 120000, null);
-            foreach (string line in r.StdOut.Split('\n'))
-            {
-                string t = line.Trim();
-                if (t.StartsWith("WRAPIMPORT=", StringComparison.Ordinal))
-                {
-                    error = null;
-                    return t.Substring("WRAPIMPORT=".Length);
-                }
-            }
-            error = (r.TimedOut ? "timed out" : "exit code " + r.ExitCode) + "\r\n" + (r.StdErr + r.StdOut).Trim();
-            return null;
+            return ProcessRunner.Run(exe, EncodedCommandArgs(script, ModulePolicyFor(exe)), stdin, timeoutMs,
+                CleanEnvironment(), cancelled, requestStop, graceMs);
         }
+
+        // The script's single result line is the base64 of UTF-8 JSON, so a module folder with
+        // any characters survives whatever code page the child's console has.
+        const string VerifyScript =
+            "$ErrorActionPreference = 'Stop'\n" +
+            "function Out-WrapResult($o) { [Console]::Out.WriteLine('WRAPIMPORT=' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($o | ConvertTo-Json -Compress)))) }\n" +
+            "try {\n" +
+            "    Import-Module " + Product.ModuleName + " -RequiredVersion " + "@VERSION@" + "\n" +
+            "    $m = Get-Module " + Product.ModuleName + "\n" +
+            "    Out-WrapResult @{ ok = $true; version = $m.Version.ToString(); moduleBase = $m.ModuleBase; psVersion = $PSVersionTable.PSVersion.ToString() }\n" +
+            "} catch {\n" +
+            "    Out-WrapResult @{ ok = $false; errorType = $_.Exception.GetType().FullName; errorId = [string]$_.FullyQualifiedErrorId; message = $_.Exception.Message; psVersion = $PSVersionTable.PSVersion.ToString() }\n" +
+            "}\n";
+
+        // Imports the installed module by name, exactly as a user's shell would. Never throws:
+        // a PowerShell that cannot even be started is reported as such.
+        public static ImportCheck VerifyImport(string exe)
+        {
+            ImportCheck c = new ImportCheck();
+            c.Exe = exe;
+            ProcessResult r;
+            try
+            {
+                r = RunScript(exe, VerifyScript.Replace("@VERSION@", Product.Version), true, null, 120000, null);
+            }
+            catch (Exception e)
+            {
+                c.LaunchFailed = true;
+                c.Error = e.Message;
+                return c;
+            }
+            Dictionary<string, object> d = ProcessRunner.LastTaggedJson(r.StdOut, "WRAPIMPORT=");
+            if (d == null)
+            {
+                c.Error = (r.TimedOut ? "timed out" : "exit code " + r.ExitCode) + "\r\n" + (r.StdErr + r.StdOut).Trim();
+                return c;
+            }
+            c.PSVersion = Json.Str(d, "psVersion");
+            if (Json.Bool(d, "ok"))
+            {
+                c.Ok = true;
+                c.Version = Json.Str(d, "version");
+                c.ModuleBase = Json.Str(d, "moduleBase");
+                return c;
+            }
+            string type = Json.Str(d, "errorType");
+            string id = Json.Str(d, "errorId");
+            c.Error = Json.Str(d, "message") + "\r\n" + type + " (" + id + ")";
+            // An execution policy that refuses the module: with -ExecutionPolicy Bypass only
+            // Group Policy (MachinePolicy / UserPolicy) can still do that.
+            c.PolicyBlocked = type.EndsWith("PSSecurityException", StringComparison.Ordinal) ||
+                id.StartsWith("UnauthorizedAccess", StringComparison.Ordinal);
+            return c;
+        }
+    }
+
+    sealed class ImportCheck
+    {
+        public string Exe;
+        public bool Ok;
+        public string Version;
+        public string ModuleBase;
+        public string PSVersion;
+        public string Error;
+        public bool LaunchFailed;     // the program could not be started at all
+        public bool PolicyBlocked;    // an execution policy refused the module
+
+        public string FirstErrorLine
+        {
+            get
+            {
+                if (Error == null) return "";
+                foreach (string line in Error.Replace("\r", "").Split('\n'))
+                {
+                    string t = line.Trim();
+                    if (t.Length > 0 && !t.StartsWith("exit code", StringComparison.Ordinal)) return t;
+                }
+                return Error.Trim();
+            }
+        }
+    }
+
+    // Hidden switches for automated tests (see Diagnostics.cs); never set in normal use.
+    static class TestHooks
+    {
+        // --diag-simulate-group-policy <AllSigned|Restricted>: setup behaves as if Group Policy
+        // set Windows PowerShell's execution policy to this value. Windows PowerShell children
+        // that load the module then run with that process policy instead of Bypass, which
+        // refuses the unsigned module exactly as the Group Policy would. Nothing is stored.
+        public static string SimulatedGroupPolicy;
     }
 
     sealed class PolicyInfo
@@ -405,6 +529,11 @@ namespace WrapSetup
         }
 
         public bool CanFix { get { return Known && BlocksModules && !ControlledByGroupPolicy; } }
+
+        // Group Policy refuses the module in Windows PowerShell 5.1; -ExecutionPolicy Bypass does
+        // not help (it only sets the Process scope, which Group Policy outranks). PowerShell 7
+        // has its own policy settings and is not affected.
+        public bool GroupPolicyBlocks { get { return Known && ControlledByGroupPolicy && BlocksModules; } }
 
         public string Describe()
         {
@@ -456,7 +585,12 @@ namespace WrapSetup
                     p.Error = "Windows PowerShell did not report its execution policy (exit code " + r.ExitCode + "): " + (r.StdErr + r.StdOut).Trim();
                     return p;
                 }
-                if (process == "Undefined")
+                if (TestHooks.SimulatedGroupPolicy != null)
+                {
+                    p.MachinePolicy = TestHooks.SimulatedGroupPolicy;
+                    p.Effective = TestHooks.SimulatedGroupPolicy;
+                }
+                else if (process == "Undefined")
                 {
                     p.Effective = effective;
                 }
@@ -561,30 +695,61 @@ namespace WrapSetup
             finally { Marshal.FinalReleaseComObject(shell); }
         }
 
-        // What "WRAP Shell" starts: PowerShell 7 when the user has it, else Windows PowerShell.
-        // A shortcut every account uses only takes a machine-wide pwsh.exe: the Store alias
-        // lives in one user's profile.
-        public static void ShellCommand(InstallLayout l, bool forThisUserOnly, out string exe, out string arguments)
+        // True when WRAP Shell can be opened in this scope: its script and its Start menu
+        // shortcut exist (the old console installer added neither).
+        public static bool ShellReady(InstallLayout l)
         {
-            string pwsh = PowerShellLocator.FindPwsh(forThisUserOnly);
+            try { return File.Exists(l.ShellScript) && File.Exists(l.ShellShortcut); }
+            catch (Exception) { return false; }
+        }
+
+        public static bool ShellReady(InstallScope scope)
+        {
+            try { return ShellReady(InstallLayout.For(scope)); }
+            catch (SetupException) { return false; }
+        }
+
+        // What "WRAP Shell" starts: `pwsh` (a PowerShell 7 that was seen loading the module) or,
+        // without it, Windows PowerShell.
+        public static void ShellCommand(InstallLayout l, string pwsh, out string exe, out string arguments)
+        {
             exe = pwsh ?? PowerShellLocator.WindowsPowerShell;
             arguments = "-NoExit -NoProfile -ExecutionPolicy Bypass -File " + ProcessRunner.Quote(l.ShellScript);
         }
 
-        public static void CreateStartMenu(InstallLayout l)
+        public static void CreateStartMenu(InstallLayout l, string pwsh)
         {
             Directory.CreateDirectory(l.StartMenuDir);
             string exe, args;
-            ShellCommand(l, l.Scope == InstallScope.CurrentUser, out exe, out args);
+            ShellCommand(l, pwsh, out exe, out args);
             Create(l.ShellShortcut, exe, args, l.SetupCopy + ",0", "PowerShell connected to your WRAP host");
             Create(l.SetupShortcut, l.SetupCopy, "", l.SetupCopy + ",0", "Set up the WRAP connection, update or uninstall WRAP Client");
         }
 
+        // The desktop shortcut is a copy of the Start menu one, so both start the PowerShell the
+        // installation checked.
         public static void CreateDesktop(InstallLayout l)
         {
-            string exe, args;
-            ShellCommand(l, true, out exe, out args);
-            Create(UserData.DesktopShortcut, exe, args, l.SetupCopy + ",0", "PowerShell connected to your WRAP host");
+            if (!ShellReady(l)) throw new SetupException("WRAP Shell is not installed " + (l.Scope == InstallScope.CurrentUser ? "for you" : "for all users") + ".");
+            FileUtil.CopyContent(l.ShellShortcut, UserData.DesktopShortcut);
+        }
+
+        // Opens WRAP Shell through its Start menu shortcut.
+        public static void OpenShell(InstallLayout l)
+        {
+            if (!ShellReady(l)) throw new SetupException("WRAP Shell is not installed " + (l.Scope == InstallScope.CurrentUser ? "for you" : "for all users") + ".");
+            System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo(l.ShellShortcut);
+            psi.UseShellExecute = true;
+            psi.WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            using (System.Diagnostics.Process.Start(psi)) { }
+        }
+
+        // Re-creates the user's desktop shortcut after a repair when it opens this scope's WRAP Shell.
+        public static void RefreshDesktopIfFor(InstallLayout l)
+        {
+            string d = Describe(UserData.DesktopShortcut);
+            if (d == null || d.IndexOf(l.ProgramDir, StringComparison.OrdinalIgnoreCase) < 0) return;
+            CreateDesktop(l);
         }
 
         // Removes the user's desktop shortcut when it starts a WrapShell.ps1 below `programDir`.
@@ -730,6 +895,24 @@ namespace WrapSetup
             return r;
         }
 
+        // The PowerShell 7 a WRAP Shell shortcut of this scope may start: for all users only a
+        // machine-wide one (the Store alias lives in one user's profile).
+        public static string PwshForScope(InstallScope scope)
+        {
+            return PowerShellLocator.FindPwsh(scope == InstallScope.CurrentUser);
+        }
+
+        // Why an install cannot work at all, before anything is changed; null when it can.
+        public static string Blocker(InstallScope scope, PolicyInfo policy, string pwsh)
+        {
+            if (policy == null || !policy.GroupPolicyBlocks || pwsh != null) return null;
+            return "Group Policy on this computer sets Windows PowerShell's execution policy to " + policy.GroupPolicyValue +
+                ", which stops Windows PowerShell 5.1 from loading WrapClient, and PowerShell 7 is not installed" +
+                (scope == InstallScope.CurrentUser
+                    ? ". Install PowerShell 7 (for example: winget install Microsoft.PowerShell) and run setup again."
+                    : " for all users. Install it for all users (for example: winget install --id Microsoft.PowerShell --scope machine) and run setup again, or install just for you.");
+        }
+
         static void DoInstall(InstallOptions o, IProgressSink sink, OperationReport r)
         {
             bool user = o.Scope == InstallScope.CurrentUser;
@@ -738,15 +921,20 @@ namespace WrapSetup
             InstallLayout l = InstallLayout.For(o.Scope);
             ScopeState before = ScopeState.Detect(o.Scope);
 
-            sink.Step(5, "Preparing");
+            sink.Step(3, "Checking Windows PowerShell");
+            PolicyInfo policy = ExecutionPolicy.Detect();
+            string blocker = Blocker(o.Scope, policy, PwshForScope(o.Scope));
+            if (blocker != null) throw new SetupException(blocker + " Nothing was changed.");
             Check(sink);
-            sink.Step(10, user ? "Copying the module for Windows PowerShell 5.1" : "Copying the module for Windows PowerShell 5.1 and PowerShell 7");
-            ReplaceModule(l.WindowsPowerShellModuleRoot);
+
+            sink.Step(8, user ? "Copying the module for Windows PowerShell 5.1" : "Copying the module for Windows PowerShell 5.1 and PowerShell 7");
+            List<string> unlinked = new List<string>();
+            if (ReplaceModule(l.WindowsPowerShellModuleRoot)) unlinked.Add(l.WindowsPowerShellModuleRoot);
             Check(sink);
             if (l.PowerShellModuleRoot != null)
             {
-                sink.Step(25, "Copying the module for PowerShell 7");
-                ReplaceModule(l.PowerShellModuleRoot);
+                sink.Step(20, "Copying the module for PowerShell 7");
+                if (ReplaceModule(l.PowerShellModuleRoot)) unlinked.Add(l.PowerShellModuleRoot);
                 Check(sink);
             }
             r.Add(ItemState.Done, "WrapClient " + Product.Version + " installed for Windows PowerShell 5.1 and PowerShell 7, " +
@@ -754,8 +942,12 @@ namespace WrapSetup
             Version old = before.Highest;
             if (old != null && old < Product.ParsedVersion)
                 r.Add(ItemState.Done, "Replaced the earlier version " + ScopeState.FormatVersion(old));
+            else if (old != null && old > Product.ParsedVersion)
+                r.Add(ItemState.Warning, "Replaced the newer version " + ScopeState.FormatVersion(old) + " with the older version " + Product.Version);
+            foreach (string link in unlinked)
+                r.Add(ItemState.Info, link + " was a link to another folder: setup removed the link and installed a copy there; the folder it pointed to was not changed");
 
-            sink.Step(40, "Installing WRAP Shell and the setup program");
+            sink.Step(30, "Installing WRAP Shell and the setup program");
             Directory.CreateDirectory(l.ProgramDir);
             // With a BOM: Windows PowerShell 5.1 reads BOM-less scripts in the ANSI code page.
             byte[] bom = new UTF8Encoding(true).GetPreamble();
@@ -767,27 +959,23 @@ namespace WrapSetup
             if (!FileUtil.SamePath(Product.ExePath, l.SetupCopy)) FileUtil.CopyContent(Product.ExePath, l.SetupCopy);
             Check(sink);
 
-            sink.Step(55, "Adding WRAP Client to Apps & Features");
+            sink.Step(40, "Adding WRAP Client to Apps & Features");
             Register(l);
-            Check(sink);
-
-            sink.Step(65, "Creating Start menu shortcuts");
-            Shortcuts.CreateStartMenu(l);
-            r.Add(ItemState.Done, "WRAP Shell and WRAP Client Setup added to the Start menu");
             Check(sink);
 
             if (o.SetExecutionPolicy)
             {
-                sink.Step(75, "Allowing Windows PowerShell to load the module");
-                PolicyInfo p = ExecutionPolicy.Detect();
+                PolicyInfo p = policy;
+                if (p.CanFix) sink.Step(50, "Allowing Windows PowerShell to load the module");
                 if (!p.Known)
                 {
                     r.Add(ItemState.Warning, "Could not read Windows PowerShell's execution policy, so it was left as it is: " + p.Error);
                 }
                 else if (p.ControlledByGroupPolicy)
                 {
-                    r.Add(ItemState.Warning, "Group Policy sets Windows PowerShell's execution policy to " + p.GroupPolicyValue +
-                        ", so setup left it alone. Use WRAP Shell or PowerShell 7.");
+                    // Reported with the Windows PowerShell check below when it blocks the module.
+                    if (!p.BlocksModules)
+                        r.Add(ItemState.Done, "Windows PowerShell already loads installed modules (" + p.Describe() + ")");
                 }
                 else if (p.BlocksModules)
                 {
@@ -807,57 +995,91 @@ namespace WrapSetup
                 Check(sink);
             }
 
-            sink.Step(85, "Checking that Windows PowerShell 5.1 loads the module");
-            string err;
-            string ok = PowerShellLocator.VerifyImport(PowerShellLocator.WindowsPowerShell, out err);
-            if (ok == null)
-                throw new SetupException("The module was copied, but Windows PowerShell could not load it.", new InvalidOperationException(err));
-            r.Add(ItemState.Done, "Windows PowerShell 5.1 loads the module" + WhereFrom(ok, l));
+            sink.Step(60, "Checking that Windows PowerShell 5.1 loads the module");
+            ImportCheck c51 = PowerShellLocator.VerifyImport(PowerShellLocator.WindowsPowerShell);
+            if (c51.Ok)
+            {
+                r.Add(ItemState.Done, "Windows PowerShell 5.1 loads the module" + WhereFrom(c51, l));
+            }
+            else if (c51.PolicyBlocked)
+            {
+                // Only Group Policy outranks the check's -ExecutionPolicy Bypass. PowerShell 7
+                // (checked next) must then load the module, or the install fails.
+                r.Add(ItemState.Warning, "Group Policy" + (policy.ControlledByGroupPolicy ? " (execution policy " + policy.GroupPolicyValue + ")" : "") +
+                    " stops Windows PowerShell 5.1 from loading the module, and setup cannot change that. Use PowerShell 7: WRAP Shell opens it.");
+            }
+            else
+            {
+                throw new SetupException(c51.LaunchFailed
+                        ? "The module was copied, but Windows PowerShell could not be started to check it."
+                        : "The module was copied, but Windows PowerShell could not load it.",
+                    new InvalidOperationException(c51.Error));
+            }
             Check(sink);
 
             // Any PowerShell 7 will do for the check; only a shortcut every user sees needs a
             // machine-wide one.
             string pwsh = PowerShellLocator.FindPwsh(true);
+            ImportCheck c7 = null;
             if (pwsh == null)
             {
                 r.Add(ItemState.Info, "PowerShell 7 is not installed; the module is ready for it if you install it later");
             }
             else
             {
-                sink.Step(93, "Checking that PowerShell 7 loads the module");
-                string ok7 = PowerShellLocator.VerifyImport(pwsh, out err);
-                if (ok7 == null) r.Add(ItemState.Warning, "PowerShell 7 could not load the module: " + FirstLine(err));
-                else r.Add(ItemState.Done, "PowerShell " + Field(ok7, 2) + " loads the module" + WhereFrom(ok7, l));
+                sink.Step(75, "Checking that PowerShell 7 loads the module");
+                c7 = PowerShellLocator.VerifyImport(pwsh);
+                if (c7.Ok) r.Add(ItemState.Done, "PowerShell " + c7.PSVersion + " loads the module" + WhereFrom(c7, l));
+                else if (c7.LaunchFailed) r.Add(ItemState.Warning, "PowerShell 7 (" + pwsh + ") could not be started: " + c7.FirstErrorLine);
+                else r.Add(ItemState.Warning, "PowerShell 7 could not load the module: " + c7.FirstErrorLine);
             }
+            if (!c51.Ok && (c7 == null || !c7.Ok))
+            {
+                throw new SetupException("Group Policy stops Windows PowerShell 5.1 from loading WrapClient, and PowerShell 7 " +
+                    (c7 == null ? "is not installed" : "could not load it either") +
+                    ". Install or repair PowerShell 7 (for example: winget install Microsoft.PowerShell) and run setup again.",
+                    new InvalidOperationException("Windows PowerShell 5.1: " + c51.Error + (c7 != null ? "\r\n\r\nPowerShell 7: " + c7.Error : "")));
+            }
+            Check(sink);
+
+            // WRAP Shell starts a PowerShell 7 that was just seen loading the module (for all
+            // users: a machine-wide one), else Windows PowerShell.
+            string shellPwsh = null;
+            if (c7 != null && c7.Ok && (user || FileUtil.SamePath(pwsh, PowerShellLocator.FindPwsh(false)))) shellPwsh = pwsh;
+            if (shellPwsh == null && !c51.Ok)
+            {
+                r.Add(ItemState.Warning, "WRAP Shell for all users opens Windows PowerShell, which Group Policy keeps from loading the module. " +
+                    "Install PowerShell 7 for all users (winget install --id Microsoft.PowerShell --scope machine) and repair WRAP Client.");
+            }
+            sink.Step(90, "Creating Start menu shortcuts");
+            Shortcuts.CreateStartMenu(l, shellPwsh);
+            try { Shortcuts.RefreshDesktopIfFor(l); } catch (Exception) { }
+            r.Add(ItemState.Done, "WRAP Shell (" + (shellPwsh != null ? "PowerShell 7" : "Windows PowerShell") +
+                ") and WRAP Client Setup added to the Start menu");
             sink.Step(100, "Done");
         }
 
-        static string Field(string verify, int index)
-        {
-            string[] parts = verify.Split('|');
-            return parts.Length > index ? parts[index] : "";
-        }
-
         // Notes when PowerShell loaded the module from somewhere other than this install.
-        static string WhereFrom(string verify, InstallLayout l)
+        static string WhereFrom(ImportCheck c, InstallLayout l)
         {
-            string dir = Field(verify, 1);
+            string dir = c.ModuleBase ?? "";
             foreach (string root in l.ModuleRoots) if (FileUtil.IsUnder(dir, root)) return "";
-            return " (from " + dir + ")";
-        }
-
-        static string FirstLine(string s)
-        {
-            if (s == null) return "";
-            string[] lines = s.Replace("\r", "").Split('\n');
-            foreach (string line in lines) if (line.Trim().Length > 0 && !line.StartsWith("exit code")) return line.Trim();
-            return lines[0];
+            return dir.Length > 0 ? " (from " + dir + ")" : "";
         }
 
         // Writes this version next to whatever is there, then removes every other version, then
-        // moves the new copy into place: an error leaves the old version usable.
-        static void ReplaceModule(string root)
+        // moves the new copy into place: an error leaves the old version usable. A link (a
+        // developer's junction to a source tree, say) is removed as a link, never followed:
+        // the files it points to are not touched. Returns true when `root` itself was a link.
+        static bool ReplaceModule(string root)
         {
+            bool wasLink = false;
+            if (Directory.Exists(root) && FileUtil.IsReparsePoint(root))
+            {
+                try { FileUtil.Unlink(root); }
+                catch (Exception e) { throw new SetupException("Could not remove the link " + root + ".", e); }
+                wasLink = true;
+            }
             Directory.CreateDirectory(root);
             string staging = Path.Combine(root, ".staging-" + Guid.NewGuid().ToString("N").Substring(0, 8));
             try
@@ -866,7 +1088,7 @@ namespace WrapSetup
                 foreach (string d in Directory.GetDirectories(root))
                 {
                     if (FileUtil.SamePath(d, staging)) continue;
-                    try { FileUtil.DeleteDirectory(d); }
+                    try { FileUtil.DeleteDirectory(d); }   // a link is unlinked, not entered
                     catch (Exception e)
                     {
                         throw new SetupException("Could not remove the installed copy in " + d +
@@ -880,6 +1102,7 @@ namespace WrapSetup
             {
                 try { FileUtil.DeleteDirectory(staging); } catch (Exception) { }
             }
+            return wasLink;
         }
 
         static void Register(InstallLayout l)
@@ -918,6 +1141,12 @@ namespace WrapSetup
                 DoUninstall(o, sink, r);
                 r.Success = true;
             }
+            catch (OperationCanceledException)
+            {
+                r.Success = false;
+                r.Cancelled = true;
+                r.Error = "The uninstall was stopped before it finished; the steps listed here were done. Run setup again to finish removing WRAP Client or to repair it.";
+            }
             catch (Exception e)
             {
                 r.Fail(e);
@@ -932,18 +1161,23 @@ namespace WrapSetup
             // Read before %LOCALAPPDATA%\WRAP goes away.
             ConnectionProfile saved = (o.RemoveCertificate || o.RemoveUserData || o.RemoveUserScope) ? ConnectionProfile.LoadSaved() : null;
 
+            // A stop takes effect between the steps (never halfway through removing one scope);
+            // the irreversible ones, the saved connection and the certificate, come last.
             int step = 0;
+            Check(sink);
             if (o.RemoveMachineScope)
             {
                 sink.Step(10, "Removing WRAP Client for all users");
                 RemoveScope(InstallLayout.For(InstallScope.AllUsers), r, false);
                 step++;
+                Check(sink);
             }
             if (o.RemoveUserScope)
             {
                 sink.Step(step > 0 ? 50 : 10, "Removing WRAP Client for you");
                 // %LOCALAPPDATA%\WRAP also holds the saved connection: keep it for an installation that stays.
                 RemoveScope(InstallLayout.For(InstallScope.CurrentUser), r, !o.RemoveUserData);
+                Check(sink);
             }
             if (o.RemoveUserData)
             {
@@ -960,6 +1194,7 @@ namespace WrapSetup
                 {
                     r.Add(ItemState.Done, "Removed the WRAP Shell desktop shortcut");
                 }
+                Check(sink);
             }
             if (o.RemoveCertificate)
             {

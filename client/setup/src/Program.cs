@@ -6,9 +6,11 @@
 //
 // Internal arguments: --elevated-child --result-pipe <name> (the elevated relaunch), --temp-copy
 // (the wizard restarted from a temporary copy), --machine-only. Hidden diagnostics for automated
-// tests: --render-pages <dir>, --diag-test-connection <connection.json> [--pfx <file>],
-// --diag-policy, --diag-state, --diag-gui-install <connection.json> --pfx <file>, --diag-gui-uninstall,
-// --diag-elevation-channel.
+// tests: --render-pages <dir>, --diag-test-connection <connection.json> [--pfx <file>]
+// [--diag-cancel-after <s>] [--diag-grace-ms <ms>], --diag-policy, --diag-state,
+// --diag-gui-install <connection.json> --pfx <file>, --diag-gui-uninstall,
+// --diag-elevation-channel, and --diag-simulate-group-policy <AllSigned|Restricted> (with a
+// per-user --quiet install or a diagnostic: behave as if Group Policy set that policy).
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -39,6 +41,9 @@ namespace WrapSetup
         public string DiagGuiInstall;
         public bool DiagGuiUninstall;
         public bool DiagElevationChannel;
+        public string DiagSimulateGroupPolicy;
+        public int DiagCancelAfter;
+        public int DiagGraceMs = -1;
 
         public static CommandLine Parse(string[] args)
         {
@@ -67,9 +72,18 @@ namespace WrapSetup
                     case "--diag-gui-install": c.DiagGuiInstall = Value(args, ref i, a); break;
                     case "--diag-gui-uninstall": c.DiagGuiUninstall = true; break;
                     case "--diag-elevation-channel": c.DiagElevationChannel = true; break;
+                    case "--diag-simulate-group-policy": c.DiagSimulateGroupPolicy = Value(args, ref i, a); break;
+                    case "--diag-cancel-after": c.DiagCancelAfter = Number(args, ref i, a); break;
+                    case "--diag-grace-ms": c.DiagGraceMs = Number(args, ref i, a); break;
                     default: throw new ArgumentException("unknown argument " + a);
                 }
             }
+            if (c.DiagSimulateGroupPolicy != null && c.DiagSimulateGroupPolicy != "AllSigned" && c.DiagSimulateGroupPolicy != "Restricted")
+                throw new ArgumentException("--diag-simulate-group-policy takes AllSigned or Restricted");
+            if (c.DiagSimulateGroupPolicy != null && (c.ElevatedChild || c.AllUsers))
+                throw new ArgumentException("--diag-simulate-group-policy is for per-user tests only");
+            if ((c.DiagCancelAfter > 0 || c.DiagGraceMs >= 0) && c.DiagTestConnection == null)
+                throw new ArgumentException("--diag-cancel-after and --diag-grace-ms are for --diag-test-connection");
             if (c.ElevatedChild && !c.Quiet) throw new ArgumentException("--elevated-child needs --quiet");
             if (c.SetExecutionPolicy && c.Uninstall) throw new ArgumentException("--set-execution-policy is for installing");
             if (c.KeepCertificate && !c.Uninstall) throw new ArgumentException("--keep-certificate is for --uninstall");
@@ -80,6 +94,13 @@ namespace WrapSetup
         {
             if (i + 1 >= args.Length || args[i + 1].StartsWith("--")) throw new ArgumentException(name + " needs a value");
             return args[++i];
+        }
+
+        static int Number(string[] args, ref int i, string name)
+        {
+            int n;
+            if (!int.TryParse(Value(args, ref i, name), out n) || n < 0) throw new ArgumentException(name + " needs a number");
+            return n;
         }
     }
 
@@ -108,12 +129,13 @@ namespace WrapSetup
             }
 
             if (cl.Help) return Usage();
+            TestHooks.SimulatedGroupPolicy = cl.DiagSimulateGroupPolicy;
             if (cl.RenderPages != null) return Diagnostics.RenderPages(cl.RenderPages);
-            if (cl.DiagTestConnection != null) return Diagnostics.TestConnection(cl.DiagTestConnection, cl.Pfx);
+            if (cl.DiagTestConnection != null) return Diagnostics.TestConnection(cl.DiagTestConnection, cl.Pfx, cl.DiagCancelAfter, cl.DiagGraceMs);
             if (cl.DiagPolicy) return Diagnostics.Policy();
             if (cl.DiagState) return Diagnostics.State();
             if (cl.DiagGuiInstall != null) return Diagnostics.GuiInstall(cl.DiagGuiInstall, cl.Pfx);
-            if (cl.DiagGuiUninstall) return Diagnostics.GuiUninstall();
+            if (cl.DiagGuiUninstall) return Diagnostics.GuiUninstall(cl);
             if (cl.DiagElevationChannel) return Diagnostics.ElevationChannel();
 
             if (cl.ElevatedChild)
@@ -252,8 +274,9 @@ namespace WrapSetup
             OperationReport r = InstallEngine.Install(o, new LogSink());
             if (r.Success && !cl.SetExecutionPolicy)
             {
+                // (When Group Policy blocks it, the report already says so: nothing to change.)
                 PolicyInfo p = ExecutionPolicy.Detect();
-                if (p.Known && p.BlocksModules)
+                if (p.Known && p.BlocksModules && !p.ControlledByGroupPolicy)
                     r.Add(ItemState.Warning, "Windows PowerShell 5.1's execution policy (" + p.Describe() + ") blocks the module outside WRAP Shell; " +
                         "--set-execution-policy changes it to RemoteSigned. PowerShell 7 is not affected.");
             }
