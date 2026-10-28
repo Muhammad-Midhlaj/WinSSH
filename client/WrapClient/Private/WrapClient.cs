@@ -11,6 +11,7 @@ using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Threading;
 
 namespace WrapClient
 {
@@ -85,6 +86,68 @@ namespace WrapClient
     {
         public WrapSessionClosedException(string message, string code) : base(message, code, false) { }
     }
+
+    // --- Reader thread (17.8) --------------------------------------------------------------
+    // Runs the reader pipeline on a background thread, so a reader never keeps the process
+    // alive by itself (the runspace must be opened with PSThreadOptions.UseCurrentThread).
+    //
+    // It also remembers each reader's socket and the runspace that opened it. Exiting
+    // PowerShell closes the reader runspaces and waits for their pipelines, and a reader blocked
+    // in Read only returns when the read times out (3 heartbeat intervals, a minute by default),
+    // so a script that ended without Disconnect-WrapSession took a minute to exit. The module's
+    // PowerShell.Exiting handler calls CloseAll for its own runspace, which ends those reads at
+    // once and leaves other runspaces' sessions alone.
+    //
+    // The setup wizard (client\setup) compiles this file for its certificate checks without
+    // System.Management.Automation; it defines WRAPCLIENT_SETUP to leave this class out.
+#if !WRAPCLIENT_SETUP
+    public static class ReaderThread
+    {
+        static readonly object Gate = new object();
+        static readonly Dictionary<System.Net.Sockets.Socket, Guid> Open = new Dictionary<System.Net.Sockets.Socket, Guid>();
+
+        public static Thread Start(System.Management.Automation.PowerShell ps)
+        {
+            Thread t = new Thread(delegate ()
+            {
+                try { ps.Invoke(); }
+                catch (Exception) { }  // the loop reports its own end through the queue
+            });
+            t.IsBackground = true;
+            t.Name = "WrapClient reader";
+            t.Start();
+            return t;
+        }
+
+        public static void Track(System.Net.Sockets.Socket socket, Guid runspace)
+        {
+            if (socket == null) return;
+            lock (Gate) { Open[socket] = runspace; }
+        }
+
+        public static void Untrack(System.Net.Sockets.Socket socket)
+        {
+            if (socket == null) return;
+            lock (Gate) { Open.Remove(socket); }
+        }
+
+        public static int CloseAll(Guid runspace)
+        {
+            List<System.Net.Sockets.Socket> mine = new List<System.Net.Sockets.Socket>();
+            lock (Gate)
+            {
+                foreach (KeyValuePair<System.Net.Sockets.Socket, Guid> kv in Open)
+                    if (kv.Value == runspace) mine.Add(kv.Key);
+                foreach (System.Net.Sockets.Socket s in mine) Open.Remove(s);
+            }
+            foreach (System.Net.Sockets.Socket s in mine)
+            {
+                try { s.Close(); } catch (Exception) { }
+            }
+            return mine.Count;
+        }
+    }
+#endif
 
     // --- Certificates (5.4, 5.6) -----------------------------------------------------------
     public static class Pki

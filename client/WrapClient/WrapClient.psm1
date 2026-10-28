@@ -9,8 +9,9 @@
       * dot-sources every Private and Public function and exports the cmdlets.
 
     No global or script state is kept beyond what 17.1 permits: the process-wide TLS protocol
-    value, the compiled types and the default session. Everything that identifies a peer or
-    belongs to a call lives in a per-connection session object (17.2).
+    value, the compiled types (including the readers' sockets, closed when PowerShell exits) and
+    the default session. Everything that identifies a peer or belongs to a call lives in a
+    per-connection session object (17.2).
 #>
 
 Set-StrictMode -Version Latest
@@ -18,7 +19,7 @@ Set-StrictMode -Version Latest
 # --- Compiled types (17.4, 5.6) --------------------------------------------------------------
 # Real .NET types so callers can `catch [WrapClient.WrapPolicyException]` in any runspace. The
 # guard keeps a module re-import from compiling them twice (Add-Type cannot replace a type).
-if (-not ('WrapClient.PeerValidator' -as [type])) {
+if (-not ('WrapClient.ReaderThread' -as [type])) {
     Add-Type -TypeDefinition (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Private\WrapClient.cs') -Raw) -Language CSharp
 }
 
@@ -63,6 +64,18 @@ $script:WrapClientId = "WrapClient/1.0 (PowerShell $($PSVersionTable.PSVersion))
 $script:WrapModulePath = Join-Path $PSScriptRoot 'WrapClient.psd1'
 # The session the cmdlets use when -Session is omitted: the last one Connect-WrapSession opened.
 $script:WrapDefaultSession = $null
+
+# --- PowerShell exit -------------------------------------------------------------------------
+# A script or WRAP Shell that ends without Disconnect-WrapSession would wait for its readers'
+# reads to time out before PowerShell exits (see ReaderThread in Private\WrapClient.cs). On exit,
+# close this runspace's open connections instead (no goodbye: the host sees a dropped
+# connection, 17.5).
+$script:WrapExitSubscription = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -SupportEvent -Action {
+    $null = [WrapClient.ReaderThread]::CloseAll([runspace]::DefaultRunspace.InstanceId)
+}
+$ExecutionContext.SessionState.Module.OnRemove = {
+    Unregister-Event -SubscriptionId $script:WrapExitSubscription.Id -Force -ErrorAction SilentlyContinue
+}
 
 # --- Load functions --------------------------------------------------------------------------
 $private = @(Get-ChildItem -Path (Join-Path $PSScriptRoot 'Private') -Filter '*.ps1' -ErrorAction SilentlyContinue)

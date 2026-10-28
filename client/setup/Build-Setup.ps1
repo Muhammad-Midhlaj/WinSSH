@@ -24,11 +24,14 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot 'bin' }
 
-$moduleDir = (Resolve-Path (Join-Path $PSScriptRoot '..\WrapClient')).Path
+# Literal paths throughout: a checkout under "C:\src\wrap [old]" must not be read as a wildcard.
+$moduleDir = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\WrapClient'))
+if (-not (Test-Path -LiteralPath (Join-Path $moduleDir 'WrapClient.psd1'))) { throw "WrapClient module not found in $moduleDir" }
 $srcDir = Join-Path $PSScriptRoot 'src'
 $scriptsDir = Join-Path $PSScriptRoot 'scripts'
 $obj = Join-Path $PSScriptRoot 'obj'
-$null = New-Item -ItemType Directory -Force -Path $obj, $OutDir
+$null = [IO.Directory]::CreateDirectory($obj)
+$null = [IO.Directory]::CreateDirectory($OutDir)
 
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
@@ -182,7 +185,13 @@ $icoPath = Join-Path $obj 'wrap.ico'
 [IO.File]::WriteAllBytes($icoPath, $ico.ToArray())
 
 # --- Compile ---------------------------------------------------------------------------------
-function Quote([string]$s) { '"' + $s + '"' }
+function Quote([string]$s) {
+    if ($s.Contains('"')) { throw "a path with a double quote cannot be passed to csc: $s" }
+    '"' + $s + '"'
+}
+# /resource:<file>,<name>: csc splits the option at commas outside quotes, so the file and the
+# name are quoted separately (a comma in the checkout path is then part of the file name).
+function ResourceOption([string]$File, [string]$Name) { '/resource:' + (Quote $File) + ',' + (Quote $Name) }
 $rsp = New-Object System.Collections.Generic.List[string]
 $rsp.Add('/nologo')
 $rsp.Add('/target:winexe')
@@ -193,26 +202,27 @@ $rsp.Add('/warn:4')
 $rsp.Add('/warnaserror+')
 $rsp.Add('/utf8output')
 $rsp.Add('/codepage:65001')
+# Private\WrapClient.cs leaves out its PowerShell-only parts (the reader thread) for the wizard.
+$rsp.Add('/define:WRAPCLIENT_SETUP')
 foreach ($ref in 'System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll') {
     $rsp.Add("/reference:$ref")
 }
-$rsp.Add((Quote ('/win32manifest:' + (Join-Path $PSScriptRoot 'app.manifest'))))
-$rsp.Add((Quote ('/win32icon:' + $icoPath)))
+$rsp.Add('/win32manifest:' + (Quote (Join-Path $PSScriptRoot 'app.manifest')))
+$rsp.Add('/win32icon:' + (Quote $icoPath))
 $exe = Join-Path $OutDir 'wrap-client-setup.exe'
-$rsp.Add((Quote ('/out:' + $exe)))
+$rsp.Add('/out:' + (Quote $exe))
 
 # Resources: the module (logical names keep the relative path), the scripts, the icon.
 $moduleFiles = @(Get-ChildItem -LiteralPath $moduleDir -Recurse -File | Sort-Object FullName)
 foreach ($f in $moduleFiles) {
     $rel = $f.FullName.Substring($moduleDir.Length + 1).Replace('\', '/')
-    if ($rel.Contains(',')) { throw "module file name with a comma cannot be embedded: $rel" }
-    $rsp.Add((Quote ('/resource:' + $f.FullName + ',module/' + $rel)))
+    $rsp.Add((ResourceOption $f.FullName ('module/' + $rel)))
 }
 foreach ($f in Get-ChildItem -LiteralPath $scriptsDir -File -Filter '*.ps1') {
-    $rsp.Add((Quote ('/resource:' + $f.FullName + ',scripts/' + $f.Name)))
+    $rsp.Add((ResourceOption $f.FullName ('scripts/' + $f.Name)))
 }
-$rsp.Add((Quote ('/resource:' + $icoPath + ',wrap.ico')))
-$rsp.Add((Quote ('/resource:' + (Join-Path $obj 'wrap-256.png') + ',wrap-256.png')))
+$rsp.Add((ResourceOption $icoPath 'wrap.ico'))
+$rsp.Add((ResourceOption (Join-Path $obj 'wrap-256.png') 'wrap-256.png'))
 
 foreach ($f in Get-ChildItem -LiteralPath $srcDir -File -Filter '*.cs' | Sort-Object Name) { $rsp.Add((Quote $f.FullName)) }
 $rsp.Add((Quote (Join-Path $moduleDir 'Private\WrapClient.cs')))
@@ -224,8 +234,18 @@ $rspPath = Join-Path $obj 'csc.rsp'
 if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force }
 # /noconfig (no default references from csc.rsp) only works on the command line. Warnings about
 # the command line itself are not covered by /warnaserror, so the output is checked as well.
-$output = & $csc /noconfig "@$rspPath" 2>&1 | ForEach-Object { [string]$_ }
-$code = $LASTEXITCODE
+# csc also searches the LIB environment variable for references and warns (CS1668, an error
+# here) about any folder in it that does not exist. Every reference resolves from the framework
+# folder, so LIB is cleared for the compiler only: a stale entry left by some SDK cannot fail
+# the build, and real warnings still do.
+$savedLib = $env:LIB
+$env:LIB = $null
+try {
+    $output = & $csc /noconfig "@$rspPath" 2>&1 | ForEach-Object { [string]$_ }
+    $code = $LASTEXITCODE
+} finally {
+    $env:LIB = $savedLib
+}
 $output | ForEach-Object { Write-Host $_ }
 $problems = @($output | Where-Object { $_ -match '\b(error|warning) [A-Z]+\d+' })
 if ($code -ne 0 -or $problems.Count -gt 0 -or -not (Test-Path -LiteralPath $exe)) {

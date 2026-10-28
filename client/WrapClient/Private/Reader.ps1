@@ -92,23 +92,27 @@ function Start-WrapReader {
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
     $iss.ImportPSModule(@($script:WrapModulePath))
     $rs = [runspacefactory]::CreateRunspace($iss)
+    # The pipeline runs on the background thread ReaderThread starts, so an open session never
+    # keeps the process alive after its script ends.
+    $rs.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::UseCurrentThread
     $rs.Open()
     $ps = [powershell]::Create()
     $ps.Runspace = $rs
     [void]$ps.AddScript($script:WrapReaderBootstrap.ToString()).AddArgument($Session.Conn)
-    $handle = $ps.BeginInvoke()
-    $Session.Reader = @{ Runspace = $rs; PowerShell = $ps; Handle = $handle }
+    $thread = [WrapClient.ReaderThread]::Start($ps)
+    $Session.Reader = @{ Runspace = $rs; PowerShell = $ps; Thread = $thread }
+    [WrapClient.ReaderThread]::Track($Session.Socket, [runspace]::DefaultRunspace.InstanceId)
 }
 
 function Stop-WrapReader {
     <# Stop the reader by closing the socket (its Read throws, it exits), then dispose. #>
     param([Parameter(Mandatory)][hashtable]$Session)
+    [WrapClient.ReaderThread]::Untrack($Session.Socket)
     if (-not $Session.Reader) { return }
     try { if ($Session.Socket) { $Session.Socket.Close() } } catch { }
     try {
         $r = $Session.Reader
-        $null = $r.Handle.AsyncWaitHandle.WaitOne(2000)
-        try { $r.PowerShell.EndInvoke($r.Handle) } catch { }
+        $null = $r.Thread.Join(2000)
         $r.PowerShell.Dispose()
         $r.Runspace.Close()
         $r.Runspace.Dispose()
