@@ -37,13 +37,19 @@ A session starts with `hello`, after which the agent sends requests from a small
 The server is one Cargo workspace (`server/`). It needs Rust (stable), the Visual Studio 2022 Build Tools (C++ workload) and NASM:
 
 ```bash
-cd server && cargo build --release -p wrapd -p wrap-relay -p wrap-client-setup
+cd server && cargo build --release -p wrapd -p wrap-relay
 ```
 
-The binaries are `server/target/release/wrapd.exe`, `wrap-relay.exe` and `wrap-client-setup.exe`, the client installer for agent machines ([client/README.md](client/README.md#install)). The C runtime is linked statically, so a host needs nothing else installed. Without a local toolchain, or on a machine where Smart App Control blocks freshly built executables, build inside the Windows build container:
+The binaries are `server/target/release/wrapd.exe` and `wrap-relay.exe`. The C runtime is linked statically, so a host needs nothing else installed. Without a local toolchain, or on a machine where Smart App Control blocks freshly built executables, build inside the Windows build container:
 
 ```bash
 server/scripts/cargo-wincontainer.sh build --release -p wrapd -p wrap-relay
+```
+
+The agent side ships as `wrap-client-setup.exe`, a setup wizard that installs the `WrapClient` module (just for the user, or for all users), imports the agent certificate, tests and saves the connection, and adds a WRAP Shell shortcut ([client/README.md](client/README.md#install)). It needs no toolchain: Windows' own C# compiler builds it.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File client\setup\Build-Setup.ps1   # or pwsh -File; writes client\setup\bin\wrap-client-setup.exe
 ```
 
 ### 2. Issue certificates
@@ -170,8 +176,8 @@ Spec section 3 has the full threat model; the design rationale lists the open ri
 | `docs/PROTOCOL.md` | The normative WRAP v1 specification |
 | `docs/DESIGN-RATIONALE.md` | Architecture decision records and open risks |
 | `schema/` | JSON Schema of every message and audit record, and the validator for the spec's examples |
-| `server/` | Cargo workspace: `wrap-proto` (framing, envelopes, canonical JSON, audit chain), `wrapd`, `wrap-relay`, `wrap-client-setup` (the client installer); [ARCHITECTURE.md](server/ARCHITECTURE.md), [INTERFACES.md](server/INTERFACES.md) |
-| `client/` | The `WrapClient` module and its end-to-end tests |
+| `server/` | Cargo workspace: `wrap-proto` (framing, envelopes, canonical JSON, audit chain), `wrapd`, `wrap-relay`; [ARCHITECTURE.md](server/ARCHITECTURE.md), [INTERFACES.md](server/INTERFACES.md) |
+| `client/` | The `WrapClient` module and its end-to-end tests; `client/setup`, the setup wizard `wrap-client-setup.exe` (C#, .NET Framework 4.8); `client/dist`, the download page |
 | `test/` | Integration suites: Windows container and Hyper-V VM ([test/README.md](test/README.md)) |
 
 ## Development and tests

@@ -6,7 +6,23 @@ Runs on **Windows PowerShell 5.1** (.NET Framework 4.8) and **PowerShell 7.2+** 
 
 ## Install
 
-`wrap-client-setup.exe` (built with `cargo build --release -p wrap-client-setup` in `server/`, at `server\target\release\`) carries the module and installs it for all users under `%ProgramFiles%\WindowsPowerShell\Modules\WrapClient\<version>`, where both Windows PowerShell 5.1 and PowerShell 7 find it. Double-click it and accept the UAC prompt. It replaces any earlier version, checks that `Import-Module WrapClient` works, and warns if the execution policy (Windows PowerShell's default on Windows clients is Restricted) would block the module. Scripts can run `wrap-client-setup.exe --no-pause`, and `--uninstall` removes the module.
+`wrap-client-setup.exe` is a setup wizard that carries the module; it is the only file an agent machine needs (Windows 10 or 11, whose .NET Framework 4.8 it uses). Build it with `client\setup\Build-Setup.ps1` (Windows PowerShell 5.1 or PowerShell 7; it uses the C# compiler that ships with Windows) and find it in `client\setup\bin\`. The wizard walks through:
+
+1. **Who gets it.** *Just for me*, the default, needs no administrator rights: the module goes to `Documents\WindowsPowerShell\Modules` and `Documents\PowerShell\Modules` (the folders the two editions search, OneDrive redirection included), WRAP Shell and a copy of setup to `%LOCALAPPDATA%\WRAP`. *All users of this computer* asks for administrator permission once and installs to `%ProgramFiles%\WindowsPowerShell\Modules` (found by 5.1 and 7) and `%ProgramFiles%\WRAP Client`. Installing replaces earlier versions in that scope, including copies the old console installer left in Program Files, and then checks that both editions import the module.
+2. **The execution policy.** Windows PowerShell 5.1 on Windows clients defaults to `Restricted`, which refuses script modules. When it would block the module, a check box (ticked by default) sets `RemoteSigned` for your account (all users: for the computer). Setup never touches a policy set by Group Policy, or PowerShell 7's, and leaves the policy alone when the box is cleared. WRAP Shell runs with `-ExecutionPolicy Bypass` and works either way.
+3. **The connection (optional).** Choose the agent `.pfx` and its password, the trust folder (`root.crt`, `hosts-ca.crt`, and `relays-ca.crt` for relay mode) and the host: address, port and `wrap://host/<name>`, or a relay. Setup checks them as you type (a private key, exactly one `wrap://agent/<name>`, the expiry; one PEM certificate per trust file, each issued by the root). **Test connection** runs `Connect-WrapSession` and `Get-WrapPolicy` with Windows PowerShell 5.1 and says in plain words what the host allows or what went wrong (nothing listening, unknown address, wrong host name, untrusted host certificate, refused agent certificate, clock skew), with the raw error under *Show details*. **Next** imports the certificate into `Cert:\CurrentUser\My` (key not exportable; it replaces the WRAP certificate imported before), copies the trust files to `%LOCALAPPDATA%\WRAP\trust` and saves `%LOCALAPPDATA%\WRAP\connection.json`. The password is not stored anywhere.
+4. **WRAP Shell** (Start menu; a desktop shortcut on request) opens PowerShell 7 when you have it, else Windows PowerShell, imports the module and connects with the saved connection. The session is the default for every cmdlet and is also in `$WrapSession`.
+
+Running setup again, *WRAP Client Setup* in the Start menu, or *Modify* in Settings > Apps opens a page with **Update / Repair**, **Set up the connection** (for a renewed agent certificate) and **Uninstall**. Uninstall removes the module copies, shortcuts, the Apps & Features entry, the program folder and, unless you clear its box, the WRAP certificate setup imported, key included. It leaves the execution policy as it is.
+
+For scripts (`--help` prints the details):
+
+```text
+wrap-client-setup.exe --quiet [--all-users] [--set-execution-policy] [--log <file>]
+wrap-client-setup.exe --uninstall [--quiet] [--all-users] [--keep-certificate] [--log <file>]
+```
+
+Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 administrator rights needed (`--quiet --all-users` must run from an elevated prompt). It is a Windows program, so PowerShell does not wait for it: use `Start-Process wrap-client-setup.exe '--quiet' -Wait -PassThru`. The sources are in `client/setup`: `src/` (C#), `scripts/WrapShell.ps1` (the launcher) and `scripts/TestConnection.ps1` (the connection test), `app.manifest` and `Build-Setup.ps1`.
 
 The executable is not code-signed: SmartScreen asks before the first run of a downloaded copy (More info, then Run anyway), and on a machine with Smart App Control on it is blocked. Without the installer, copy `client\WrapClient` anywhere and `Import-Module <path>\WrapClient.psd1` (run `Unblock-File` on the files of a downloaded copy first).
 

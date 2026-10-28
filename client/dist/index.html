@@ -41,8 +41,8 @@
 
   <div class="card">
     <div class="row">
-      <div><div class="name">wrap-client-setup.exe</div><div class="meta">Installer for Windows PowerShell 5.1 and PowerShell 7 &middot; {{EXE_SIZE}}</div></div>
-      <a class="btn" href="wrap-client-setup.exe" download>Download installer</a>
+      <div><div class="name">wrap-client-setup.exe</div><div class="meta">Setup wizard for Windows 10 and 11: installs, connects, uninstalls &middot; {{EXE_SIZE}}</div></div>
+      <a class="btn" href="wrap-client-setup.exe" download>Download setup</a>
     </div>
     <div class="hash">SHA-256 {{EXE_SHA}}</div>
   </div>
@@ -55,15 +55,18 @@
   </div>
 
   <h2>Install</h2>
+  <p>Have your agent certificate (<code>.pfx</code>, with its password) and the trust folder with <code>root.crt</code> and <code>hosts-ca.crt</code> ready. Both come from your WRAP administrator and are not offered here.</p>
   <ol>
-    <li>Run <code>wrap-client-setup.exe</code> and accept the administrator prompt. It is not code-signed, so SmartScreen asks first: choose <b>More info</b>, then <b>Run anyway</b>.</li>
-    <li>It installs the module for all users and checks that it imports. If it reports a blocking execution policy, run <code>Set-ExecutionPolicy RemoteSigned -Scope CurrentUser</code> in Windows PowerShell.</li>
-    <li>Remove it later with <code>wrap-client-setup.exe --uninstall</code>.</li>
+    <li>Run <code>wrap-client-setup.exe</code>. It is not code-signed, so SmartScreen may ask first: choose <b>More info</b>, then <b>Run anyway</b>.</li>
+    <li>Choose <b>Just for me</b> (no administrator rights needed) or <b>All users of this computer</b> (Windows asks for permission). Keep <b>Allow Windows PowerShell to load installed modules</b> ticked: Windows PowerShell 5.1 blocks modules by default.</li>
+    <li>On <b>Connect to your WRAP host</b>, choose the <code>.pfx</code> and enter its password, choose the trust folder, enter the host's address and name, and click <b>Test connection</b>. Setup checks everything as you type and explains any problem in plain words. <b>Next</b> imports the certificate into your certificate store and remembers the connection; the password is not stored.</li>
+    <li>Open <b>WRAP Shell</b> from the Start menu: PowerShell, already connected to your host.</li>
   </ol>
+  <p>Run setup again, or <b>WRAP Client Setup</b> in the Start menu, to import a renewed certificate, repair, update or uninstall. WRAP Client is also listed in <b>Settings &gt; Apps</b>. Scripts can install with <code>wrap-client-setup.exe --quiet</code>; <code>--help</code> lists every option.</p>
   <p class="note">With the zip instead: extract it, run <code>Get-ChildItem .\WrapClient -Recurse | Unblock-File</code>, then <code>Import-Module .\WrapClient\WrapClient.psd1</code>.</p>
 
-  <h2>Connect</h2>
-  <p>You need your agent certificate (<code>.pfx</code>) and a trust folder with <code>root.crt</code> and <code>hosts-ca.crt</code>, both from your WRAP administrator. They are not offered here.</p>
+  <h2>Connect by hand</h2>
+  <p>WRAP Shell does this for you. In any other PowerShell window:</p>
 <pre>Import-Module WrapClient
 $s = Connect-WrapSession -Host &lt;host&gt;:9727 -HostUri wrap://host/&lt;name&gt; `
     -Certificate C:\agent\&lt;you&gt;.pfx -CertificatePassword (Read-Host -AsSecureString) `

@@ -1,12 +1,13 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Stages the WrapClient download page: wrap-client-setup.exe, a zip of the module and
-    index.html with sizes and SHA-256 hashes filled in.
+    Stages the WrapClient download page: wrap-client-setup.exe (the setup wizard), a zip of the
+    module and index.html with sizes and SHA-256 hashes filled in.
 
 .DESCRIPTION
-    Builds wrap-client-setup in release mode (unless -NoBuild) and writes the files to -Out
-    (default C:\wrapdist), replacing what is there. Serve that directory on the tailnet with
+    Builds the setup wizard with client\setup\Build-Setup.ps1 (unless -NoBuild; it needs only
+    the C# compiler that ships with Windows) and writes the files to -Out (default C:\wrapdist),
+    replacing what is there. Serve that directory on the tailnet with
         tailscale serve --bg --https=443 --set-path /wrap C:\wrapdist
     Never put agent certificates or keys in it.
 #>
@@ -19,22 +20,18 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$built = Join-Path $repo 'client\setup\bin\wrap-client-setup.exe'
 
 if (-not $NoBuild) {
-    $cargo = (Get-Command cargo.exe -ErrorAction SilentlyContinue).Source
-    if (-not $cargo) { $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe' }
-    Push-Location (Join-Path $repo 'server')
-    try {
-        & $cargo build --release -p wrap-client-setup
-        if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
-    } finally { Pop-Location }
+    $null = & (Join-Path $repo 'client\setup\Build-Setup.ps1')
 }
+if (-not (Test-Path -LiteralPath $built)) { throw "missing $built (run client\setup\Build-Setup.ps1)" }
 
 $version = (Import-PowerShellDataFile (Join-Path $repo 'client\WrapClient\WrapClient.psd1')).ModuleVersion
 if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Recurse -Force }
 $null = New-Item -ItemType Directory -Path $Out
 $exe = Join-Path $Out 'wrap-client-setup.exe'
-Copy-Item (Join-Path $repo 'server\target\release\wrap-client-setup.exe') $exe
+Copy-Item -LiteralPath $built -Destination $exe
 $zip = Join-Path $Out "WrapClient-$version.zip"
 Compress-Archive -Path (Join-Path $repo 'client\WrapClient') -DestinationPath $zip
 

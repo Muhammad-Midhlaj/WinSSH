@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/wrap-proto", "crates/wrapd", "crates/wrap-relay", "crates/wrap-client-setup"]
+members = ["crates/wrap-proto", "crates/wrapd", "crates/wrap-relay"]
 
 [workspace.package]
 version = "0.1.0"

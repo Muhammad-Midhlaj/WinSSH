@@ -1740,10 +1740,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wrap-client-setup"
-version = "0.1.0"
-
-[[package]]
 name = "wrap-proto"
 version = "0.1.0"
 dependencies = [
