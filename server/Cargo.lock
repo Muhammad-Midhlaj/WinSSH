@@ -1740,6 +1740,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "wrap-client"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "clap",
+ "hex",
+ "rand",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "windows",
+ "wrap-proto",
+ "wrap-relay",
+ "wrapd",
+ "x509-parser 0.17.0",
+]
+
+[[package]]
 name = "wrap-proto"
 version = "0.1.0"
 dependencies = [

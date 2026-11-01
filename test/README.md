@@ -22,6 +22,19 @@ It builds `wrapd` and `wrap-relay` in the build image (`test/windows-build`, cre
 
 `client/tests/run-container-tests.sh` is the quicker inner loop for the client alone: dev-mode hosts in the build image, no image build.
 
+## wrap-client
+
+The Rust client `wrap-client` (PROTOCOL.md 17.9) is tested in two places, neither of which needs administrator rights:
+
+- `cd server; cargo test -p wrap-client` runs its unit tests and in-process integration tests against `--dev` hosts on loopback, a relay-mode host behind an in-process `wrap-relay`, a direct-dial host and a scripted TLS fake host for the failure paths (20.2 tests 66–69). They create and remove `wrapcli-test-*` keys and certificates in the current user's stores.
+- `client/tests/Invoke-WrapClientParity.ps1` (tests 64–65) compares it with the WrapClient module against the dev hosts of `New-WrapTestEnvironment.ps1`: the same `execute` calls from the module on Windows PowerShell 5.1 and PowerShell 7 and from `wrap-client` must leave the same `arg_digest` in the host's ledger, and certificates enrolled by either client must work in the other. Build first with `cargo build -p wrapd -p wrap-relay -p wrap-client --examples`, then run it from PowerShell 7:
+
+```powershell
+pwsh client/tests/Invoke-WrapClientParity.ps1 -Root $env:TEMP\wrap-parity -Bin server\target\debug
+```
+
+It prints one line per check, exits non-zero on any failure, stops the hosts it started and removes every certificate and key it created.
+
 ## Native suite
 
 On a development machine that can run freshly built executables (Smart App Control off), from an **elevated** PowerShell with Rust, the VS Build Tools and PowerShell 7 installed:

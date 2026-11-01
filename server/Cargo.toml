@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/wrap-proto", "crates/wrapd", "crates/wrap-relay"]
+members = ["crates/wrap-proto", "crates/wrapd", "crates/wrap-relay", "crates/wrap-client"]
 
 [workspace.package]
 version = "0.1.0"
@@ -49,6 +49,7 @@ windows = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Vhd",
     "Win32_System_Diagnostics_Debug",

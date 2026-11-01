@@ -142,6 +142,25 @@ Disconnect-WrapSession
 
 [client/README.md](client/README.md) documents every cmdlet, the typed exceptions and the retry rules.
 
+### Without PowerShell: wrap-client
+
+`wrap-client.exe` is a standalone Rust client with the module's wire protocol, host validation and enrollment, for automation that starts one process per action. Every protocol verb is a subcommand; `--json` prints exactly one JSON object per command and the exit code classifies failures (4 policy or authentication, 5 not found or exists, 6 outcome unknown, ...). Certificates are interchangeable with the module: one paired by `Request-WrapEnrollment` works with `--cert-thumbprint`, and one enrolled by `wrap-client enroll` works with `Connect-WrapSession -Certificate`.
+
+```powershell
+cd server; cargo build --release -p wrap-client      # target\release\wrap-client.exe
+
+wrap-client --host build-07:9727 --trust-root C:\agent\trust enroll --name ci-07 --save-connection
+wrap-client --json exec --shell cmd "git -C C:\ci\repo status"
+wrap-client --json put .\build.zip C:\ci\out\build.zip --write-mode overwrite
+# A session across invocations: start a job, feed it, collect it, end the session.
+wrap-client --session s.json --json exec --stdin-stream --program C:\Windows\System32\cmd.exe --arg /c --arg more
+wrap-client --session s.json --json stdin <job_id> --text "hello" --newline --close
+wrap-client --session s.json --json output <job_id> --follow
+wrap-client --session s.json --json goodbye
+```
+
+[server/crates/wrap-client/README.md](server/crates/wrap-client/README.md) lists every command, the JSON shapes and the exit codes.
+
 ## Topologies
 
 | Mode | Host config (`[host] mode`) | Agent | Inbound port on the host |
@@ -193,7 +212,7 @@ Spec section 3 has the full threat model; the design rationale lists the open ri
 | `docs/PROTOCOL.md` | The normative WRAP v1 specification |
 | `docs/DESIGN-RATIONALE.md` | Architecture decision records and open risks |
 | `schema/` | JSON Schema of every message and audit record, and the validator for the spec's examples |
-| `server/` | Cargo workspace: `wrap-proto` (framing, envelopes, canonical JSON, audit chain), `wrapd`, `wrap-relay`; [ARCHITECTURE.md](server/ARCHITECTURE.md), [INTERFACES.md](server/INTERFACES.md) |
+| `server/` | Cargo workspace: `wrap-proto` (framing, envelopes, canonical JSON, audit chain), `wrapd`, `wrap-relay`, `wrap-client` (the Rust agent client); [ARCHITECTURE.md](server/ARCHITECTURE.md), [INTERFACES.md](server/INTERFACES.md) |
 | `client/` | The `WrapClient` module and its end-to-end tests; `client/setup`, the setup wizard `wrap-client-setup.exe` (C#, .NET Framework 4.8); `client/dist`, the download page |
 | `test/` | Integration suites: Windows container and Hyper-V VM ([test/README.md](test/README.md)) |
 
@@ -204,6 +223,7 @@ Spec section 3 has the full threat model; the design rationale lists the open ri
 | Server unit and integration tests | `server/scripts/cargo-wincontainer.sh test --workspace` | In a Hyper-V isolated Windows container: framing, ledger, audit, policy and relay tests, in-process dev-mode hosts, a relay-mode host, and a real `wrapd install` of the service |
 | Lints | `server/scripts/cargo-wincontainer.sh clippy --workspace --all-targets -- -D warnings` and `... fmt --all --check` | |
 | Client suite (quick) | `client/tests/run-container-tests.sh` | WrapClient against dev-mode listen, relay and direct-dial hosts, on PowerShell 5.1 and 7 |
+| wrap-client parity | `pwsh client/tests/Invoke-WrapClientParity.ps1 -Root <dir> -Bin server\target\debug` | `wrap-client` and WrapClient against dev hosts: identical request bodies (ledger `arg_digest`), certificates usable both ways |
 | Container suite | `pwsh test/run-container.ps1` | WrapClient against the installed service, plus host tests (virtual profile, `user:<name>`, Event Log), on both runtimes |
 | Native suite | `.\test\run-native.ps1` (elevated; Smart App Control off) | Both suites on this machine against the real service, plus UAC and the administrator token (tests 25, 25b) and the firewall rule; asks before it changes the machine and cleans up after |
 | VM suite | `.\test\vm.ps1 -Provision -IsoPath <iso>`, then `.\test\vm.ps1 -Suite all` (elevated) | The same on a disposable VM, plus Event Log forwarding and the firewall rule enforced from another machine |
@@ -218,9 +238,10 @@ WRAP v1 is implemented end to end.
 - The Rust workspace (296 tests, clippy and format clean), in the Windows container and natively.
 - The client suite on Windows PowerShell 5.1 and PowerShell 7 (31 tests each against the installed service, in listen, relay and direct-dial modes).
 - The container host suite (9 tests per runtime).
+- `wrap-client`, natively on Windows 11 Pro 26300: the workspace's 392 tests (67 of them wrap-client's: every verb through the binary, the session file across processes, enrollment into files and CNG, relay and wait mode, a connection cut during an `execute`, and the failure paths against a scripted host); `client/tests/Invoke-WrapClientParity.ps1` (23 checks: identical ledger `arg_digest` and output for the same calls from the module on 5.1 and 7 and from `wrap-client`, certificates of either client used by the other, ECDSA and RSA); the WrapClient suite unchanged (37 per runtime). Its Linux build is not verified.
 - The native suite on Windows 11 Pro 26300 with UAC on, Windows PowerShell 5.1 and PowerShell 7.6: the client suite (31 per runtime) and the host suite (18 per runtime). It covers user:<name> logons, UAC and the administrator token (tests 25, 25b), the virtual profile's restricted children (test 47), the Event Log mirror of every seal (19) and the firewall rule (16.9). Everything passed.
 
 **Not yet verified:**
 - **`-Shell pwsh` natively.** That machine had only the Store/winget PowerShell 7, which no job account can execute: Program Files\WindowsApps grants execute only to tokens carrying the package's app id. Hosts that offer pwsh to agents need the MSI or zip install; the container suite covers the leg with one.
 - **The VM suite** (Event Log forwarding, firewall enforcement from another machine) has not run; it needs a Hyper-V host and a Windows Server ISO.
-- The suites cover a large part of the conformance matrix in spec section 20.2, but not all 62 tests as named cases. Notably missing: the wrong-issuer certificates of tests 14b/25b, the VHDX hard-quota variant, and the CRL, takeover-cap and admission-limit scenarios as end-to-end tests.
+- The suites cover a large part of the conformance matrix in spec section 20.2, but not all 69 tests as named cases. Notably missing: the wrong-issuer certificates of tests 14b/25b, the VHDX hard-quota variant, and the CRL, takeover-cap and admission-limit scenarios as end-to-end tests.

@@ -1,0 +1,43 @@
+[package]
+name = "wrap-client"
+description = "WRAP v1 agent-side client: library and command-line tool speaking the protocol of the WrapClient module (PROTOCOL.md section 17)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "wrap_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wrap-client"
+path = "src/main.rs"
+
+[dependencies]
+wrap-proto.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-pemfile.workspace = true
+rustls-webpki.workspace = true
+x509-parser.workspace = true
+rcgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+rand.workspace = true
+clap.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+wrapd = { path = "../wrapd" }
+wrap-relay = { path = "../wrap-relay" }
+
+[lints]
+workspace = true
