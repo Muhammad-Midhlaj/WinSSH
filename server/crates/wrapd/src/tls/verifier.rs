@@ -111,6 +111,7 @@ pub(crate) enum CrlGate {
 pub struct WrapClientVerifier {
     inner: Arc<dyn ClientCertVerifier>,
     crl: CrlGate,
+    client_auth_mandatory: bool,
     notbefore_tolerance_ms: u64,
     time_defer_ms: u64,
     crl_max_staleness_ms: u64,
@@ -122,18 +123,23 @@ impl fmt::Debug for WrapClientVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WrapClientVerifier")
             .field("crl", &self.crl)
+            .field("client_auth_mandatory", &self.client_auth_mandatory)
             .field("notbefore_tolerance_ms", &self.notbefore_tolerance_ms)
             .field("agent_max_lifetime_ms", &self.agent_max_lifetime_ms)
             .finish_non_exhaustive()
     }
 }
 
-/// The settings of a [`WrapClientVerifier`] (from `[tls]`, 16.14).
+/// The settings of a [`WrapClientVerifier`] (from `[tls]` and `[enroll]`, 16.14).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct VerifierSettings {
     pub notbefore_tolerance_ms: u64,
     pub crl_max_staleness_ms: u64,
     pub agent_max_lifetime_days: u32,
+    /// `false` only with `enroll.enabled = true` (5.10): the handshake then REQUESTS a client
+    /// certificate but completes without one; a presented certificate is verified exactly as
+    /// otherwise, and a connection without one is admitted to enrollment only.
+    pub client_auth_mandatory: bool,
 }
 
 fn unix_ms(t: UnixTime) -> i64 {
@@ -174,6 +180,7 @@ impl WrapClientVerifier {
         WrapClientVerifier {
             inner,
             crl,
+            client_auth_mandatory: settings.client_auth_mandatory,
             notbefore_tolerance_ms: settings.notbefore_tolerance_ms,
             time_defer_ms: CERT_TIME_DEFER_MS,
             crl_max_staleness_ms: settings.crl_max_staleness_ms,
@@ -256,7 +263,7 @@ impl ClientCertVerifier for WrapClientVerifier {
     }
 
     fn client_auth_mandatory(&self) -> bool {
-        true
+        self.client_auth_mandatory
     }
 
     fn root_hint_subjects(&self) -> &[DistinguishedName] {

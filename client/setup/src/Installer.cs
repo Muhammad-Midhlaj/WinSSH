@@ -407,8 +407,15 @@ namespace WrapSetup
         public static ProcessResult RunScript(string exe, string script, string stdin, int timeoutMs, Func<bool> cancelled,
             Action requestStop, int graceMs)
         {
+            return RunScript(exe, script, stdin, timeoutMs, cancelled, requestStop, graceMs, null);
+        }
+
+        // The same, reporting each line of the script's output as it arrives.
+        public static ProcessResult RunScript(string exe, string script, string stdin, int timeoutMs, Func<bool> cancelled,
+            Action requestStop, int graceMs, Action<string> onLine)
+        {
             return ProcessRunner.Run(exe, EncodedCommandArgs(script, ModulePolicyFor(exe)), stdin, timeoutMs,
-                CleanEnvironment(), cancelled, requestStop, graceMs);
+                CleanEnvironment(), cancelled, requestStop, graceMs, onLine);
         }
 
         // The script's single result line is the base64 of UTF-8 JSON, so a module folder with

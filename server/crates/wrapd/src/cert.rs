@@ -586,6 +586,193 @@ pub fn pfx_instructions(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Enrollment (5.10): signing an agent's PKCS#10 request
+// ---------------------------------------------------------------------------------------------
+
+/// What the issuer takes from a PKCS#10 request (5.10): **only** the public key. The subject,
+/// the requested extensions and everything else in the request are ignored; the issuer sets
+/// subject, SAN, EKU, key usage, serial and lifetime itself per the 5.2 agent profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsrFacts {
+    /// SHA-256 of the SubjectPublicKeyInfo DER, lowercase hex (the `key_fp` of 5.10).
+    pub key_fp: String,
+    /// `P-256` or `RSA-<bits>`.
+    pub key_kind: String,
+}
+
+/// Parses a PEM PKCS#10 request, verifies its self-signature (proof of possession of the key)
+/// and checks that the public key is ECDSA P-256 or RSA of at least 2048 bits (5.2, 5.10) and
+/// that the request is signed with the algorithm of that key (`ecdsa-with-SHA256`, or
+/// `sha256/384/512WithRSAEncryption`). An unsupported key or signature algorithm, a bad
+/// signature or anything that is not a single `CERTIFICATE REQUEST`
+/// block is [`CertError::Invalid`] (the host answers it `bad_request`).
+pub fn inspect_csr(csr_pem: &str) -> Result<CsrFacts, CertError> {
+    use x509_parser::certification_request::X509CertificationRequest;
+    use x509_parser::oid_registry::{self as oids, OID_EC_P256};
+    use x509_parser::prelude::FromDer;
+    use x509_parser::public_key::PublicKey;
+
+    let bad = |reason: String| CertError::Invalid(format!("CSR: {reason}"));
+    let mut reader = io::BufReader::new(csr_pem.as_bytes());
+    let der = rustls_pemfile::csr(&mut reader)
+        .map_err(|e| bad(format!("not PEM: {e}")))?
+        .ok_or_else(|| bad("no CERTIFICATE REQUEST block".to_owned()))?;
+    if rustls_pemfile::csr(&mut reader)
+        .map_err(|e| bad(format!("not PEM: {e}")))?
+        .is_some()
+    {
+        return Err(bad("more than one CERTIFICATE REQUEST block".to_owned()));
+    }
+    let (rest, csr) = X509CertificationRequest::from_der(der.as_ref())
+        .map_err(|e| bad(format!("not a PKCS#10 request: {e}")))?;
+    if !rest.is_empty() {
+        return Err(bad("trailing bytes after the request".to_owned()));
+    }
+    let spki = &csr.certification_request_info.subject_pki;
+    let key_kind = match spki.parsed() {
+        Ok(PublicKey::EC(point)) => {
+            let curve = spki
+                .algorithm
+                .parameters
+                .as_ref()
+                .and_then(|p| p.as_oid().ok());
+            if curve.as_ref() != Some(&OID_EC_P256) || point.key_size() != 256 {
+                return Err(bad(
+                    "the public key is an EC key but not P-256 (5.2)".to_owned()
+                ));
+            }
+            "P-256".to_owned()
+        }
+        Ok(PublicKey::RSA(rsa)) => {
+            let bits = rsa.key_size();
+            if bits < 2048 {
+                return Err(bad(format!(
+                    "RSA public key of {bits} bits; at least 2048 are required (5.2)"
+                )));
+            }
+            format!("RSA-{bits}")
+        }
+        Ok(_) => return Err(bad("unsupported public key type (5.2)".to_owned())),
+        Err(e) => return Err(bad(format!("unreadable public key: {e}"))),
+    };
+    // The signature algorithm must be the one that belongs to the key (5.10): rcgen derives the
+    // leaf's SubjectPublicKeyInfo algorithm from the request's *signature* algorithm, so a P-256
+    // key signed with ecdsa-with-SHA384 would come back as a "secp384r1" key no verifier accepts.
+    let sig_alg = &csr.signature_algorithm.algorithm;
+    let key_alg = &spki.algorithm.algorithm;
+    let sig_ok = if *key_alg == oids::OID_KEY_TYPE_EC_PUBLIC_KEY {
+        *sig_alg == oids::OID_SIG_ECDSA_WITH_SHA256
+    } else if *key_alg == oids::OID_PKCS1_RSAENCRYPTION {
+        [
+            oids::OID_PKCS1_SHA256WITHRSA,
+            oids::OID_PKCS1_SHA384WITHRSA,
+            oids::OID_PKCS1_SHA512WITHRSA,
+        ]
+        .contains(sig_alg)
+    } else {
+        false
+    };
+    if !sig_ok {
+        return Err(bad(format!(
+            "signature algorithm {sig_alg} does not fit the key: sign a P-256 request with ecdsa-with-SHA256, an RSA one with sha256WithRSAEncryption (5.10)"
+        )));
+    }
+    // Proof of possession: rcgen verifies the self-signature while parsing (its x509-parser has
+    // the `verify` feature); it also refuses requested extensions it does not model.
+    rcgen::CertificateSigningRequestParams::from_der(&der)
+        .map_err(|e| bad(format!("signature or structure refused: {e}")))?;
+    Ok(CsrFacts {
+        key_fp: wrap_proto::canonical::sha256_hex(spki.raw),
+        key_kind,
+    })
+}
+
+/// A certificate issued for an agent's own key (5.10): no key file, only the leaf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedLeaf {
+    /// PEM of the leaf alone (agents present only the leaf, 5.9).
+    pub cert_pem: String,
+    /// DER of the leaf.
+    pub cert_der: Vec<u8>,
+    /// Fingerprint of the leaf (5.4).
+    pub fp: String,
+    /// Serial number, lowercase hex, as `crl --revoke` expects it.
+    pub serial_hex: String,
+    /// `wrap://agent/<name>`.
+    pub uri: WrapUri,
+    /// `notBefore`, Unix seconds.
+    pub not_before: i64,
+    /// `notAfter`, Unix seconds.
+    pub not_after: i64,
+}
+
+/// `wrapd pair approve` (5.10): signs the public key of a PKCS#10 request with the Agents-CA of
+/// `ca_dir` as an agent leaf of the 5.2 profile. Only the key is taken from the request
+/// ([`inspect_csr`] has verified it): subject `CN=<name>, OU=Agents, O=<org>`, exactly one SAN
+/// `wrap://agent/<name>`, EKU clientAuth, key usage digitalSignature, a fresh serial and
+/// `hours` of lifetime (1 h ..= 30 d, table 18) are the issuer's. `name` is re-validated against
+/// the 5.3 grammar.
+pub fn sign_agent_csr(
+    ca_dir: &Path,
+    csr_pem: &str,
+    name: &str,
+    org: &str,
+    hours: u32,
+) -> Result<SignedLeaf, CertError> {
+    check_lifetime(CaClass::Agents, hours)?;
+    let facts = inspect_csr(csr_pem)?;
+    let csr = rcgen::CertificateSigningRequestParams::from_pem(csr_pem)
+        .map_err(|e| CertError::Invalid(format!("CSR: {e}")))?;
+    let uri = WrapUri::new(Class::Agent, name)
+        .map_err(|e| CertError::Invalid(format!("name {name:?}: {e}")))?;
+    let ca = load_ca(ca_dir, CaClass::Agents.file_stem())?;
+    let mut params = CertificateParams::default();
+    let (not_before, not_after) = validity(Duration::hours(i64::from(hours)));
+    params.not_before = not_before;
+    params.not_after = not_after;
+    params.serial_number = Some(random_serial());
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, name);
+    dn.push(DnType::OrganizationalUnitName, CaClass::Agents.leaf_ou());
+    dn.push(DnType::OrganizationName, org);
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::NoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let san = Ia5String::try_from(uri.to_string())
+        .map_err(|e| CertError::Invalid(format!("SAN URI: {e}")))?;
+    params.subject_alt_names = vec![SanType::URI(san)];
+    params.use_authority_key_identifier_extension = true;
+    // `csr.params` (the requester's subject and extensions) is deliberately not used.
+    let cert = params.signed_by(&csr.public_key, &ca.cert, &ca.key)?;
+    // Backstop: the leaf must carry exactly the SubjectPublicKeyInfo of the request (the key_fp
+    // the operator saw), byte for byte.
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert.der())
+        .map_err(|e| CertError::Invalid(format!("issued leaf unreadable: {e}")))?;
+    if wrap_proto::canonical::sha256_hex(parsed.public_key().raw) != facts.key_fp {
+        return Err(CertError::Invalid(
+            "CSR: the issued certificate would not carry the request's public key unchanged; refused"
+                .to_owned(),
+        ));
+    }
+    let serial_hex = cert
+        .params()
+        .serial_number
+        .as_ref()
+        .map(serial_to_hex)
+        .unwrap_or_default();
+    Ok(SignedLeaf {
+        cert_pem: cert.pem(),
+        cert_der: cert.der().to_vec(),
+        fp: wrap_proto::fp_of_der(cert.der()),
+        serial_hex,
+        uri,
+        not_before: not_before.unix_timestamp(),
+        not_after: not_after.unix_timestamp(),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
 // CRL (5.7, 5.10)
 // ---------------------------------------------------------------------------------------------
 
@@ -1742,6 +1929,109 @@ mod tests {
         .unwrap();
         let entries = read_crl_entries(&ca_dir.join("hosts.crl")).unwrap();
         assert_eq!(hex::encode(&entries[0].serial), serial);
+    }
+
+    /// A PKCS#10 request as an enrolling agent would send it (5.10), with a subject and
+    /// extensions the issuer must ignore.
+    fn csr_with(key: &KeyPair, cn: &str, san: &str) -> String {
+        let mut p = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        dn.push(DnType::OrganizationalUnitName, "Hosts");
+        p.distinguished_name = dn;
+        p.subject_alt_names = vec![SanType::URI(Ia5String::try_from(san.to_owned()).unwrap())];
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        p.serialize_request(key).unwrap().pem().unwrap()
+    }
+
+    #[test]
+    fn signing_a_csr_takes_only_its_public_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = generate_test_pki(dir.path()).unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        // The requester asks for another name, another class SAN and serverAuth.
+        let csr = csr_with(&key, "evil", "wrap://host/build-07");
+        let facts = inspect_csr(&csr).unwrap();
+        assert_eq!(facts.key_kind, "P-256");
+        assert_eq!(facts.key_fp.len(), 64);
+        let leaf = sign_agent_csr(dir.path(), &csr, "ws-01", DEFAULT_ORG, 24 * 7).unwrap();
+        let cert = parse(&leaf.cert_der);
+        assert_eq!(cert.subject().to_string(), "CN=ws-01, OU=Agents, O=WRAP");
+        assert_eq!(wrap_sans(&cert), vec!["wrap://agent/ws-01".to_owned()]);
+        let eku = cert.extended_key_usage().unwrap().unwrap();
+        assert!(eku.value.client_auth && !eku.value.server_auth);
+        assert!(cert.key_usage().unwrap().unwrap().value.digital_signature());
+        assert!(cert
+            .basic_constraints()
+            .unwrap()
+            .is_none_or(|b| !b.value.ca));
+        assert_eq!(lifetime_secs(&cert), 7 * 86_400);
+        assert_eq!(cert.issuer(), parse(&pki.agents_ca.cert_der).subject());
+        // The public key is the requester's: the SPKI of the leaf hashes to the CSR key_fp.
+        assert_eq!(cert.public_key().raw, key.public_key_der().as_slice());
+        assert_eq!(
+            wrap_proto::canonical::sha256_hex(cert.public_key().raw),
+            facts.key_fp
+        );
+        assert_eq!(leaf.uri.to_string(), "wrap://agent/ws-01");
+        assert_eq!(leaf.fp, wrap_proto::fp_of_der(&leaf.cert_der));
+        assert_eq!(leaf.not_after - leaf.not_before, 7 * 86_400);
+        // Chain: the leaf verifies against Agents-CA for client authentication.
+        verify_chain(
+            &leaf.cert_der,
+            &pki.agents_ca.cert_der,
+            webpki::KeyUsage::client_auth(),
+        )
+        .unwrap();
+        // Bounds and names are the issuer's rules, not the requester's.
+        assert!(matches!(
+            sign_agent_csr(dir.path(), &csr, "ws-01", DEFAULT_ORG, 24 * 31),
+            Err(CertError::Invalid(_))
+        ));
+        assert!(matches!(
+            sign_agent_csr(dir.path(), &csr, "bad name", DEFAULT_ORG, 24),
+            Err(CertError::Invalid(_))
+        ));
+        assert!(matches!(
+            sign_agent_csr(dir.path(), &csr, "ws-01", DEFAULT_ORG, 0),
+            Err(CertError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn inspect_csr_rejects_bad_keys_signatures_and_encodings() {
+        // P-384 is not the agent profile.
+        let p384 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let e = inspect_csr(&csr_with(&p384, "a", "wrap://agent/a")).unwrap_err();
+        assert!(e.to_string().contains("not P-256"), "{e}");
+        // A tampered request: flip a byte of the body (the PEM re-encodes).
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let good = csr_with(&key, "a", "wrap://agent/a");
+        let mut der = rustls_pemfile::csr(&mut good.as_bytes())
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        // The last byte belongs to the signature; corrupt it.
+        if let Some(last) = der.last_mut() {
+            *last ^= 0x01;
+        }
+        let tampered = format!(
+            "-----BEGIN CERTIFICATE REQUEST-----
+{}
+-----END CERTIFICATE REQUEST-----
+",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &der)
+        );
+        let e = inspect_csr(&tampered).unwrap_err();
+        assert!(e.to_string().contains("signature or structure"), "{e}");
+        // Not a CSR at all, two blocks, and a certificate instead of a request.
+        assert!(inspect_csr("hello").is_err());
+        assert!(inspect_csr(&format!("{good}{good}")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let pki = generate_test_pki(dir.path()).unwrap();
+        assert!(inspect_csr(&pki.agent.cert_pem).is_err());
+        // The good one passes.
+        assert_eq!(inspect_csr(&good).unwrap().key_kind, "P-256");
     }
 
     /// Regenerates the long-lived fixture PKI the `wrap-relay` integration tests load from

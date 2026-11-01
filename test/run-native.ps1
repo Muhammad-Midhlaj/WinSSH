@@ -22,7 +22,7 @@
       - registers the WRAP/Operational Event Log channel and the WRAP Audit Retention task,
       - creates the inbound firewall rule "WRAP wrapd" (TCP 19727, local subnet) and removes it,
       - sets LongPathsEnabled = 1 and makes w32time automatic (the installer does; both stay),
-      - uses C:\wrapnative, C:\wraptest and C:\wraphost and TCP ports 19727-19729.
+      - uses C:\wrapnative, C:\wraptest and C:\wraphost and TCP ports 19727-19730.
     It refuses to run when a wrapd service is already installed outside those directories.
 
     The Windows Event Forwarding test needs a collector and WinRM, which it does not set up on a
@@ -58,7 +58,7 @@ $existing = Get-CimInstance Win32_Service -Filter "Name = 'wrapd'" -ErrorAction 
 if ($existing -and $existing.PathName -notmatch [regex]::Escape($bin) -and $existing.PathName -notmatch [regex]::Escape((Join-Path $PSScriptRoot '.state\native\bin'))) {
     throw "a wrapd service is already installed ($($existing.PathName)); this script will not touch it"
 }
-foreach ($port in 19727, 19728, 19729) {
+foreach ($port in 19727, 19728, 19729, 19730) {
     if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) { throw "TCP port $port is in use" }
 }
 if (-not $Force) {

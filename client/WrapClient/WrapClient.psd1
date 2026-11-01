@@ -15,6 +15,7 @@
         'Get-RemoteProcess'
         'Get-WrapPolicy'
         'Invoke-RemoteExecute'
+        'Request-WrapEnrollment'
         'Send-RemoteFile'
         'Send-RemoteInput'
         'Start-WrapListener'

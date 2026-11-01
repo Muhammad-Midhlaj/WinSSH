@@ -35,6 +35,8 @@ namespace WrapSetup
 
         public string RenderPages;
         public string DiagTestConnection;
+        public string DiagPair;
+        public string Name;
         public string Pfx;
         public bool DiagPolicy;
         public bool DiagState;
@@ -67,6 +69,8 @@ namespace WrapSetup
                     case "--render-pages": c.RenderPages = Value(args, ref i, a); break;
                     case "--diag-test-connection": c.DiagTestConnection = Value(args, ref i, a); break;
                     case "--pfx": c.Pfx = Value(args, ref i, a); break;
+                    case "--diag-pair": c.DiagPair = Value(args, ref i, a); break;
+                    case "--name": c.Name = Value(args, ref i, a); break;
                     case "--diag-policy": c.DiagPolicy = true; break;
                     case "--diag-state": c.DiagState = true; break;
                     case "--diag-gui-install": c.DiagGuiInstall = Value(args, ref i, a); break;
@@ -86,7 +90,8 @@ namespace WrapSetup
                 throw new ArgumentException("--diag-cancel-after and --diag-grace-ms are for --diag-test-connection");
             if (c.ElevatedChild && !c.Quiet) throw new ArgumentException("--elevated-child needs --quiet");
             if (c.SetExecutionPolicy && c.Uninstall) throw new ArgumentException("--set-execution-policy is for installing");
-            if (c.KeepCertificate && !c.Uninstall) throw new ArgumentException("--keep-certificate is for --uninstall");
+            if (c.KeepCertificate && !c.Uninstall && c.DiagPair == null) throw new ArgumentException("--keep-certificate is for --uninstall");
+            if (c.Name != null && c.DiagPair == null) throw new ArgumentException("--name is for --diag-pair");
             return c;
         }
 
@@ -132,6 +137,7 @@ namespace WrapSetup
             TestHooks.SimulatedGroupPolicy = cl.DiagSimulateGroupPolicy;
             if (cl.RenderPages != null) return Diagnostics.RenderPages(cl.RenderPages);
             if (cl.DiagTestConnection != null) return Diagnostics.TestConnection(cl.DiagTestConnection, cl.Pfx, cl.DiagCancelAfter, cl.DiagGraceMs);
+            if (cl.DiagPair != null) return Diagnostics.Pair(cl.DiagPair, cl.Name, cl.KeepCertificate);
             if (cl.DiagPolicy) return Diagnostics.Policy();
             if (cl.DiagState) return Diagnostics.State();
             if (cl.DiagGuiInstall != null) return Diagnostics.GuiInstall(cl.DiagGuiInstall, cl.Pfx);

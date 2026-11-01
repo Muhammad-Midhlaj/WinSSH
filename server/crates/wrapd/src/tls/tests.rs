@@ -339,6 +339,7 @@ fn verifier_for(
             notbefore_tolerance_ms: 300_000,
             crl_max_staleness_ms: 86_400_000,
             agent_max_lifetime_days: 30,
+            client_auth_mandatory: true,
         },
         Arc::clone(&deferred),
     );
@@ -942,4 +943,89 @@ fn rfc4514_and_server_name_helpers() {
         relay_server_name("bad host:1"),
         ServerName::try_from("wrap-relay.invalid").unwrap()
     );
+}
+
+/// A client that presents no certificate (an enrollment connection, 5.10).
+fn anonymous_client() -> tokio_rustls::TlsConnector {
+    let p = provider();
+    let cfg = ClientConfig::builder_with_provider(Arc::clone(&p))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny(p)))
+        .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+}
+
+/// Server-side outcome of a handshake from `connector`: `Ok(presented a certificate)` or the
+/// `auth_fail` reason.
+async fn handshake_with(
+    state: &TlsState,
+    connector: tokio_rustls::TlsConnector,
+) -> Result<bool, String> {
+    let (c, s) = tokio::io::duplex(64 * 1024);
+    let acceptor = state.acceptor();
+    let server = tokio::spawn(async move { acceptor.accept(s).await });
+    let client = connector
+        .connect(ServerName::try_from("h1").unwrap(), c)
+        .await;
+    match server.await.unwrap() {
+        Ok(stream) => {
+            assert!(client.is_ok());
+            Ok(stream.get_ref().1.peer_certificates().is_some())
+        }
+        Err(e) => Err(e
+            .get_ref()
+            .and_then(|i| i.downcast_ref::<rustls::Error>())
+            .map_or("io", auth_fail_reason)
+            .to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn certificate_less_handshake_is_accepted_only_with_enrollment_enabled() {
+    let pki = Pki::new();
+    // Default: a client certificate is required (5.5); no certificate fails the handshake.
+    let strict = TlsState::new(&pki.cfg(false), sink().1).unwrap();
+    assert!(!strict.enrollment_enabled());
+    assert!(handshake_with(&strict, anonymous_client()).await.is_err());
+    // With [enroll] enabled the handshake completes without a certificate (5.10) ...
+    let enroll = TlsState::with_enrollment(&pki.cfg(false), true, sink().1).unwrap();
+    assert!(enroll.enrollment_enabled());
+    assert_eq!(
+        handshake_with(&enroll, anonymous_client()).await,
+        Ok(false),
+        "no certificate presented"
+    );
+    // ... a valid agent certificate is still accepted and identified ...
+    let good = agent(&pki.agents_ca, "ci-07", 1);
+    assert_eq!(handshake_with(&enroll, agent_client(&good)).await, Ok(true));
+    let id = handshake(&enroll, &good).await.unwrap().unwrap();
+    assert_eq!(id.principal.uri.to_string(), "wrap://agent/ci-07");
+    // ... and a presented certificate that does not verify is refused exactly as before: the
+    // relaxation covers only the absence of a certificate.
+    let other_ca = intermediate(&pki.root, "Not The Agents CA");
+    let wrong = agent(&other_ca, "ci-07", 2);
+    assert_eq!(
+        handshake_with(&enroll, agent_client(&wrong)).await,
+        Err("chain".to_owned())
+    );
+    let n = now_s();
+    let long = leaf_with(
+        &pki.agents_ca,
+        "long",
+        "Agents",
+        &["wrap://agent/long"],
+        vec![ExtendedKeyUsagePurpose::ClientAuth],
+        n - HOUR,
+        n + 40 * DAY,
+        3,
+    );
+    assert_eq!(
+        handshake_with(&enroll, agent_client(&long)).await,
+        Err("lifetime".to_owned())
+    );
+    // The flag survives a server rebuild (CRL / host reload path).
+    enroll.reload_host().unwrap();
+    assert_eq!(handshake_with(&enroll, anonymous_client()).await, Ok(false));
 }

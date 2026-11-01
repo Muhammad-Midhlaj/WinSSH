@@ -11,9 +11,11 @@
         ci-07, and a second agent intruder-01 the direct-dial endpoint does not accept),
       * starts the listen-mode host on 19727: with -ListenHost Service the real service, installed
         with `wrapd install --profile <InstallProfile>` (16.13) and running jobs as WrapRunner by default;
-        with -ListenHost Dev a `wrapd run --dev` process (restricted run-as),
-      * starts a `wrap-relay` on 19728 with a relay-mode `wrapd run --dev` host behind it, and a
-        direct-dial `wrapd run --dev` host dialling the agent on 19729,
+        with -ListenHost Dev a `wrapd run --dev` process (restricted run-as); either way with
+        [enroll] enabled, so the client suite can pair a new agent with it (5.10),
+      * starts a `wrap-relay` on 19728 with a relay-mode `wrapd run --dev` host behind it, a
+        direct-dial `wrapd run --dev` host dialling the agent on 19729, and a second listen-mode
+        `wrapd run --dev` host on 19730 WITHOUT [enroll] (pairing against it must say so),
       * writes env.json describing all of it for Invoke-WrapClientTests.ps1.
 
     Nothing here is secret or long-lived; it is regenerated on every run.
@@ -27,7 +29,8 @@ param(
     [string]$Manifest,
     [int]$ListenPort = 19727,
     [int]$RelayPort = 19728,
-    [int]$DialPort = 19729
+    [int]$DialPort = 19729,
+    [int]$NoEnrollPort = 19730
 )
 
 Set-StrictMode -Version Latest
@@ -68,7 +71,7 @@ function Get-Policy([string[]]$RunAs, [string]$Default) {
 env_allow = ["WRAP_*"]
 
 [[rule]]
-principal = "wrap://agent/*"
+principal = "wrap://agent/ci-07"
 allowed_verbs = ["hello","execute","stream_output","write_stdin","read_file","write_file","list_processes","kill_process","heartbeat","goodbye"]
 exec_allowlist = ['C:\Windows\System32\cmd.exe', 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'$pwshAllow]
 read_roots = ['$files']
@@ -86,14 +89,18 @@ host_key = '$($pki.HostKey)'
 agents_ca = '$ca\agents-ca.crt'
 "@
 
-function Start-TestHost([string]$Name, [string]$ModeToml, [string]$ExtraTls = '') {
-    $data = Join-Path $Root "host-$Name"
+# The listen host accepts client-initiated enrollment (5.10): the client suite pairs a new agent
+# with it and approves the token with `wrapd pair approve`.
+$enrollToml = "[enroll]`nenabled = true"
+
+function Start-TestHost([string]$Name, [string]$ModeToml, [string]$ExtraTls = '', [string]$Dir = $Name) {
+    $data = Join-Path $Root "host-$Dir"
     $null = New-Item -ItemType Directory -Path $data
     Set-Content -LiteralPath (Join-Path $data 'policy.toml') -Value $devPolicy -Encoding utf8NoBOM
     $config = Join-Path $data 'wrapd.toml'
     Set-Content -LiteralPath $config -Encoding utf8NoBOM -Value "[host]`nmode = `"$Name`"`ndata_dir = '$data'`n`n$ModeToml`n`n$tls`n$ExtraTls"
     $p = Start-Process -FilePath $wrapd -ArgumentList @('run', '--dev', '--config', "`"$config`"") -PassThru -NoNewWindow `
-        -RedirectStandardOutput (Join-Path $Root "host-$Name.out.log") -RedirectStandardError (Join-Path $Root "host-$Name.err.log")
+        -RedirectStandardOutput (Join-Path $Root "host-$Dir.out.log") -RedirectStandardError (Join-Path $Root "host-$Dir.err.log")
     return [ordered]@{ Pid = $p.Id; Data = $data; Config = $config; Installed = $false }
 }
 
@@ -104,7 +111,7 @@ function Install-TestHost {
     $stage = Join-Path $Root 'install-input'
     $null = New-Item -ItemType Directory -Path $stage
     $config = Join-Path $stage 'wrapd.toml'
-    Set-Content -LiteralPath $config -Encoding utf8NoBOM -Value "[host]`nmode = `"listen`"`ndata_dir = '$data'`n`n[listen]`nbind = `"127.0.0.1:$ListenPort`""
+    Set-Content -LiteralPath $config -Encoding utf8NoBOM -Value "[host]`nmode = `"listen`"`ndata_dir = '$data'`n`n[listen]`nbind = `"127.0.0.1:$ListenPort`"`n`n$enrollToml"
     $policyFile = Join-Path $stage 'policy.toml'
     $runAs = @(if ($InstallProfile -eq 'system') { 'runner', 'restricted' } else { 'restricted' })
     Set-Content -LiteralPath $policyFile -Encoding utf8NoBOM -Value (Get-Policy -RunAs $runAs -Default $runAs[0])
@@ -152,31 +159,37 @@ if ($ListenHost -eq 'Service') {
     $listen = Install-TestHost
     $serviceProfile = $InstallProfile
 } else {
-    $listen = Start-TestHost 'listen' "[listen]`nbind = `"127.0.0.1:$ListenPort`""
+    $listen = Start-TestHost 'listen' "[listen]`nbind = `"127.0.0.1:$ListenPort`"`n`n$enrollToml"
     $serviceProfile = 'virtual'          # --dev has virtual-profile semantics
 }
 # Relay mode also needs the relay's trust anchors (14.1).
 $relay = Start-TestHost 'relay' "[relay]`naddr = `"127.0.0.1:$RelayPort`"`nuri = `"$($pki.RelayUri)`"" `
     "relays_ca = '$ca\relays-ca.crt'`nroot = '$ca\root.crt'"
 $dial = Start-TestHost 'direct_dial' "[[direct_dial.endpoints]]`naddr = `"127.0.0.1:$DialPort`"`nprincipal = `"wrap://agent/ci-07`""
+# A listen host without [enroll]: it requires a client certificate in every handshake.
+$noEnroll = Start-TestHost 'listen' "[listen]`nbind = `"127.0.0.1:$NoEnrollPort`"" -Dir 'listen-noenroll'
 Wait-Port $ListenPort 'listen-mode wrapd'
+Wait-Port $NoEnrollPort 'listen-mode wrapd without [enroll]'
 
 $envInfo = [ordered]@{
     Root           = $Root
     Wrapd          = $wrapd
+    CaDir          = $ca                      # `wrapd pair approve --ca-dir` (Agents-CA key)
+    ListenData     = $listen.Data             # the listen host's data dir (`wrapd pair --data-dir`)
     Trust          = $pki.Trust
     AgentPfx       = $pki.Pfx['ci-07']
     IntruderPfx    = $pki.Pfx['intruder-01']
     HostUri        = $pki.HostUri
     RelayUri       = $pki.RelayUri
     ListenAddr     = "127.0.0.1:$ListenPort"
+    NoEnrollAddr   = "127.0.0.1:$NoEnrollPort"   # listen host without [enroll]
     RelayAddr      = "127.0.0.1:$RelayPort"
     DialPort       = $DialPort
     Files          = $files
     Pwsh           = $pwsh
     ListenHost     = $ListenHost
     ServiceProfile = $serviceProfile
-    Hosts          = [ordered]@{ listen = $listen; relay = $relay; direct_dial = $dial }
+    Hosts          = [ordered]@{ listen = $listen; relay = $relay; direct_dial = $dial; listen_noenroll = $noEnroll }
     RelayPid       = $relayProc.Id
     RelayData      = $relayData
 }

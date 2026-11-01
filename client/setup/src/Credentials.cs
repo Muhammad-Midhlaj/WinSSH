@@ -25,6 +25,18 @@ namespace WrapSetup
             return !string.IsNullOrEmpty(name) && Name.IsMatch(name);
         }
 
+        // The agent name pairing suggests: this computer's name in lower case, every run of
+        // other characters a dash (as the module's Request-WrapEnrollment does by default).
+        public static string DefaultAgentName()
+        {
+            string n;
+            try { n = (Environment.MachineName ?? "").Trim().ToLowerInvariant(); }
+            catch (Exception) { n = ""; }
+            n = Regex.Replace(n, "[^a-z0-9._-]+", "-").Trim('-');
+            if (n.Length > 64) n = n.Substring(0, 64);
+            return n.Length > 0 ? n : "agent";
+        }
+
         public static string FormatDate(DateTime local)
         {
             return local.ToString("d MMM yyyy, HH:mm", CultureInfo.CurrentCulture);
@@ -400,6 +412,29 @@ namespace WrapSetup
                 store.Close();
             }
             return found;
+        }
+
+        // Removes one WRAP agent certificate (and its key) a new one replaces; anything that is
+        // not an agent certificate is left alone.
+        public static void RemoveByThumbprint(string thumbprint)
+        {
+            if (string.IsNullOrEmpty(thumbprint)) return;
+            X509Store store = new X509Store(StoreName.My, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadWrite);
+            try
+            {
+                foreach (X509Certificate2 c in store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, false))
+                {
+                    if (!IsAgent(c)) continue;
+                    DeletePrivateKey(c);
+                    store.Remove(c);
+                }
+            }
+            catch (Exception) { }
+            finally
+            {
+                store.Close();
+            }
         }
 
         // Removes every WRAP agent certificate setup imported (by friendly name) and the one the

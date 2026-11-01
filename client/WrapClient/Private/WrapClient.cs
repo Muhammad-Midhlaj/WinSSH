@@ -457,7 +457,81 @@ namespace WrapClient
         }
     }
 
-    // LocalCertificateSelectionCallback that always returns the configured leaf (17.2).
+    // --- Enrollment (5.10) -----------------------------------------------------------------
+    // The pairing token: 32 random bytes as RFC 4648 base32 without padding (52 characters),
+    // shown in groups of four. Both sides normalise (dashes and whitespace removed, upper case)
+    // before use; the host keeps only SHA-256(normalised token). Nothing here touches a key.
+    public static class Enroll
+    {
+        const string Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        public const int TokenBytes = 32;
+        public const int TokenChars = 52;
+
+        public static string Base32(byte[] data)
+        {
+            StringBuilder sb = new StringBuilder((data.Length * 8 + 4) / 5);
+            int buffer = 0, bits = 0;
+            foreach (byte b in data)
+            {
+                buffer = (buffer << 8) | b;
+                bits += 8;
+                while (bits >= 5)
+                {
+                    sb.Append(Alphabet[(buffer >> (bits - 5)) & 31]);
+                    bits -= 5;
+                }
+            }
+            if (bits > 0) sb.Append(Alphabet[(buffer << (5 - bits)) & 31]);
+            return sb.ToString();
+        }
+
+        // Dashes and whitespace removed, upper case: what is hashed and compared.
+        public static string Normalize(string token)
+        {
+            if (token == null) return "";
+            StringBuilder sb = new StringBuilder(token.Length);
+            foreach (char c in token)
+            {
+                if (c == '-' || char.IsWhiteSpace(c)) continue;
+                sb.Append(char.ToUpperInvariant(c));
+            }
+            return sb.ToString();
+        }
+
+        public static bool IsValid(string normalized)
+        {
+            if (normalized == null || normalized.Length != TokenChars) return false;
+            foreach (char c in normalized) if (Alphabet.IndexOf(c) < 0) return false;
+            return true;
+        }
+
+        // Groups of four separated by dashes, for the person who types it on the host.
+        public static string Format(string normalized)
+        {
+            StringBuilder sb = new StringBuilder(normalized.Length + normalized.Length / 4);
+            for (int i = 0; i < normalized.Length; i++)
+            {
+                if (i > 0 && i % 4 == 0) sb.Append('-');
+                sb.Append(normalized[i]);
+            }
+            return sb.ToString();
+        }
+
+        // Lowercase hex SHA-256 of the normalised token: the host's stored form (tests only).
+        public static string Sha256Hex(string normalized)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] h = sha.ComputeHash(Encoding.ASCII.GetBytes(normalized));
+                StringBuilder sb = new StringBuilder(64);
+                foreach (byte b in h) sb.Append(b.ToString("x2"));
+                return sb.ToString();
+            }
+        }
+    }
+
+    // LocalCertificateSelectionCallback that always returns the configured leaf (17.2), or
+    // null for an enrollment connection, which presents no client certificate (5.10).
     public sealed class ClientCertificateSelector
     {
         readonly X509Certificate2 cert;

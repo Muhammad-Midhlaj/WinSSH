@@ -352,11 +352,46 @@ fn record_types_cover_the_closed_set_and_field_names_match_the_spec() {
     let mut types: Vec<&str> = records.iter().map(|(_, r)| r.type_name()).collect();
     types.sort_unstable();
     types.dedup();
-    // 15.8 shows every one of the 17 types.
-    assert_eq!(types.len(), RECORD_TYPES.len(), "{types:?}");
+    // 15.8 shows every type except `enroll` (5.10), whose records are not part of the 15.8
+    // chain; its field names are checked below.
+    assert_eq!(types.len() + 1, RECORD_TYPES.len(), "{types:?}");
     for t in &types {
         assert!(RECORD_TYPES.contains(t));
     }
+    assert!(!types.contains(&"enroll") && RECORD_TYPES.contains(&"enroll"));
+    let enroll = Record::Enroll(Enroll {
+        phase: EnrollPhase::Requested,
+        request_id: "0".repeat(32),
+        name: "ws-01".into(),
+        key_fp: "a".repeat(64),
+        peer: peer("10.20.0.15", 51300),
+        principal: None,
+    })
+    .to_map();
+    let mut keys: Vec<&str> = enroll.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "key_fp",
+            "name",
+            "peer",
+            "phase",
+            "principal",
+            "request_id",
+            "type"
+        ]
+    );
+    assert_eq!(enroll["phase"], Value::String("requested".into()));
+    assert_eq!(enroll["principal"], Value::Null);
+    assert_eq!(
+        serde_json::to_value(EnrollPhase::PickedUp).unwrap(),
+        Value::String("picked_up".into())
+    );
+    assert_eq!(
+        serde_json::to_value(AuthFailReason::EnrollOnly).unwrap(),
+        Value::String("enroll_only".into())
+    );
     let auth_fail = records[9].1.to_map();
     let mut keys: Vec<&str> = auth_fail.keys().map(String::as_str).collect();
     keys.sort_unstable();

@@ -21,6 +21,8 @@ namespace WrapSetup
     // What the connection page holds while the user types.
     sealed class ConnectionDraft
     {
+        public bool UsePairing;             // "Pair with the host" rather than a .pfx file
+        public string PairName = Names.DefaultAgentName();
         public string PfxPath = "";
         public string Password = "";
         public string TrustDir = "";
@@ -125,6 +127,14 @@ namespace WrapSetup
         public bool ShowPasswordError;             // the user is done typing the password
         public bool ConnectionHasBack;
         public string SaveError;
+
+        // Pairing (5.10)
+        public volatile bool Pairing;
+        public volatile bool CancelPair;
+        public string PairToken;                   // shown while waiting for the approval; never saved
+        public PairingResult Pair;                 // the last outcome
+        public bool ShowPairDetails;               // its details box, under the pairing status
+        public bool JustPaired;                    // Draft.KeepThumbprint came from a pairing in this run
 
         // Finished
         public FinishedKind Finished;
@@ -601,6 +611,7 @@ namespace WrapSetup
                 return;
             }
             if (Model.Testing) Model.CancelTest = true;
+            if (Model.Pairing) Model.CancelPair = true;
             base.OnFormClosing(e);
         }
 
@@ -870,13 +881,80 @@ namespace WrapSetup
             m.ShowTestDetails = false;
             m.SaveError = null;
             m.ConnectionHasBack = hasBack;
+            m.Pair = null;
+            m.PairToken = null;
+            m.ShowPairDetails = false;
+            m.JustPaired = false;
+        }
+
+        // Pairs with the host (5.10): the module creates the key and the request, shows the
+        // token through PairToken while the administrator approves it, and puts the issued
+        // certificate in the store. On success it becomes the connection's certificate.
+        public void StartPairing()
+        {
+            WizardModel m = Model;
+            ConnectionProfile p = m.Draft.ToProfile();
+            string name = m.Draft.PairName.Trim();
+            m.Pairing = true;
+            m.CancelPair = false;
+            m.PairToken = null;
+            m.Pair = null;
+            m.ShowPairDetails = false;
+            m.Test = null;
+            page.Refresh();
+            PairingResult result = null;
+            PolicyInfo policy = m.Policy;
+            lastBackgroundError = null;
+            RunInBackground(delegate
+            {
+                result = PairingRunner.Run(p, name, delegate { return Model.CancelPair; }, policy, delegate(string token)
+                {
+                    PostUi(delegate
+                    {
+                        if (!Model.Pairing) return;
+                        Model.PairToken = token;
+                        if (current == PageId.Connection) page.Refresh();
+                    });
+                });
+            }, delegate
+            {
+                m.Pairing = false;
+                m.PairToken = null;
+                if (result == null)
+                {
+                    result = new PairingResult();
+                    result.Kind = "internal";
+                    result.Summary = "Pairing could not run: " + (lastBackgroundError != null ? lastBackgroundError.Message : "unknown error");
+                    result.Details = lastBackgroundError != null ? lastBackgroundError.ToString() : "";
+                }
+                else if (m.CancelPair && !result.Success)
+                {
+                    result = PairingResult.Cancel();
+                }
+                m.CancelPair = false;
+                m.Pair = result;
+                if (result.Success)
+                {
+                    // The new certificate takes the place a chosen .pfx or the saved one had.
+                    System.Security.Cryptography.X509Certificates.X509Certificate2 c = null;
+                    try { c = Credentials.FindInStore(result.Thumbprint); } catch (Exception) { }
+                    m.Draft.KeepThumbprint = result.Thumbprint;
+                    m.Draft.KeepAgentUri = result.Principal;
+                    m.Draft.PfxPath = "";
+                    m.Draft.Password = "";
+                    m.Pfx = null;
+                    m.SavedCert = c != null ? PfxCheck.Describe(c) : null;
+                    m.JustPaired = true;
+                }
+                if (current == PageId.Connection) page.Refresh();
+            });
         }
 
         public void StartTest()
         {
             WizardModel m = Model;
             ConnectionProfile p = m.Draft.ToProfile();
-            string cert = m.Draft.PfxPath.Trim().Trim('"');
+            string cert = m.Draft.UsePairing ? "" : m.Draft.PfxPath.Trim().Trim('"');
             string password = m.Draft.Password;
             if (cert.Length == 0) { cert = m.Draft.KeepThumbprint ?? ""; password = null; }
             if (m.Pfx != null && m.Pfx.AgentUri != null) p.AgentUri = m.Pfx.AgentUri;
@@ -918,12 +996,22 @@ namespace WrapSetup
             PfxCheck certInfo;
             try
             {
-                if (d.PfxPath.Trim().Length > 0)
+                if (!d.UsePairing && d.PfxPath.Trim().Length > 0)
                 {
                     thumb = Credentials.Import(d.PfxPath, d.Password, m.Saved != null ? m.Saved.CertificateThumbprint : null);
                     certInfo = m.Pfx;
                     items.Add(new ResultItem(ItemState.Done, "Imported your certificate " + certInfo.AgentUri + " into your certificate store (valid until " +
                         Names.FormatDate(certInfo.NotAfter) + ", " + Names.TimeLeft(certInfo.NotAfter) + "). The .pfx file is no longer needed by WRAP."));
+                }
+                else if (m.JustPaired)
+                {
+                    thumb = d.KeepThumbprint;
+                    certInfo = m.SavedCert;
+                    // The certificate this pairing replaces (a renewal from the maintenance page).
+                    if (m.Saved != null && !string.Equals(m.Saved.CertificateThumbprint, thumb, StringComparison.OrdinalIgnoreCase))
+                        Credentials.RemoveByThumbprint(m.Saved.CertificateThumbprint);
+                    items.Add(new ResultItem(ItemState.Done, "Paired with the host as " + certInfo.AgentUri + ": the certificate is in your certificate store (valid until " +
+                        Names.FormatDate(certInfo.NotAfter) + ", " + Names.TimeLeft(certInfo.NotAfter) + "). Its key never leaves this computer."));
                 }
                 else
                 {

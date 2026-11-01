@@ -160,8 +160,9 @@ function Import-WrapClientCertificate {
 function New-WrapCertSelectionCallback {
     <#
         A LocalCertificateSelectionCallback that always returns the configured leaf
-        (17.2); SChannel must not be allowed to choose or send none.
+        (17.2); SChannel must not be allowed to choose or send none. With no
+        -Certificate it returns null: an enrollment connection presents none (5.10).
     #>
-    param([Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+    param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
     return [WrapClient.ClientCertificateSelector]::new($Certificate).Callback
 }

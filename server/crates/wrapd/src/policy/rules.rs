@@ -333,6 +333,55 @@ pub(crate) fn build_policy(bytes: &[u8], ctx: &BuildCtx<'_>) -> Result<Policy, P
     })
 }
 
+/// Builds `text` as the host would load it (13.1–13.5), with the lexical resolver, for a
+/// policy file that is about to be written by `wrapd pair approve` (5.10): the same refusals as
+/// the hot reload of 13.8, so an approval never leaves a file the host refuses. `scratch_root`
+/// is `<data_dir>\sessions` (skipped when it is not a drive-letter path). Returns the load-time
+/// warnings.
+pub(crate) fn check_policy_text(
+    text: &str,
+    profile: ServiceProfile,
+    allow_service_run_as: bool,
+    scratch_root: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let scratch = scratch_root.and_then(|s| pathrules::LexicalResolver.resolve(s).ok());
+    let ctx = BuildCtx {
+        profile,
+        allow_service_run_as,
+        resolver: &pathrules::LexicalResolver,
+        scratch_root: scratch.as_ref(),
+    };
+    build_policy(text.as_bytes(), &ctx)
+        .map(|p| p.warnings)
+        .map_err(|e| e.to_string())
+}
+
+/// Parses the text of a rule block as `wrapd pair` writes it (5.10): a TOML document holding
+/// exactly one `[[rule]]` with the fields of 13.3 and nothing else. Returns the rule's
+/// `principal`.
+pub(crate) fn check_rule_text(text: &str) -> Result<String, String> {
+    let file: PolicyFile = toml::from_str(text).map_err(|e| e.to_string())?;
+    match file.rules.as_slice() {
+        [one] => Ok(one.principal.clone()),
+        [] => Err("no [[rule]] table".to_owned()),
+        _ => Err("more than one [[rule]] table".to_owned()),
+    }
+}
+
+/// The `principal` globs of every `[[rule]]` in `text`, in file order, that match `uri`
+/// (5.10: first match wins, so an earlier match hides a rule added after it). Unparseable text
+/// yields no matches.
+pub(crate) fn principals_matching(text: &str, uri: &str) -> Vec<String> {
+    let Ok(file) = toml::from_str::<PolicyFile>(text) else {
+        return Vec::new();
+    };
+    file.rules
+        .iter()
+        .filter(|r| principal_glob(&r.principal).is_ok_and(|g| g.is_match(uri)))
+        .map(|r| r.principal.clone())
+        .collect()
+}
+
 fn validate_defaults(file: &PolicyFile) -> Result<(), PolicyError> {
     if let Some(patterns) = &file.defaults.env_allow {
         compile_env_allow(patterns).map_err(PolicyError::Defaults)?;
@@ -375,7 +424,7 @@ fn dangerous_set(names: &[String]) -> Result<HashSet<String>, String> {
     Ok(set)
 }
 
-fn principal_glob(pattern: &str) -> Result<GlobMatcher, String> {
+pub(crate) fn principal_glob(pattern: &str) -> Result<GlobMatcher, String> {
     if pattern.is_empty() {
         return Err("principal must not be empty".to_owned());
     }

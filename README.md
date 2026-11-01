@@ -62,10 +62,21 @@ wrapd cert issue-ca --class hosts  --ca-dir C:\wrap-ca
 wrapd cert issue-ca --class agents --ca-dir C:\wrap-ca
 wrapd cert issue-ca --class relays --ca-dir C:\wrap-ca                         # relay mode only
 wrapd cert issue-host  --name build-07 --ca-dir C:\wrap-ca --out C:\wrap-out    # 90 days
-wrapd cert issue-agent --name ci-07    --ca-dir C:\wrap-ca --out C:\wrap-out    # 7 days by default
 ```
 
-Leaves are written as PEM (`<name>.crt` with the chain, `<name>.key` in PKCS#8). The module loads the agent credential as a PFX. With PowerShell 7 you can make one from the PEM pair:
+Leaves are written as PEM (`<name>.crt` with the chain, `<name>.key` in PKCS#8).
+
+**Agents are paired, not issued by hand.** Once the host runs with `[enroll] enabled = true` (step 3), an agent asks the host for its own certificate: `Request-WrapEnrollment` (step 4) generates a non-exportable key on the agent and shows a one-time pairing token; on the host an administrator approves it with the Agents-CA key:
+
+```powershell
+wrapd pair list                                      # what is waiting: id, full name, key fingerprint, source, age
+wrapd pair approve --ca-dir C:\wrap-ca               # prompts for the token (no echo); or: wrapd pair approve <token> --ca-dir C:\wrap-ca
+wrapd pair deny <request_id>                         # the agent's next poll is told "denied"
+```
+
+`approve` first shows the request (the name the agent asked for, its principal, key fingerprint, source address and age) and the policy change, and asks you to confirm (`--yes` skips the question in scripts). It refuses, before signing anything, a name that already has a pairing block in `policy.toml` (another certificate for that name is in use, or the agent is renewing: `--no-rule` keeps the current rule, `--replace` rewrites it) and a name that an earlier rule's principal glob already matches (that rule would decide what the agent may do: `--allow-shadowed` if that is what you want). It then signs only the agent's public key (name from the request, 7 days by default, `--days` up to 30) and appends a `[[rule]]` for `wrap://agent/<name>` to `policy.toml` between `# wrapd pair: … (begin)` / `(end)` markers. That rule is a **starting point to edit**, not a safe default: it allows the ten verbs and `cmd.exe` and `powershell.exe` by full path, which can run any program as the agent's run-as account, and no read or write roots (no file transfers outside the session's scratch directory). `approve` prints it with an `edit:` line; narrow or extend the block to what the agent needs, and the host hot-reloads the file. `--rule <file>` writes your own rule body instead, `--no-rule` leaves the policy alone, and `--data-dir` names the data directory of a `--dev` instance. Before writing, `approve` loads the edited `policy.toml` with the host's own checks (`--profile system|virtual` when the file only loads under one), so an approval never leaves a policy the host refuses. The token itself is never stored or logged by either side; the host keeps only its SHA-256.
+
+For an agent that cannot reach the host before it has a certificate, `wrapd cert issue-agent --name ci-07 --ca-dir C:\wrap-ca --out C:\wrap-out` still issues a PEM pair (7 days by default), and with PowerShell 7 you can make a PFX from it:
 
 ```powershell
 $c = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPemFile('C:\wrap-out\ci-07.crt', 'C:\wrap-out\ci-07.key')
@@ -93,7 +104,7 @@ The installer is idempotent; run it again to repair or upgrade. Pass `--dry-run`
 
 `wrapd uninstall` removes it again; `--purge` also deletes the data directory.
 
-Without `--config` the installer writes the complete `wrapd.toml` template (spec 16.14), set to listen mode on 9727. Without `--policy` it writes a policy with **no rules**: WRAP is default-deny, so nothing can connect until you add one. A minimal policy:
+Without `--config` the installer writes the complete `wrapd.toml` template (spec 16.14), set to listen mode on 9727, with pairing **off**. To let agents pair, set `enabled = true` in its `[enroll]` table (listen mode only; `max_pending`, `pending_ttl_ms` and `pickup_ttl_ms` bound what a stranger can leave behind) and restart the service: a connection without a client certificate may then send exactly one enrollment request and nothing else, and it gets nothing until you run `wrapd pair approve`. Without `--policy` the installer writes a policy with **no rules**: WRAP is default-deny, so nothing can connect until you add one, or until a pairing approval adds its block. A minimal policy:
 
 ```toml
 [[rule]]
@@ -114,7 +125,12 @@ Every field, default and limit is in spec section 13. Note that an allowlisted s
 ```powershell
 Import-Module .\client\WrapClient\WrapClient.psd1
 # trust\ holds root.crt and hosts-ca.crt (and relays-ca.crt for relay mode), one PEM certificate each
-$s = Connect-WrapSession -Host build-07:9727 -Certificate C:\agent\ci-07.pfx -TrustRoot C:\agent\trust
+
+# First time: pair with the host. Prints a token such as K7QM-3ZRX-…; the host administrator runs
+# `wrapd pair approve <token> --ca-dir C:\wrap-ca`, and the certificate lands in Cert:\CurrentUser\My.
+$cert = Request-WrapEnrollment -Host build-07:9727 -HostUri wrap://host/build-07 -TrustRoot C:\agent\trust -Name ci-07 -PassThru
+$s = Connect-WrapSession -Host build-07:9727 -Certificate $cert.Thumbprint -TrustRoot C:\agent\trust
+# (or, with a hand-issued PFX: -Certificate C:\agent\ci-07.pfx)
 
 Invoke-RemoteExecute -Shell cmd -Command 'git -C C:\ci\repo status'
 Invoke-RemoteExecute -Program 'C:\Program Files\Git\cmd\git.exe' -ArgumentList '--version'
@@ -141,7 +157,7 @@ Run the relay with `wrap-relay run --config <dir>\wrap-relay.toml`. Its file for
 
 - **Audit.** `%ProgramData%\WRAP\audit\wrap-YYYYMMDD.jsonl` holds one hash-chained record per event. A `request` record is written before any side effect, and a `result` record after. Seals go to the Event Log (`WRAP/Operational`, event 1101) and, in relay mode, to the relay for countersigning. Check a log with `wrapd verify-audit --dir C:\ProgramData\WRAP\audit`.
 - **Retention.** The `WRAP Audit Retention` task deletes logs older than `audit.retention_days` (90). Each deletion is itself recorded as a `rotate` record through `wrapd audit-note`. The service cannot delete audit files.
-- **Certificates.** `host.crt` / `host.key` and the CRL are hot-reloaded. Agent certificates are short-lived on purpose (7 days by default, 30 at most), and `wrapd cert crl --class agents --revoke <serial>` revokes one early.
+- **Certificates.** `host.crt` / `host.key` and the CRL are hot-reloaded. Agent certificates are short-lived on purpose (7 days by default, 30 at most): an agent renews by pairing again under the same name (`Request-WrapEnrollment`, then `wrapd pair approve --no-rule` to keep its rule block, or `--replace` to rewrite it), and `wrapd cert crl --class agents --revoke <serial>` revokes one early. `wrapd pair list` shows pending requests; the `enroll` audit records trace every request from `requested` to `picked_up`, `denied` or `expired`.
 - **Stopping.** On stop, the service tells connected agents it is going away and finishes or terminates running jobs within 20 s. It then writes a final audit seal and, in relay mode, has the relay countersign it.
 
 ## Deployment notes
@@ -206,4 +222,4 @@ WRAP v1 is implemented end to end.
 **Not yet verified:**
 - **`-Shell pwsh` natively.** That machine had only the Store/winget PowerShell 7, which no job account can execute: Program Files\WindowsApps grants execute only to tokens carrying the package's app id. Hosts that offer pwsh to agents need the MSI or zip install; the container suite covers the leg with one.
 - **The VM suite** (Event Log forwarding, firewall enforcement from another machine) has not run; it needs a Hyper-V host and a Windows Server ISO.
-- The suites cover a large part of the conformance matrix in spec section 20.2, but not all 54 tests as named cases. Notably missing: the wrong-issuer certificates of tests 14b/25b, the VHDX hard-quota variant, and the CRL, takeover-cap and admission-limit scenarios as end-to-end tests.
+- The suites cover a large part of the conformance matrix in spec section 20.2, but not all 62 tests as named cases. Notably missing: the wrong-issuer certificates of tests 14b/25b, the VHDX hard-quota variant, and the CRL, takeover-cap and admission-limit scenarios as end-to-end tests.

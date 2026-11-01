@@ -170,6 +170,8 @@ struct Seen {
 /// TLS state shared by the transports (ARCHITECTURE.md `tls`).
 pub struct TlsState {
     cfg: TlsCfg,
+    /// `enroll.enabled` (5.10): the inner handshake completes without a client certificate.
+    enroll: bool,
     provider: Arc<CryptoProvider>,
     server: ArcSwap<ServerConfig>,
     host: ArcSwap<HostMaterial>,
@@ -242,6 +244,18 @@ impl TlsState {
     /// builds the inner `ServerConfig`. A configured CRL that fails to load is **not** a startup
     /// error: the host runs and refuses every handshake until a valid CRL loads (5.7).
     pub fn new(cfg: &TlsCfg, audit: Arc<dyn CrlAuditSink>) -> Result<Arc<TlsState>, TlsError> {
+        Self::with_enrollment(cfg, false, audit)
+    }
+
+    /// [`TlsState::new`] with `enroll.enabled` (5.10): when `enroll` is true the inner handshake
+    /// requests but does not require a client certificate, so an enrollment connection (one
+    /// that presented none) can reach the `enroll` / `enroll_poll` handler. A presented
+    /// certificate is verified exactly as without enrollment.
+    pub fn with_enrollment(
+        cfg: &TlsCfg,
+        enroll: bool,
+        audit: Arc<dyn CrlAuditSink>,
+    ) -> Result<Arc<TlsState>, TlsError> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let host = Self::load_host(cfg, &provider)?;
         let agents_ca = read_certs(&cfg.agents_ca)?;
@@ -250,9 +264,11 @@ impl TlsState {
         ));
         let (crl_events, _) = broadcast::channel(EVENT_CAPACITY);
         // Until a CRL loads, a configured CRL gates every handshake closed (5.7).
-        let initial = Self::build_server(cfg, &provider, &host, &agents_ca, None, &deferred)?;
+        let initial =
+            Self::build_server(cfg, enroll, &provider, &host, &agents_ca, None, &deferred)?;
         let state = Arc::new(TlsState {
             cfg: cfg.clone(),
+            enroll,
             provider,
             server: ArcSwap::from_pointee(initial),
             host: ArcSwap::from_pointee(host),
@@ -301,6 +317,7 @@ impl TlsState {
 
     fn build_server(
         cfg: &TlsCfg,
+        enroll: bool,
         provider: &Arc<CryptoProvider>,
         host: &HostMaterial,
         agents_ca: &[CertificateDer<'static>],
@@ -337,6 +354,7 @@ impl TlsState {
                 notbefore_tolerance_ms: cfg.notbefore_tolerance_ms,
                 crl_max_staleness_ms: cfg.crl_max_staleness_ms,
                 agent_max_lifetime_days: cfg.agent_max_lifetime_days,
+                client_auth_mandatory: !enroll,
             },
             Arc::clone(deferred),
         );
@@ -353,6 +371,7 @@ impl TlsState {
         let crl = self.crl.load_full();
         let config = Self::build_server(
             &self.cfg,
+            self.enroll,
             &self.provider,
             &self.host.load(),
             &self.agents_ca,
@@ -372,6 +391,12 @@ impl TlsState {
     /// The `ServerConfig` in force (for tests and diagnostics).
     pub fn server_config(&self) -> Arc<ServerConfig> {
         self.server.load_full()
+    }
+
+    /// Whether the inner handshake completes without a client certificate (`enroll.enabled`,
+    /// 5.10). Such a connection is an enrollment connection and never carries a session.
+    pub fn enrollment_enabled(&self) -> bool {
+        self.enroll
     }
 
     /// The outer TLS connector to the relay (14.1): the host certificate as client certificate,

@@ -3,7 +3,11 @@
 //   --diag-test-connection <connection.json> [--pfx <file>]
 //                                              the validation, import and connection test the
 //                                              wizard uses (PFX password: WRAP_SETUP_PFX_PASSWORD)
-//   --diag-policy                              the execution policy and what setup would run
+//   --diag-pair <connection.json> [--name <agent>] [--keep-certificate]
+//                                              the pairing the connection page runs: prints the
+//                                              token, waits for `wrapd pair approve` on the host,
+//                                              tests the connection with the new certificate
+//   --diag-policy                             the execution policy and what setup would run
 //   --diag-state                               what is installed and saved
 //   --diag-gui-install <connection.json> --pfx <file>
 //   --diag-gui-uninstall                       the real wizard window, off-screen, clicked through
@@ -131,6 +135,79 @@ namespace WrapSetup
             if (r.Success) Log.Line("checklist: " + r.ChecklistText().Replace("\r\n", "\n").Replace("\n", "\n           "));
             Log.Line("details: " + (r.Details ?? "").Replace("\r\n", "\n").Replace("\n", "\n         "));
             return r.Success ? Program.ExitOk : Program.ExitFailed;
+        }
+
+        // ---- --diag-pair ------------------------------------------------------------------------
+        // The pairing the connection page runs (PairingRunner over scripts/Pair.ps1), from the
+        // console: the line "pairing token: <token>" appears as soon as the host accepted the
+        // request, so a driver can run `wrapd pair approve <token>` on the host; then the
+        // result. On success the connection test runs with the new certificate (what Next does),
+        // and the certificate and its key are removed again unless --keep-certificate is given.
+
+        public static int Pair(string jsonPath, string name, bool keep)
+        {
+            Log.Init(null, true);
+            ConnectionProfile p;
+            try { p = ConnectionProfile.Load(jsonPath); }
+            catch (Exception e) { Log.Line("cannot read " + jsonPath + ": " + e.Message); return Program.ExitUsage; }
+            if (string.IsNullOrEmpty(name)) name = Names.DefaultAgentName();
+            Log.Line("connection: " + p.HostUri + " " + p.Where + "; trust folder " + p.TrustDir);
+            Log.Line("agent name: " + name + " (wrap://agent/" + name + ")");
+            PolicyInfo policy = ExecutionPolicy.Detect();
+            Log.Line("pairing runs with: " + ConnectionTester.ChooseExe(policy) + " (execution policy " + policy.Describe() + ")");
+            TrustCheck t = TrustCheck.Validate(p.TrustDir, p.Mode == ConnectionMode.Relay);
+            Log.Line("trust check: " + t.State + ": " + t.Message);
+            if (t.State != CheckState.Ok) return Program.ExitFailed;
+            List<FieldProblem> problems = p.Problems();
+            foreach (FieldProblem s in problems) Log.Line("host field " + s.Field + ": " + s.Message);
+            if (problems.Count > 0) return Program.ExitFailed;
+
+            List<string> keysBefore = KeyFiles();
+            DateTime started = DateTime.UtcNow;
+            PairingResult r = PairingRunner.Run(p, name, null, policy, delegate(string token)
+            {
+                Log.Line("pairing token: " + token);
+                Log.Line("waiting for the approval (wrapd pair approve on the host) ...");
+            });
+            Log.Line("pairing: " + (r.Success ? "success" : r.Cancelled ? "stopped" : "failure") + " [" + r.Kind + "] after " +
+                (int)(DateTime.UtcNow - started).TotalSeconds + " s");
+            Log.Line("summary: " + r.Summary);
+            Log.Line("details: " + (r.Details ?? "").Replace("\r\n", "\n").Replace("\n", "\n         "));
+            if (!r.Success)
+            {
+                Log.Line("key files left behind: " + NewKeyFiles(keysBefore));
+                return Program.ExitFailed;
+            }
+
+            // What the wizard does with the result: the certificate becomes the connection's.
+            X509Certificate2 c = Credentials.FindInStore(r.Thumbprint);
+            if (c == null) { Log.Line("certificate " + r.Thumbprint + " is not in Cert:\\CurrentUser\\My"); return Program.ExitFailed; }
+            PfxCheck pc = PfxCheck.Describe(c);
+            Log.Line("certificate in store: " + pc.State + ": " + pc.Message + (c.HasPrivateKey ? "; private key attached" : "; NO private key"));
+            Log.Line("principal: " + r.Principal + "; valid until " + Names.FormatDate(r.NotAfter) + " (" + Names.TimeLeft(r.NotAfter) + ")");
+            p.CertificateThumbprint = r.Thumbprint;
+            p.AgentUri = r.Principal;
+            ConnectionTestResult tr = ConnectionTester.Run(p, r.Thumbprint, null, null, policy);
+            Log.Line("connection test (certificate " + r.Thumbprint + " from Cert:\\CurrentUser\\My): " + (tr.Success ? "success" : "failure") + " [" + tr.Kind + "]");
+            Log.Line("summary: " + tr.Summary);
+            if (!string.IsNullOrEmpty(tr.Allowed)) Log.Line("allowed: " + tr.Allowed.Replace("\r\n", "\n").Replace("\n", "\n         "));
+            if (tr.Success) Log.Line("checklist: " + tr.ChecklistText().Replace("\r\n", "\n").Replace("\n", "\n           "));
+            Log.Line("details: " + (tr.Details ?? "").Replace("\r\n", "\n").Replace("\n", "\n         "));
+
+            if (keep)
+            {
+                Log.Line("certificate kept in Cert:\\CurrentUser\\My: " + r.Thumbprint);
+            }
+            else
+            {
+                Credentials.RemoveByThumbprint(r.Thumbprint);
+                bool gone = Credentials.FindInStore(r.Thumbprint) == null;
+                Log.Line("certificate " + r.Thumbprint + (gone ? " and its key removed from Cert:\\CurrentUser\\My" : " is STILL in Cert:\\CurrentUser\\My"));
+                int left = NewKeyFiles(keysBefore);
+                Log.Line("key files left behind: " + left);
+                if (!gone || left != 0) return Program.ExitFailed;
+            }
+            return tr.Success ? Program.ExitOk : Program.ExitFailed;
         }
 
         // ---- --diag-gui-install / --diag-gui-uninstall: the real wizard, driven off-screen ----------
@@ -588,6 +665,35 @@ namespace WrapSetup
             return raw;
         }
 
+        // The connection page with "Pair with the host" chosen, trust folder and host filled in.
+        static WizardModel PairingBase(Fixtures fx)
+        {
+            WizardModel m = Connection(fx, false);
+            m.Draft.UsePairing = true;
+            m.Draft.PairName = "ci-07";
+            m.Draft.TrustDir = fx.TrustOk;
+            m.Trust = TrustCheck.Validate(fx.TrustOk, false);
+            m.Draft.Address = "10.20.0.5";
+            m.Draft.HostName = "build-07";
+            m.Draft.HostNameTouched = true;
+            return m;
+        }
+
+        static Dictionary<string, object> RawPairFailure(string code, string message)
+        {
+            Dictionary<string, object> raw = new Dictionary<string, object>();
+            raw["ok"] = false;
+            raw["stage"] = "waiting";
+            raw["errorType"] = "WrapClient.WrapPolicyException";
+            raw["code"] = code;
+            raw["message"] = message;
+            raw["details"] = "WrapClient.WrapException: " + message + "\r\nAt line:1 char:1\r\n+ Request-WrapEnrollment @p";
+            raw["psVersion"] = "5.1.26100.1";
+            return raw;
+        }
+
+        const string SampleToken = "KQ7V-3M2B-XZ6A-PD4H-7RWN-E2CJ-UG5T-YB3F-M5QS-LA6D-VHRK-ZT2W-NC4P";
+
         static WizardModel Progress(OperationKind op, OperationReport r)
         {
             WizardModel m = Base();
@@ -804,6 +910,70 @@ namespace WrapSetup
                 m.ConnectionHasBack = true;
                 return m;
             }));
+            // Pairing (5.10): idle, waiting with the token shown, paired, denied, not enabled on the host.
+            c.Add(new RenderCase("22-pairing-idle", delegate { return PairingBase(fx); }));
+            c.Add(new RenderCase("22b-pairing-waiting", delegate
+            {
+                WizardModel m = PairingBase(fx);
+                m.Pairing = true;
+                m.PairToken = SampleToken;
+                return m;
+            }));
+            c.Add(new RenderCase("22c-pairing-paired", delegate
+            {
+                WizardModel m = PairingBase(fx);
+                PfxCheck cert = SampleCert(fx);
+                Dictionary<string, object> raw = new Dictionary<string, object>();
+                raw["ok"] = true;
+                raw["thumbprint"] = cert.Thumbprint;
+                raw["principal"] = cert.AgentUri;
+                raw["notAfter"] = cert.NotAfter.ToUniversalTime().ToString("o");
+                raw["psVersion"] = "5.1.26100.1";
+                m.Pair = PairingResult.FromRaw(raw, m.Draft.ToProfile(), "ci-07", PairingRunner.TimeoutSec);
+                m.Draft.KeepThumbprint = cert.Thumbprint;
+                m.Draft.KeepAgentUri = cert.AgentUri;
+                m.SavedCert = cert;
+                m.JustPaired = true;
+                return m;
+            }));
+            c.Add(new RenderCase("22d-pairing-denied", delegate
+            {
+                WizardModel m = PairingBase(fx);
+                m.Pair = PairingResult.FromRaw(RawPairFailure("policy_denied", "wrap: the administrator of wrap://host/build-07 denied the enrollment of wrap://agent/ci-07 (request 01a197295e65982327b6d6539e97c75a)"),
+                    m.Draft.ToProfile(), "ci-07", PairingRunner.TimeoutSec);
+                m.ShowPairDetails = true;
+                return m;
+            }));
+            // What a host without [enroll] really produces: the TLS 1.3 handshake completes and
+            // the host drops the connection on the first frame; the module names [enroll].
+            c.Add(new RenderCase("22e-pairing-not-enabled", delegate
+            {
+                WizardModel m = PairingBase(fx);
+                Dictionary<string, object> raw = RawPairFailure("auth_failed", "wrap: build-07 closed the connection without a certificate before answering: it does not have enrollment enabled ([enroll] enabled = true in wrapd.toml), or it is not a listen-mode host");
+                raw["stage"] = "pair";
+                raw["errorType"] = "WrapClient.WrapAuthException";
+                raw["details"] = "WrapClient.WrapAuthException: " + raw["message"] + "\r\nAt line:1 char:1\r\n+ Request-WrapEnrollment @p";
+                m.Pair = PairingResult.FromRaw(raw, m.Draft.ToProfile(), "ci-07", PairingRunner.TimeoutSec);
+                m.ShowPairDetails = true;
+                return m;
+            }));
+            // Relay mode: pairing cannot be chosen (5.10: listen port only).
+            c.Add(new RenderCase("22g-pairing-relay", delegate
+            {
+                WizardModel m = PairingBase(fx);
+                m.Draft.Mode = ConnectionMode.Relay;
+                m.Draft.RelayAddress = "relay.example.net";
+                m.Draft.RelayName = "edge-01";
+                m.Draft.RelayNameTouched = true;
+                return m;
+            }));
+            c.Add(new RenderCase("22f-pairing-name-missing", delegate
+            {
+                WizardModel m = PairingBase(fx);
+                m.Draft.PairName = "";
+                m.ShowHostProblems = true;
+                return m;
+            }));
             c.Add(new RenderCase("19-finished", delegate
             {
                 WizardModel m = Base();
@@ -839,6 +1009,23 @@ namespace WrapSetup
                     Names.FormatDate(cert.NotAfter) + ", " + Names.TimeLeft(cert.NotAfter) + "). The .pfx file is no longer needed by WRAP."));
                 m.Summary.Add(new ResultItem(ItemState.Done, @"Saved the connection to wrap://host/build-07 at 10.20.0.5:9727 (trust files in C:\Users\you\AppData\Local\WRAP\trust)"));
                 m.Summary.Add(new ResultItem(ItemState.Info, "The connection was not tested; WRAP Shell will show any problem when it connects"));
+                return m;
+            }));
+            // A connection set up by pairing instead of a .pfx file.
+            c.Add(new RenderCase("19c-finished-paired", delegate
+            {
+                WizardModel m = Base();
+                m.Installed = Installed("1.0.0", null, false);
+                m.StartPage = PageId.Finished;
+                m.Finished = FinishedKind.Connection;
+                m.ShellAvailable = true;
+                PfxCheck cert = SampleCert(fx);
+                m.Summary.Add(new ResultItem(ItemState.Done, "Paired with the host as " + cert.AgentUri + ": the certificate is in your certificate store (valid until " +
+                    Names.FormatDate(cert.NotAfter) + ", " + Names.TimeLeft(cert.NotAfter) + "). Its key never leaves this computer."));
+                m.Summary.Add(new ResultItem(ItemState.Done, @"Saved the connection to wrap://host/build-07 at 10.20.0.5:9727 (trust files in C:\Users\you\AppData\Local\WRAP\trust)"));
+                ConnectionTestResult t = ConnectionTestResult.FromRaw(RawOk(), SampleProfile(), ConnectionTester.TimeoutSec);
+                m.Summary.Add(new ResultItem(ItemState.Done, t.ChecklistText()));
+                m.OpenShellNow = true;
                 return m;
             }));
             c.Add(new RenderCase("20-uninstall", delegate
@@ -898,9 +1085,10 @@ namespace WrapSetup
                             count++;
                             if (f.BodyOverflows) Log.Line("scrolls: " + rc.Name + " at " + dpi + " dpi (the page is taller than the window)");
                             // What a screen reader hears on the boxes of the page with errors.
-                            if (dpi == 96 && (rc.Name.StartsWith("13-") || rc.Name.StartsWith("14b-")))
+                            if (dpi == 96 && (rc.Name.StartsWith("13-") || rc.Name.StartsWith("14b-") || rc.Name.StartsWith("22")))
                             {
-                                foreach (string name in new string[] { "pfx", "password", "browse-pfx", "trust", "browse-trust", "address", "relay-address", "relay-port", "relay-name", "host-name" })
+                                foreach (string name in new string[] { "pfx", "password", "browse-pfx", "trust", "browse-trust", "address", "relay-address", "relay-port", "relay-name", "host-name",
+                                    "cred-pfx", "cred-pair", "pair-name", "pair", "pair-details", "pair-token", "copy-token" })
                                 {
                                     Control ctl = Find(f, name);
                                     if (ctl == null || !ctl.Visible) continue;
@@ -913,6 +1101,7 @@ namespace WrapSetup
                         {
                             m.Running = false;
                             m.Testing = false;
+                            m.Pairing = false;
                             f.Dispose();
                         }
                     }

@@ -8,6 +8,7 @@ mod cli {
     use clap::{Parser, Subcommand};
     use wrapd::cert::{self, CaClass, LeafRequest};
     use wrapd::config::Mode;
+    use wrapd::enroll::cli::PairCmd;
     use wrapd::identity::RunMode;
     use wrapd::install;
 
@@ -94,6 +95,11 @@ mod cli {
         Cert {
             #[command(subcommand)]
             cmd: CertCmd,
+        },
+        /// Enrollment: list, approve or deny agents pairing with this host (PROTOCOL.md 5.10).
+        Pair {
+            #[command(subcommand)]
+            cmd: PairCmd,
         },
         /// Verify the audit hash chain and seals (PROTOCOL.md 15.9).
         VerifyAudit {
@@ -363,6 +369,7 @@ mod cli {
                 install::uninstall(&opts, dry_run, &mut std::io::stdout().lock())
             }
             Cmd::Cert { cmd } => run_cert(cmd),
+            Cmd::Pair { cmd } => wrapd::enroll::cli::run(cmd),
             Cmd::VerifyAudit { dir } => {
                 let report = wrapd::audit::verify(&dir).context("audit verification failed")?;
                 println!("{report:#?}");

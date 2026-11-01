@@ -501,19 +501,28 @@ namespace WrapSetup
 
     sealed class ConnectionPage : WizardPage
     {
-        TextBox pfx, password, trust, address, port, hostName, relayAddress, relayPort, relayName, details;
-        StatusLine pfxStatus, trustStatus, addressStatus, relayAddressStatus, relayNameStatus, hostStatus, testStatus, saveStatus;
-        RadioButton direct, relay;
-        SystemButton test, next, back, skip, browsePfx, browseTrust;
-        LinkLabel detailsLink;
+        TextBox pfx, password, trust, address, port, hostName, relayAddress, relayPort, relayName, details, pairName, pairToken, pairDetails;
+        StatusLine pfxStatus, trustStatus, addressStatus, relayAddressStatus, relayNameStatus, hostStatus, testStatus, saveStatus, pairNameStatus, pairStatus;
+        RadioButton direct, relay, credPfx, credPair;
+        SystemButton test, next, back, skip, browsePfx, browseTrust, pair, copyToken;
+        LinkLabel detailsLink, pairDetailsLink;
+        Label pairNote;
         readonly List<Control> directRow = new List<Control>();
         readonly List<Control> relayRows = new List<Control>();
+        readonly List<Control> pfxRows = new List<Control>();
+        readonly List<Control> pairRows = new List<Control>();
+        readonly List<Control> tokenRows = new List<Control>();
         Timer debounce;
         Timer passwordPause;
         bool loading;
 
         // A typing pause long enough to check a password without interrupting it.
         const int PasswordPauseMs = 1500;
+
+        // The pairing button names its action, unlike the radio button that chooses pairing;
+        // Q is the one access key free on this page in every state.
+        const string PairIdleText = "Re&quest certificate";
+        const string PairStopText = "Stop re&quest";
 
         public override string Title { get { return "Connect to your WRAP host"; } }
 
@@ -621,7 +630,27 @@ namespace WrapSetup
             h1.Margin = Ui.Pad(0, 0, 0, 4);
             Cell(h1, 0, 3);
             NextRow();
-            Cell(UiKit.FieldLabel(Ui, "&Certificate file:"), 0, 1);
+            FlowLayoutPanel creds = new FlowLayoutPanel();
+            creds.AutoSize = true;
+            creds.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            creds.WrapContents = true;
+            creds.Margin = Ui.Pad(0, 0, 0, 2);
+            creds.Dock = DockStyle.Fill;
+            credPfx = UiKit.Radio(Ui, "I have a certificate &file (.pfx)", !d.UsePairing);
+            credPfx.Margin = Ui.Pad(0, 3, 16, 3);
+            credPfx.Name = "cred-pfx";
+            // Pairing is listen-mode only (5.10): never chosen together with a relay.
+            if (d.Mode == ConnectionMode.Relay) d.UsePairing = false;
+            credPair = UiKit.Radio(Ui, "Pai&r with the host (no certificate file yet)", d.UsePairing);
+            credPair.Margin = Ui.Pad(0, 3, 0, 3);
+            credPair.Name = "cred-pair";
+            creds.Controls.Add(credPfx);
+            creds.Controls.Add(credPair);
+            Cell(creds, 0, 3);
+
+            NextRow();
+            Label pfxLabel = UiKit.FieldLabel(Ui, "&Certificate file:");
+            Cell(pfxLabel, 0, 1);
             pfx = UiKit.Input(Ui, "Certificate file", d.PfxPath);
             pfx.Name = "pfx";
             pfx.HandleCreated += delegate { ShowEnd(pfx); };
@@ -633,12 +662,125 @@ namespace WrapSetup
             browsePfx.MinimumSize = new Size(Ui.Px(80), Ui.Px(25));
             browsePfx.Click += delegate { BrowsePfx(); };
             Cell(browsePfx, 2, 1);
+            pfxRows.Add(pfxLabel); pfxRows.Add(pfx); pfxRows.Add(browsePfx);
             NextRow();
-            Cell(UiKit.FieldLabel(Ui, "Pass&word:"), 0, 1);
+            Label pwLabel = UiKit.FieldLabel(Ui, "Pass&word:");
+            Cell(pwLabel, 0, 1);
             password = UiKit.Input(Ui, "Password", d.Password);
             password.UseSystemPasswordChar = true;
             password.Name = "password";
             Cell(password, 1, 1);
+            pfxRows.Add(pwLabel); pfxRows.Add(password);
+
+            // Pairing (PROTOCOL.md 5.10): a name, the Request certificate button with its status
+            // (and its own details box), then the token to hand to the host's administrator while
+            // setup waits for the approval.
+            NextRow();
+            Label pnLabel = UiKit.FieldLabel(Ui, "A&gent name:");
+            pairName = UiKit.Input(Ui, "Agent name", d.PairName);
+            pairName.Name = "pair-name";
+            pairName.Width = 0;
+            pairName.MaxLength = 64;
+            Cell(pnLabel, 0, 1);
+            Control pnRow = Cell(Inline(Prefix("wrap://agent/"), pairName), 1, 2);
+            pairRows.Add(pnLabel); pairRows.Add(pnRow);
+            pairNameStatus = FieldStatus();
+            pairRows.Add(pairNameStatus);
+            NextRow();
+            TableLayoutPanel pairRow = new TableLayoutPanel();
+            pairRow.ColumnCount = 2;
+            pairRow.RowCount = 1;
+            pairRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            pairRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            pairRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            pairRow.AutoSize = true;
+            pairRow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            pairRow.Dock = DockStyle.Fill;
+            pairRow.Margin = Ui.Pad(0, 4, 0, 2);
+            pairRow.Padding = Padding.Empty;
+            pair = new SystemButton(Ui, PairIdleText);
+            pair.Name = "pair";
+            pair.Margin = Ui.Pad(0, 0, 12, 0);
+            pair.Anchor = AnchorStyles.Left | AnchorStyles.Top;
+            pair.Click += delegate { Pair(); };
+            pairRow.Controls.Add(pair, 0, 0);
+            pairStatus = new StatusLine(Ui);
+            pairStatus.Margin = Ui.Pad(0, 4, 0, 0);
+            pairRow.Controls.Add(pairStatus, 1, 0);
+            pairDetailsLink = new LinkLabel();
+            pairDetailsLink.AutoSize = true;
+            pairDetailsLink.Margin = Ui.Pad(0, 2, 0, 0);
+            pairDetailsLink.LinkColor = SystemColors.HotTrack;
+            pairDetailsLink.ActiveLinkColor = SystemColors.HotTrack;
+            pairDetailsLink.VisitedLinkColor = SystemColors.HotTrack;
+            pairDetailsLink.Name = "pair-details-link";
+            pairDetailsLink.LinkClicked += delegate
+            {
+                M.ShowPairDetails = !M.ShowPairDetails;
+                Refresh();
+                if (M.ShowPairDetails) F.ScrollIntoView(pairDetails);
+            };
+            pairStatus.AddLink(pairDetailsLink);
+            Control pairRowCell = Cell(pairRow, 1, 2);
+            pairRows.Add(pairRowCell);
+            // The details of a failed pairing open right under its status and link.
+            NextRow();
+            pairDetails = new TextBox();
+            pairDetails.Multiline = true;
+            pairDetails.ReadOnly = true;
+            pairDetails.WordWrap = true;
+            pairDetails.ScrollBars = ScrollBars.Vertical;
+            pairDetails.Height = Ui.Px(84);
+            pairDetails.Dock = DockStyle.Fill;
+            pairDetails.Margin = Ui.Pad(0, 4, 0, 4);
+            pairDetails.Name = "pair-details";
+            pairDetails.AccessibleName = "Pairing details";
+            pairDetails.Visible = false;
+            Cell(pairDetails, 1, 2);
+            NextRow();
+            TableLayoutPanel tokenRow = new TableLayoutPanel();
+            tokenRow.ColumnCount = 2;
+            tokenRow.RowCount = 1;
+            tokenRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            tokenRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            tokenRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            tokenRow.AutoSize = true;
+            tokenRow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            tokenRow.Dock = DockStyle.Fill;
+            tokenRow.Margin = Ui.Pad(0, 6, 0, 0);
+            tokenRow.Padding = Padding.Empty;
+            pairToken = new TextBox();
+            pairToken.ReadOnly = true;
+            pairToken.Font = Ui.Token;
+            pairToken.TextAlign = HorizontalAlignment.Center;
+            pairToken.BackColor = SystemColors.Window;
+            pairToken.Dock = DockStyle.Fill;
+            pairToken.Margin = Ui.Pad(0, 0, 8, 0);
+            pairToken.Name = "pair-token";
+            pairToken.AccessibleName = "Pairing token";
+            tokenRow.Controls.Add(pairToken, 0, 0);
+            copyToken = new SystemButton(Ui, "Cop&y");
+            copyToken.Name = "copy-token";
+            copyToken.AccessibleName = "Copy the pairing token";
+            copyToken.Anchor = AnchorStyles.Right | AnchorStyles.Top;
+            copyToken.Margin = Ui.Pad(0, 2, 0, 0);
+            copyToken.MinimumSize = new Size(Ui.Px(80), Ui.Px(25));
+            copyToken.Click += delegate
+            {
+                try { if (!string.IsNullOrEmpty(M.PairToken)) Clipboard.SetText(M.PairToken); }
+                catch (Exception) { }
+            };
+            tokenRow.Controls.Add(copyToken, 1, 0);
+            // The full width: 13 groups of four must stay on one line to be read out loud.
+            Control tokenRowCell = Cell(tokenRow, 0, 3);
+            tokenRows.Add(tokenRowCell);
+            NextRow();
+            pairNote = UiKit.Text(Ui, "");
+            pairNote.Margin = Ui.Pad(0, 4, 0, 2);
+            pairNote.Name = "pair-note";
+            Cell(pairNote, 0, 3);
+            tokenRows.Add(pairNote);
+
             NextRow();
             pfxStatus = new StatusLine(Ui);
             Cell(pfxStatus, 1, 2);
@@ -808,6 +950,9 @@ namespace WrapSetup
                 if (d.PfxPath.Trim().Length > 0) Validate();
             };
             trust.TextChanged += delegate { if (loading) return; d.TrustDir = trust.Text; Debounce(); };
+            credPfx.CheckedChanged += delegate { if (loading || !credPfx.Checked) return; d.UsePairing = false; CredentialChanged(); };
+            credPair.CheckedChanged += delegate { if (loading || !credPair.Checked) return; d.UsePairing = true; CredentialChanged(); };
+            pairName.TextChanged += delegate { if (loading) return; d.PairName = pairName.Text; M.Test = null; if (M.ShowHostProblems) ShowState(); };
             direct.CheckedChanged += delegate { if (loading || !direct.Checked) return; d.Mode = ConnectionMode.Direct; ModeChanged(); };
             relay.CheckedChanged += delegate { if (loading || !relay.Checked) return; d.Mode = ConnectionMode.Relay; ModeChanged(); };
             address.TextChanged += delegate
@@ -869,8 +1014,28 @@ namespace WrapSetup
         void ModeChanged()
         {
             M.Test = null;
+            if (M.Draft.Mode == ConnectionMode.Relay && M.Draft.UsePairing)
+            {
+                // Pairing needs the host's own listen address (5.10): back to the .pfx choice.
+                M.Draft.UsePairing = false;
+                M.Pair = null;
+                loading = true;
+                credPfx.Checked = true;
+                loading = false;
+            }
             ApplyMode();
             Validate();
+        }
+
+        void CredentialChanged()
+        {
+            M.Test = null;
+            M.ShowPasswordError = false;
+            debounce.Stop();
+            passwordPause.Stop();
+            Validate();
+            if (M.Draft.UsePairing) pairName.Focus();
+            else pfx.Focus();
         }
 
         void ApplyMode()
@@ -878,13 +1043,18 @@ namespace WrapSetup
             bool isRelay = M.Draft.Mode == ConnectionMode.Relay;
             foreach (Control c in directRow) c.Visible = !isRelay;
             foreach (Control c in relayRows) c.Visible = isRelay;
+            bool isPair = M.Draft.UsePairing && !isRelay;
+            foreach (Control c in pfxRows) c.Visible = !isPair;
+            foreach (Control c in pairRows) c.Visible = isPair;
+            bool token = isPair && M.Pairing && !string.IsNullOrEmpty(M.PairToken);
+            foreach (Control c in tokenRows) c.Visible = token;
         }
 
         // Re-checks the certificate and the trust folder (fast: no network).
         void Validate()
         {
             ConnectionDraft d = M.Draft;
-            M.Pfx = d.PfxPath.Trim().Length > 0 ? PfxCheck.Validate(d.PfxPath, d.Password) : null;
+            M.Pfx = !d.UsePairing && d.PfxPath.Trim().Length > 0 ? PfxCheck.Validate(d.PfxPath, d.Password) : null;
             M.Trust = TrustCheck.Validate(d.TrustDir, d.Mode == ConnectionMode.Relay);
             ShowState();
         }
@@ -908,11 +1078,36 @@ namespace WrapSetup
             foreach (Control c in boxes) c.AccessibleDescription = spoken;
         }
 
+        // The certificate status is about the chosen option: only that radio button (and the
+        // file and password boxes) carry it, so the other option is not read out with its error.
+        void DescribeCertificate()
+        {
+            bool pairingChosen = M.Draft.UsePairing;
+            Describe(pfxStatus, pfx, password, pairingChosen ? (Control)credPair : credPfx);
+            (pairingChosen ? (Control)credPfx : credPair).AccessibleDescription = null;
+        }
+
         void ShowState()
         {
             ConnectionDraft d = M.Draft;
+            ApplyMode();
+            bool pairing = M.Pairing;
             // Certificate
-            if (M.Pfx != null)
+            if (d.UsePairing)
+            {
+                if (pairing || (M.Pair != null && !M.Pair.Success && d.KeepThumbprint == null))
+                    pfxStatus.Clear();   // the pair button's own status line says what happened
+                else if (d.KeepThumbprint != null && M.SavedCert != null && M.JustPaired)
+                    pfxStatus.Set(M.SavedCert.State == CheckState.Ok ? ItemState.Done : UiKit.FromCheck(M.SavedCert.State),
+                        "Paired: " + M.SavedCert.Message + ". The key stays in your key store; nothing needs to be copied.");
+                else if (d.KeepThumbprint != null && M.SavedCert != null)
+                    pfxStatus.Set(M.SavedCert.State == CheckState.Ok ? ItemState.Done : UiKit.FromCheck(M.SavedCert.State),
+                        "Using your current certificate " + M.SavedCert.Message + ". Pair to replace it with a new one.");
+                else
+                    pfxStatus.Set(ItemState.Info, "Pairing makes a key on this computer and asks the host for a certificate for it; " +
+                        "the host's administrator approves it with a token setup shows you. Fill in the trust folder and the host first.");
+            }
+            else if (M.Pfx != null)
             {
                 if (M.Pfx.WrongPassword && !M.ShowPasswordError && !M.Pfx.NeedsPassword)
                     pfxStatus.Set(ItemState.Info, "Type the password for this file.");   // still typing
@@ -924,10 +1119,37 @@ namespace WrapSetup
                 pfxStatus.Set(M.SavedCert.State == CheckState.Ok ? ItemState.Done : UiKit.FromCheck(M.SavedCert.State),
                     "Using your current certificate " + M.SavedCert.Message + ". Choose a .pfx file to replace it.");
             }
+            else if (d.Mode == ConnectionMode.Relay)
+            {
+                pfxStatus.Set(ItemState.Info, "Choose the .pfx file you received from your WRAP administrator. " + PairingResult.RelaySummary);
+            }
             else
             {
                 pfxStatus.Set(ItemState.Info, "Choose the .pfx file you received from your WRAP administrator.");
             }
+            // Pairing: the name, the button's status and the token while waiting.
+            if (d.UsePairing && M.ShowHostProblems && !Names.IsValid(d.PairName.Trim()))
+                pairNameStatus.Set(ItemState.Failed, "Enter a name for this agent: letters, digits, dot, dash and underscore (1 to 64 characters).");
+            else
+                pairNameStatus.Clear();
+            ConnectionProfile pp = d.ToProfile();
+            if (pairing)
+            {
+                if (M.CancelPair) pairStatus.SetBusy("Stopping...");
+                else if (string.IsNullOrEmpty(M.PairToken)) pairStatus.SetBusy("Asking " + pp.HostUri + " " + pp.Where + " for a certificate...");
+                else pairStatus.SetBusy("Waiting for the administrator of " + pp.HostUri + " to approve the token (up to " + (PairingRunner.TimeoutSec / 60) + " minutes)...");
+            }
+            else if (M.Pair != null && !M.Pair.Success)
+            {
+                pairStatus.Set(M.Pair.Cancelled ? ItemState.Info : ItemState.Failed, M.Pair.Summary);
+            }
+            else
+            {
+                pairStatus.Clear();
+            }
+            pairToken.Text = M.PairToken ?? "";
+            pairNote.Text = "Give this token to the administrator of " + pp.HostUri + ": they approve it on the host with \"wrapd pair approve\" " +
+                "and the token. Setup finishes by itself once they have. The token works once, for this request only.";
             // Trust files
             TrustCheck t = M.Trust;
             if (t == null || t.State == CheckState.Empty)
@@ -957,14 +1179,21 @@ namespace WrapSetup
             }
             // (A local, not detailsLink.Visible: that reads false until the page is on screen.)
             bool hasDetails = !busy && M.Test != null && !M.Test.Cancelled && !string.IsNullOrEmpty(M.Test.Details);
+            bool hasPairDetails = !pairing && d.UsePairing && d.Mode != ConnectionMode.Relay && M.Pair != null && !M.Pair.Success && !M.Pair.Cancelled && !string.IsNullOrEmpty(M.Pair.Details);
             detailsLink.Visible = hasDetails;
             detailsLink.Text = M.ShowTestDetails ? "Hide details" : "Show details";
             details.Visible = hasDetails && M.ShowTestDetails;
-            details.Text = M.Test != null ? (M.Test.Details ?? "").Replace("\r\n", "\n").Replace("\n", "\r\n") : "";
+            details.Text = (hasDetails ? M.Test.Details ?? "" : "").Replace("\r\n", "\n").Replace("\n", "\r\n");
+            pairDetailsLink.Visible = hasPairDetails;
+            pairDetailsLink.Text = M.ShowPairDetails ? "Hide details" : "Show details";
+            pairDetails.Visible = hasPairDetails && M.ShowPairDetails;
+            pairDetails.Text = (hasPairDetails ? M.Pair.Details ?? "" : "").Replace("\r\n", "\n").Replace("\n", "\r\n");
             if (string.IsNullOrEmpty(M.SaveError)) saveStatus.Clear();
             else saveStatus.Set(ItemState.Failed, M.SaveError);
 
-            Describe(pfxStatus, pfx, password);
+            DescribeCertificate();
+            Describe(pairNameStatus, pairName);
+            Describe(pairStatus, pair);
             Describe(trustStatus, trust);
             Describe(addressStatus, address, port);
             Describe(relayAddressStatus, relayAddress, relayPort);
@@ -972,14 +1201,21 @@ namespace WrapSetup
             Describe(hostStatus, hostName);
             Describe(testStatus, test);
 
-            foreach (Control c in new Control[] { pfx, password, trust, browsePfx, browseTrust, direct, relay, address, port, hostName, relayAddress, relayPort, relayName })
-                c.Enabled = !busy;
-            // While testing, the test button stops the test (so does Esc).
-            test.Enabled = !busy || !M.CancelTest;
+            bool anyBusy = busy || pairing;
+            foreach (Control c in new Control[] { pfx, password, trust, browsePfx, browseTrust, direct, relay, address, port, hostName, relayAddress, relayPort, relayName, credPfx, credPair, pairName })
+                c.Enabled = !anyBusy;
+            // Pairing runs over the host's own listen address only (5.10).
+            if (d.Mode == ConnectionMode.Relay) credPair.Enabled = false;
+            // While testing, the test button stops the test (so does Esc); while pairing, the
+            // pair button stops the pairing.
+            test.Enabled = !pairing && (!busy || !M.CancelTest);
             test.Text = busy ? (M.CancelTest ? "Stopping..." : "S&top test") : "Test connect&ion";
-            if (next != null) next.Enabled = !busy;
-            if (skip != null) skip.Enabled = !busy;
-            if (back != null) back.Enabled = !busy;
+            pair.Enabled = !busy && (!pairing || !M.CancelPair);
+            pair.Text = pairing ? (M.CancelPair ? "Stopping..." : PairStopText) : PairIdleText;
+            copyToken.Enabled = !string.IsNullOrEmpty(M.PairToken);
+            if (next != null) next.Enabled = !anyBusy;
+            if (skip != null) skip.Enabled = !anyBusy;
+            if (back != null) back.Enabled = !anyBusy;
         }
 
         public override void Refresh()
@@ -1066,12 +1302,26 @@ namespace WrapSetup
                 : (d.KeepThumbprint != null && M.SavedCert != null && M.SavedCert.State != CheckState.Error);
             if (!certOk)
             {
+                if (d.UsePairing)
+                {
+                    pfxStatus.Set(ItemState.Failed, "Click Request certificate to pair with the host first, or choose \"I have a certificate file\" and pick your .pfx.");
+                    DescribeCertificate();
+                    pair.Focus();
+                    return false;
+                }
                 if (M.Pfx == null) pfxStatus.Set(ItemState.Failed, "Choose your agent certificate (.pfx file) first.");
                 else if (M.Pfx.NeedsPassword) pfxStatus.Set(ItemState.Failed, "Enter the password for this certificate file in the Password box.");
-                Describe(pfxStatus, pfx, password);
+                DescribeCertificate();
                 (M.Pfx != null && M.Pfx.WrongPassword ? password : pfx).Focus();
                 return false;
             }
+            return TrustAndHostReady();
+        }
+
+        // The trust folder and the host fields, which both the connection test and pairing need.
+        bool TrustAndHostReady()
+        {
+            ConnectionDraft d = M.Draft;
             if (M.Trust == null || M.Trust.State != CheckState.Ok)
             {
                 if (M.Trust == null || M.Trust.State == CheckState.Empty) trustStatus.Set(ItemState.Failed, "Choose the folder with your trust files first.");
@@ -1101,6 +1351,35 @@ namespace WrapSetup
             F.StartTest();
         }
 
+        // Everything pairing needs: a valid name, the trust folder and the host fields.
+        bool ReadyForPairing()
+        {
+            debounce.Stop();
+            passwordPause.Stop();
+            Validate();
+            M.ShowHostProblems = true;
+            ShowState();
+            if (!Names.IsValid(M.Draft.PairName.Trim()))
+            {
+                pairName.Focus();
+                return false;
+            }
+            return TrustAndHostReady();
+        }
+
+        void Pair()
+        {
+            if (M.Pairing)
+            {
+                M.CancelPair = true;
+                ShowState();
+                return;
+            }
+            if (!ReadyForPairing()) return;
+            M.SaveError = null;
+            F.StartPairing();
+        }
+
         void Next()
         {
             if (!Ready()) return;
@@ -1123,13 +1402,16 @@ namespace WrapSetup
 
         public override void Shown()
         {
-            if (M.Draft.PfxPath.Length == 0 && M.Draft.KeepThumbprint == null) pfx.Focus();
+            if (M.Pairing) pair.Focus();
+            else if (M.Draft.UsePairing && M.Draft.KeepThumbprint == null) pairName.Focus();
+            else if (M.Draft.PfxPath.Length == 0 && M.Draft.KeepThumbprint == null) pfx.Focus();
             else address.Focus();
         }
 
         public override void Escape()
         {
             if (M.Testing) { M.CancelTest = true; ShowState(); return; }
+            if (M.Pairing) { M.CancelPair = true; ShowState(); return; }
             if (M.ConnectionHasBack) F.Close();   // from the maintenance page: Cancel
             else F.SkipConnection();
         }

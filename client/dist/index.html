@@ -55,11 +55,11 @@
   </div>
 
   <h2>Install</h2>
-  <p>Have your agent certificate (<code>.pfx</code>, with its password) and the trust folder with <code>root.crt</code> and <code>hosts-ca.crt</code> ready. Both come from your WRAP administrator and are not offered here.</p>
+  <p>Have the trust folder with <code>root.crt</code> and <code>hosts-ca.crt</code> ready; it comes from your WRAP administrator and is not offered here. Your agent certificate is either made during setup by <b>pairing</b> with the host, or a <code>.pfx</code> file (with its password) the administrator gave you.</p>
   <ol>
     <li>Run <code>wrap-client-setup.exe</code>. It is not code-signed, so SmartScreen may ask first: choose <b>More info</b>, then <b>Run anyway</b>.</li>
     <li>Choose <b>Just for me</b> (no administrator rights needed) or <b>All users of this computer</b> (Windows asks for permission). Keep <b>Allow Windows PowerShell to load installed modules</b> ticked: Windows PowerShell 5.1 blocks modules by default.</li>
-    <li>On <b>Connect to your WRAP host</b>, choose the <code>.pfx</code> and enter its password, choose the trust folder, enter the host's address and name, and click <b>Test connection</b>. Setup checks everything as you type and explains any problem in plain words. <b>Next</b> imports the certificate into your certificate store and remembers the connection; the password is not stored.</li>
+    <li>On <b>Connect to your WRAP host</b>, choose the trust folder and enter the host's address and name. Then either choose <b>Pair with the host (no certificate file yet)</b>, check the agent name and click <b>Request certificate</b>: setup makes a key on this computer (it never leaves it) and shows a pairing token; read or copy it to the host's administrator, who approves it on the host with <code>wrapd pair approve &lt;token&gt;</code>, and setup finishes by itself (up to 15 minutes). Pairing needs the host's own address; through a relay, use a <code>.pfx</code>. Or choose <b>I have a certificate file (.pfx)</b>, pick the file and enter its password. Click <b>Test connection</b>; setup checks everything as you type and explains any problem in plain words. <b>Next</b> remembers the connection, with the certificate in your certificate store; neither the password nor the token is stored.</li>
     <li>Open <b>WRAP Shell</b> from the Start menu: PowerShell, already connected to your host.</li>
   </ol>
   <p>Used the earlier console installer? Run this setup: it finds that copy and offers <b>Finish installing</b> (adds WRAP Shell and the Start menu shortcuts) or <b>Install just for me</b>.</p>
@@ -67,12 +67,13 @@
   <p class="note">With the zip instead: extract it, run <code>Get-ChildItem .\WrapClient -Recurse | Unblock-File</code>, then <code>Import-Module .\WrapClient\WrapClient.psd1</code>.</p>
 
   <h2>Connect by hand</h2>
-  <p>WRAP Shell does this for you. In any other PowerShell window:</p>
+  <p>WRAP Shell does this for you. In any other PowerShell window, pairing first when you have no certificate yet:</p>
 <pre>Import-Module WrapClient
-$s = Connect-WrapSession -Host &lt;host&gt;:9727 -HostUri wrap://host/&lt;name&gt; `
-    -Certificate C:\agent\&lt;you&gt;.pfx -CertificatePassword (Read-Host -AsSecureString) `
-    -TrustRoot C:\agent\trust
+$e = Request-WrapEnrollment -Host &lt;host&gt;:9727 -HostUri wrap://host/&lt;name&gt; -TrustRoot C:\agent\trust -PassThru
+# ... shows the token; the host's administrator runs: wrapd pair approve &lt;token&gt;
+$s = Connect-WrapSession -Host &lt;host&gt;:9727 -HostUri wrap://host/&lt;name&gt; -Certificate $e.Thumbprint -TrustRoot C:\agent\trust
 Invoke-RemoteExecute -Shell cmd -Command 'hostname'</pre>
+  <p>With a <code>.pfx</code> file instead: <code>-Certificate C:\agent\&lt;you&gt;.pfx -CertificatePassword (Read-Host -AsSecureString)</code>.</p>
   <p class="meta">Every cmdlet has <code>Get-Help &lt;cmdlet&gt; -Full</code>.</p>
 </main>
 </body>

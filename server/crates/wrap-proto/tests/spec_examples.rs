@@ -85,6 +85,18 @@ where
     typed
 }
 
+/// The member names of a JSON object, sorted.
+fn keys(v: &Value) -> Vec<&str> {
+    let mut k: Vec<&str> = v
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    k.sort_unstable();
+    k
+}
+
 fn envelope_examples() -> Vec<(&'static str, u32, Envelope)> {
     EXAMPLES
         .iter()
@@ -510,6 +522,60 @@ fn every_envelope_example_body_matches_its_typed_message() {
                 assert_eq!(r.relay_audit_seq, 911);
                 "relay_seal.res"
             }
+            // Enrollment (5.10): pre-authentication operations on a connection without a session;
+            // the bodies are wrapd's, so they are checked field by field here.
+            (Kind::Req, "enroll", _, _) => {
+                assert!(
+                    env.sid.is_none(),
+                    "{what}: no sid on an enrollment connection"
+                );
+                assert_eq!(keys(body), ["client", "csr", "name", "token"], "{what}");
+                assert!(body["csr"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("-----BEGIN CERTIFICATE REQUEST-----\n"));
+                let token: String = body["token"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .filter(|c| *c != '-')
+                    .collect();
+                assert_eq!(token.len(), 52, "{what}: 32 bytes as unpadded base32");
+                assert!(token.chars().all(|c| matches!(c, 'A'..='Z' | '2'..='7')));
+                "enroll.req"
+            }
+            (Kind::Res, "enroll", _, Some(true)) => {
+                assert!(env.sid.is_none(), "{what}");
+                assert_eq!(body["status"], "pending");
+                assert_eq!(body["request_id"].as_str().unwrap().len(), 32);
+                assert_eq!(
+                    body["poll_after_ms"].as_u64(),
+                    Some(limits::ENROLL_POLL_AFTER_MS)
+                );
+                assert_eq!(
+                    body["expires_ms"].as_i64().unwrap() - env.ts,
+                    i64::try_from(limits::ENROLL_PENDING_TTL_MS).unwrap(),
+                    "{what}: pending TTL of table 18"
+                );
+                assert_eq!(body["host"], "wrap://host/build-07");
+                "enroll.res"
+            }
+            (Kind::Req, "enroll_poll", _, _) => {
+                assert!(env.sid.is_none(), "{what}");
+                assert_eq!(keys(body), ["token"], "{what}");
+                "enroll_poll.req"
+            }
+            (Kind::Res, "enroll_poll", _, Some(true)) => {
+                assert!(env.sid.is_none(), "{what}");
+                assert_eq!(body["status"], "issued");
+                assert!(body["cert"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("-----BEGIN CERTIFICATE-----\n"));
+                assert_eq!(body["principal"], "wrap://agent/ws-01");
+                assert!(body["not_after_ms"].as_i64().unwrap() > env.ts);
+                "enroll_poll.res"
+            }
             (Kind::Res, _, _, Some(false)) => {
                 let err = env.err.as_ref().unwrap();
                 assert_eq!(err.code, ErrorCode::PathDenied);
@@ -527,6 +593,10 @@ fn every_envelope_example_body_matches_its_typed_message() {
     }
     // Every verb's request and response, every event, and every relay message appeared.
     for required in [
+        "enroll.req",
+        "enroll.res",
+        "enroll_poll.req",
+        "enroll_poll.res",
         "hello.req",
         "hello.res",
         "execute.req",

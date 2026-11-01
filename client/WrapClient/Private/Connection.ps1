@@ -33,12 +33,13 @@ function Get-WrapUriName {
 function New-WrapSslClientStream {
     <#
         Build an SslStream over $Inner and run the client handshake, validating the
-        peer with a per-connection callback from New-WrapValidationCallback.
+        peer with a per-connection callback from New-WrapValidationCallback. Without
+        -ClientCertificate the connection presents none: an enrollment connection (5.10).
     #>
     param(
         [Parameter(Mandatory)][System.IO.Stream]$Inner,
         [Parameter(Mandatory)][hashtable]$ValidationConfig,
-        [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$ClientCertificate,
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$ClientCertificate,
         [Parameter(Mandatory)][string]$TargetHost,
         [int]$TimeoutMs = 60000
     )
@@ -46,7 +47,7 @@ function New-WrapSslClientStream {
     $selection = New-WrapCertSelectionCallback -Certificate $ClientCertificate
     $ssl = New-Object System.Net.Security.SslStream($Inner, $false, $validator.Callback, $selection)
     $cc = New-Object System.Security.Cryptography.X509Certificates.X509CertificateCollection
-    [void]$cc.Add($ClientCertificate)
+    if ($ClientCertificate) { [void]$cc.Add($ClientCertificate) }
     try { $Inner.ReadTimeout = $TimeoutMs; $Inner.WriteTimeout = $TimeoutMs } catch { }
     # Synchronous handshake (17.1 rule 8).
     try {

@@ -141,6 +141,14 @@ namespace WrapSetup
         public static ProcessResult Run(string exe, string arguments, string stdin, int timeoutMs,
             IDictionary<string, string> env, Func<bool> cancelled, Action requestStop, int graceMs)
         {
+            return Run(exe, arguments, stdin, timeoutMs, env, cancelled, requestStop, graceMs, null);
+        }
+
+        // As above; `onLine` sees every line of standard output as it arrives (on a thread pool
+        // thread, while the child still runs), for a script that reports before it finishes.
+        public static ProcessResult Run(string exe, string arguments, string stdin, int timeoutMs,
+            IDictionary<string, string> env, Func<bool> cancelled, Action requestStop, int graceMs, Action<string> onLine)
+        {
             ProcessStartInfo psi = new ProcessStartInfo(exe, arguments);
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
@@ -169,7 +177,12 @@ namespace WrapSetup
                 p.StartInfo = psi;
                 p.OutputDataReceived += delegate(object s, DataReceivedEventArgs a)
                 {
-                    if (a.Data != null) lock (outText) outText.AppendLine(a.Data);
+                    if (a.Data == null) return;
+                    lock (outText) outText.AppendLine(a.Data);
+                    if (onLine != null)
+                    {
+                        try { onLine(a.Data); } catch (Exception) { }
+                    }
                 };
                 p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs a)
                 {

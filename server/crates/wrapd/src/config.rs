@@ -152,6 +152,9 @@ pub struct Config {
     /// `[service]`.
     #[serde(default)]
     pub service: ServiceCfg,
+    /// `[enroll]`: client-initiated pairing (5.10); listen mode only.
+    #[serde(default)]
+    pub enroll: EnrollCfg,
 }
 
 /// `[host]` (16.14).
@@ -480,6 +483,33 @@ impl Default for ServiceCfg {
     }
 }
 
+/// `[enroll]` (16.14, 5.10): client-initiated pairing over the listen port. `enabled = true` in
+/// relay or direct-dial mode is a startup error.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EnrollCfg {
+    /// Whether a connection without a client certificate is admitted as an enrollment connection.
+    /// Default false.
+    pub enabled: bool,
+    /// Pending requests kept at once (5.10): ≥ 1. Default 16.
+    pub max_pending: u32,
+    /// How long a pending request waits for approval (5.10): ≥ 10 000. Default 900 000.
+    pub pending_ttl_ms: u64,
+    /// How long an issued certificate waits to be picked up (5.10): ≥ 10 000. Default 3 600 000.
+    pub pickup_ttl_ms: u64,
+}
+
+impl Default for EnrollCfg {
+    fn default() -> Self {
+        EnrollCfg {
+            enabled: false,
+            max_pending: limits::ENROLL_MAX_PENDING,
+            pending_ttl_ms: limits::ENROLL_PENDING_TTL_MS,
+            pickup_ttl_ms: limits::ENROLL_PICKUP_TTL_MS,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Table-18 Min / Max bounds that `wrap_proto::limits` does not carry as named constants. Each is
 // the Min / Max column of the row named in the comment; defaults are never spelled here.
@@ -537,6 +567,8 @@ const CRL_RELOAD_MS_MIN: u64 = 60_000;
 const DRAIN_BUDGET_MS_MIN: u64 = 5_000;
 /// Table 18 drain budget maximum: the preshutdown timeout the installer registers.
 const DRAIN_BUDGET_MS_MAX: u64 = limits::PRESHUTDOWN_TIMEOUT_MS;
+/// Table 18 enrollment TTL minimum (`enroll.pending_ttl_ms`, `enroll.pickup_ttl_ms`).
+const ENROLL_TTL_MS_MIN: u64 = 10_000;
 
 fn out_of_range<T: fmt::Display>(
     key: &'static str,
@@ -647,6 +679,7 @@ impl Config {
         self.validate_limits()?;
         self.validate_tls()?;
         self.validate_audit_service()?;
+        self.validate_enroll()?;
         self.resolve_paths();
         Ok(())
     }
@@ -929,6 +962,33 @@ impl Config {
         Ok(())
     }
 
+    fn validate_enroll(&self) -> Result<(), ConfigError> {
+        let e = &self.enroll;
+        if e.enabled && self.host.mode != Mode::Listen {
+            return Err(invalid(
+                "enroll.enabled",
+                format!(
+                    "enrollment runs over the listen port only (5.10); host.mode = \"{}\"",
+                    self.host.mode
+                ),
+            ));
+        }
+        check_range("enroll.max_pending", e.max_pending, 1, None)?;
+        check_range(
+            "enroll.pending_ttl_ms",
+            e.pending_ttl_ms,
+            ENROLL_TTL_MS_MIN,
+            None,
+        )?;
+        check_range(
+            "enroll.pickup_ttl_ms",
+            e.pickup_ttl_ms,
+            ENROLL_TTL_MS_MIN,
+            None,
+        )?;
+        Ok(())
+    }
+
     fn resolve_paths(&mut self) {
         let data_dir = self.host.data_dir.clone();
         let t = &mut self.tls;
@@ -1061,6 +1121,12 @@ retention_days   = 90                       # read by the WRAP Audit Retention t
 [service]
 allow_service_run_as = false                # 13.3, 16.2
 drain_budget_ms      = 20000                # 16.10
+
+[enroll]                                    # client-initiated pairing (5.10); listen mode only
+enabled        = false                      # true: a connection without a client certificate may send enroll / enroll_poll
+max_pending    = 16                         # pending requests kept at once
+pending_ttl_ms = 900000                     # a request waits this long for `wrapd pair approve`
+pickup_ttl_ms  = 3600000                    # an issued certificate waits this long to be picked up
 "#;
 
 #[cfg(test)]
@@ -1080,6 +1146,7 @@ mod tests {
             assert_eq!(cfg.limits, LimitsCfg::default());
             assert_eq!(cfg.audit, AuditCfg::default());
             assert_eq!(cfg.service, ServiceCfg::default());
+            assert_eq!(cfg.enroll, EnrollCfg::default());
             let expected_tls = TlsCfg {
                 relays_ca: Some(PathBuf::from(DEFAULT_RELAYS_CA)),
                 root: Some(PathBuf::from(DEFAULT_ROOT)),
@@ -1494,6 +1561,63 @@ mod tests {
         std::fs::write(&file, Config::example(Mode::Listen)).unwrap();
         let cfg = Config::load(&file).unwrap();
         assert_eq!(cfg.mode(), Mode::Listen);
+    }
+
+    #[test]
+    fn enroll_table_is_listen_mode_only_and_range_checked() {
+        // Absent: disabled with the table-18 defaults.
+        let cfg = Config::parse(&minimal("listen", "[listen]")).unwrap();
+        assert_eq!(cfg.enroll, EnrollCfg::default());
+        assert!(!cfg.enroll.enabled);
+        // Enabled in listen mode is fine; the other keys keep their defaults.
+        let cfg = Config::parse(&minimal("listen", "[listen]\n[enroll]\nenabled = true")).unwrap();
+        assert!(cfg.enroll.enabled);
+        assert_eq!(cfg.enroll.max_pending, limits::ENROLL_MAX_PENDING);
+        assert_eq!(cfg.enroll.pending_ttl_ms, limits::ENROLL_PENDING_TTL_MS);
+        assert_eq!(cfg.enroll.pickup_ttl_ms, limits::ENROLL_PICKUP_TTL_MS);
+        // Enabled in relay or direct-dial mode is a startup error (5.10).
+        for text in [
+            "[host]\nmode = \"relay\"\n[relay]\naddr=\"a:1\"\nuri=\"wrap://relay/x\"\n[enroll]\nenabled = true\n",
+            "[host]\nmode = \"direct_dial\"\n[[direct_dial.endpoints]]\naddr=\"a:1\"\nprincipal=\"wrap://agent/x\"\n[enroll]\nenabled = true\n",
+        ] {
+            assert!(
+                matches!(
+                    Config::parse(text),
+                    Err(ConfigError::Invalid {
+                        key: "enroll.enabled",
+                        ..
+                    })
+                ),
+                "{text}"
+            );
+        }
+        // A disabled table is allowed in every mode.
+        Config::parse(
+            "[host]\nmode = \"relay\"\n[relay]\naddr=\"a:1\"\nuri=\"wrap://relay/x\"\n[enroll]\nenabled = false\n",
+        )
+        .unwrap();
+        // Ranges.
+        for (table, key) in [
+            ("[listen]\n[enroll]\nmax_pending = 0", "enroll.max_pending"),
+            (
+                "[listen]\n[enroll]\npending_ttl_ms = 9999",
+                "enroll.pending_ttl_ms",
+            ),
+            (
+                "[listen]\n[enroll]\npickup_ttl_ms = 1",
+                "enroll.pickup_ttl_ms",
+            ),
+        ] {
+            match Config::parse(&minimal("listen", table)) {
+                Err(ConfigError::OutOfRange { key: k, .. }) => assert_eq!(k, key, "{table}"),
+                other => panic!("{table}: expected OutOfRange {key}, got {other:?}"),
+            }
+        }
+        // Unknown keys are refused like everywhere else.
+        assert!(matches!(
+            Config::parse(&minimal("listen", "[listen]\n[enroll]\nenable = true")),
+            Err(ConfigError::Parse(_))
+        ));
     }
 
     #[test]

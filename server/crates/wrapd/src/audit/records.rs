@@ -108,6 +108,27 @@ pub enum AuthFailReason {
     PreauthLimit,
     /// Direct-dial endpoint principal mismatch (4.2).
     EndpointPrincipal,
+    /// A connection without a client certificate sent something other than one `enroll` /
+    /// `enroll_poll` request (5.10).
+    EnrollOnly,
+}
+
+/// `enroll.phase` (15.5, 5.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnrollPhase {
+    /// A new pending request was stored (written by the service).
+    Requested,
+    /// `wrapd pair approve` signed the request (written by the service when it next observes
+    /// the issued record: at pickup or when the pickup window lapsed).
+    Issued,
+    /// `wrapd pair deny` refused the request (written by the service when it next observes the
+    /// marker: at the poll that reports it or when it lapsed).
+    Denied,
+    /// A pending request, an issued certificate or a denial lapsed unobserved.
+    Expired,
+    /// The agent picked the issued certificate up (one time, 5.10).
+    PickedUp,
 }
 
 /// `session_close.reason` (15.5).
@@ -618,6 +639,24 @@ pub struct Rotate {
     pub next_file: Option<String>,
 }
 
+/// `enroll` (15.5, 5.10): one record per phase of a pairing request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Enroll {
+    /// Which step this record marks.
+    pub phase: EnrollPhase,
+    /// The pending request id (32 hex).
+    pub request_id: String,
+    /// The requested agent name (5.3).
+    pub name: String,
+    /// SHA-256 of the CSR SubjectPublicKeyInfo DER, lowercase hex.
+    pub key_fp: String,
+    /// Where the request came from.
+    pub peer: PeerInfo,
+    /// `wrap://agent/<name>`, once a certificate carries it (`issued`, `picked_up`); `null`
+    /// before.
+    pub principal: Option<wrap_proto::uri::WrapUri>,
+}
+
 /// `scratch_tamper` (15.5, 12.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScratchTamper {
@@ -670,10 +709,12 @@ pub enum Record {
     Rotate(Rotate),
     /// `scratch_tamper`.
     ScratchTamper(ScratchTamper),
+    /// `enroll`.
+    Enroll(Enroll),
 }
 
 /// The closed set of record `type` values (15.2, schema `audit_record_type`).
-pub const RECORD_TYPES: [&str; 17] = [
+pub const RECORD_TYPES: [&str; 18] = [
     "service_start",
     "service_stop",
     "unclean_shutdown",
@@ -691,6 +732,7 @@ pub const RECORD_TYPES: [&str; 17] = [
     "countersign",
     "rotate",
     "scratch_tamper",
+    "enroll",
 ];
 
 fn fields<T: Serialize>(value: &T) -> Map<String, Value> {
@@ -730,6 +772,7 @@ impl Record {
             Record::Countersign(_) => "countersign",
             Record::Rotate(_) => "rotate",
             Record::ScratchTamper(_) => "scratch_tamper",
+            Record::Enroll(_) => "enroll",
         }
     }
 
@@ -754,6 +797,7 @@ impl Record {
             Record::Countersign(r) => fields(r),
             Record::Rotate(r) => fields(r),
             Record::ScratchTamper(r) => fields(r),
+            Record::Enroll(r) => fields(r),
         };
         map.insert(
             "type".to_owned(),

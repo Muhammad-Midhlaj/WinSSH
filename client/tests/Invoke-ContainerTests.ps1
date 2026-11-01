@@ -75,7 +75,8 @@ foreach ($h in 'listen', 'relay', 'direct_dial') {
 if ($failures -gt 0) {
     Get-ChildItem $root -Filter *.err.log | ForEach-Object { Write-Host "--- $($_.Name)"; Get-Content $_.FullName -Tail 40 }
 }
-foreach ($id in @($envInfo.Hosts.relay.Pid, $envInfo.Hosts.direct_dial.Pid, $envInfo.Hosts.listen.Pid, $envInfo.RelayPid)) {
+$noEnrollPid = if ($envInfo.Hosts.PSObject.Properties['listen_noenroll']) { $envInfo.Hosts.listen_noenroll.Pid } else { $null }
+foreach ($id in @($envInfo.Hosts.relay.Pid, $envInfo.Hosts.direct_dial.Pid, $envInfo.Hosts.listen.Pid, $noEnrollPid, $envInfo.RelayPid)) {
     if ($id) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
 }
 if ($envInfo.Hosts.listen.Installed) {

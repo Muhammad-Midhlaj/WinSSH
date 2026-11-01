@@ -229,6 +229,20 @@ pub const RELAY_FIRST_FRAME_MS: u64 = 5_000;
 pub const RELAY_IDLE_MS: u64 = 1_800_000;
 /// Table 18 "command line length": maximum UTF-16 code units of `lpCommandLine` (9.2).
 pub const MAX_CMDLINE_UTF16: usize = 32_767;
+/// Table 18 "enrollment pending requests": `enroll.max_pending` (5.10).
+pub const ENROLL_MAX_PENDING: u32 = 16;
+/// Table 18 "enrollment pending TTL": `enroll.pending_ttl_ms` (5.10).
+pub const ENROLL_PENDING_TTL_MS: u64 = 900_000;
+/// Table 18 "enrollment pickup TTL": `enroll.pickup_ttl_ms` (5.10).
+pub const ENROLL_PICKUP_TTL_MS: u64 = 3_600_000;
+/// Table 18 "enrollment poll interval": `poll_after_ms` of the `enroll` response (5.10).
+pub const ENROLL_POLL_AFTER_MS: u64 = 3_000;
+/// Table 18 "enrollment replace cooldown" (5.10, 12.8): a new `enroll` for a key whose pending
+/// request arrived less than this long ago is `limit_exceeded`, so a sender without a
+/// certificate cannot make the host rewrite the store and append audit records on every connect.
+pub const ENROLL_REPLACE_COOLDOWN_MS: u64 = 60_000;
+/// Table 18 "enrollment token": random bytes of a pairing token (5.10); 52 base32 characters.
+pub const ENROLL_TOKEN_BYTES: usize = 32;
 
 #[cfg(test)]
 mod tests {

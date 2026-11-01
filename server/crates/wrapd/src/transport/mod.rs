@@ -118,6 +118,22 @@ async fn accept_and_serve<IO>(
         }
         Ok(Ok(s)) => s,
     };
+    if stream.get_ref().1.peer_certificates().is_none() {
+        // 5.10: no client certificate. Only possible with `enroll.enabled` (the verifier
+        // requires one otherwise); the connection stays pre-auth (12.8, `preauth` held) and
+        // may carry exactly one enroll / enroll_poll request.
+        match ctx.enroll.clone() {
+            Some(store) => {
+                crate::enroll::serve(Arc::clone(&ctx), stream, peer, store).await;
+            }
+            None => {
+                tracing::warn!(ip = %peer.ip, "handshake without a client certificate while enrollment is disabled; closing");
+                audit_fail(&ctx, peer, AuthFailReason::Chain);
+            }
+        }
+        drop(preauth);
+        return;
+    }
     // Authenticated at the TLS layer: the connection no longer counts as pre-auth.
     drop(preauth);
     crate::session::serve(ctx, stream, peer, endpoint).await;

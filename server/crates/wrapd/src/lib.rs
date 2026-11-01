@@ -10,6 +10,7 @@
 pub mod audit;
 pub mod cert;
 pub mod config;
+pub mod enroll;
 pub mod identity;
 pub mod ledger;
 pub mod output;

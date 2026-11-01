@@ -464,18 +464,79 @@ The host trusts Agents-CA directly, so the agent needs to present only the leaf;
 
 ### 5.10 Enrollment and rotation
 
-Enrollment is out of band. The repository ships `wrapd cert` (built on `rcgen`):
+**CA, host and relay material** is issued out of band with `wrapd cert` (built on `rcgen`):
 
 | Command | Produces |
 |---|---|
 | `wrapd cert init-root --name <deployment>` | Root key + certificate (keep offline) |
 | `wrapd cert issue-ca --class hosts\|agents\|relays` | the three intermediates |
 | `wrapd cert issue-host --name <n>` | host leaf with SAN `wrap://host/<n>`, both EKUs, PKCS#8 key |
-| `wrapd cert issue-agent --name <n> --days 7 --pfx <file>` | agent leaf, PFX export (max `--days 30`) |
 | `wrapd cert issue-relay --name <n>` | relay leaf |
+| `wrapd cert issue-agent --name <n> --days 7 --pfx <file>` | agent leaf, PFX export (max `--days 30`): the **manual** alternative to pairing for an agent that cannot reach the host before it has a certificate |
 | `wrapd cert crl --class agents --revoke <serial>...` | CRL for the class |
 
-Renewal is re-issuance. The host watches `host.key`/`host.crt`/`agents.crl` and hot-reloads; connections already established keep their old session keys; new handshakes use the new material. Agent renewal replaces the PFX; the principal (SAN URI) is unchanged, so sessions can be resumed and ledger entries retried with the new certificate (ledger and session ownership key on the principal, never on `fp`). When agent pins are used, the new `fp` is added to the pin set before the new certificate is deployed.
+**Agent enrollment (pairing).** An agent normally obtains its certificate from the host it will talk to, over the listen port, without a key or PFX file copied by hand: the private key is generated on the agent and never leaves it; the host signs only the agent's public key; a one-time **pairing token** shown to the person at the agent and typed by the host administrator ties the two together; and access is granted only by an explicit policy rule, which the approval writes as a narrow starting rule for the operator to edit. From the first session on, nothing differs from an agent enrolled by hand: every connection is mutual TLS and is checked exactly as in 5.5.
+
+1. **Client.** `Request-WrapEnrollment` (17.6) creates an ECDSA P-256 key in a persisted, non-exportable key container (RSA ≥ 2048 MAY be used instead; SChannel needs a persisted key, 5.9), builds a PKCS#10 request for it (its subject and extensions are advisory: the issuer ignores them), and draws a token: 32 bytes from the CSPRNG, encoded as RFC 4648 base32 **without padding** (52 characters), displayed in groups of four separated by dashes (`XXXX-XXXX-…`). **Normalisation**, applied by both sides before any use: strip dashes and whitespace, upper-case. The token is never written to disk or to a log on either side, never put on a command line by the module, and the host stores and compares only its hash (below).
+2. **Enrollment connection.** The client opens a TLS connection to the listen port **without a client certificate**: server authentication exactly as in 5.6 (the selection callback returns null), nothing else. It sends one `enroll` request, reads the one response, and the connection ends. A host with `enroll.enabled = true` (16.14; listen mode only) REQUESTS a client certificate in its handshake but completes the handshake without one; a certificate that *is* presented is verified exactly as in 5.5, with every check and audit reason of that section. With `enroll.enabled = false` (the default) the handshake fails without a client certificate as before.
+3. **Pending.** The host validates the request (below), stores it as pending and answers `status:"pending"` with a `request_id`. The client shows the token and the instruction to run `wrapd pair approve <token>` on the host.
+4. **Approval.** The host administrator runs `wrapd pair approve <token> --ca-dir <dir>` (`--ca-dir` holds `agents-ca.key` and `agents-ca.crt`; `--data-dir` is the host's `host.data_dir`, default `C:\ProgramData\WRAP`, for every `wrapd pair` command; `--org` sets the leaf's `O=`, default `WRAP`; the token is read from the console without echo when omitted; `wrapd pair list` shows what is pending by id, full name, key fingerprint and source; `wrapd pair deny <request_id|token>` refuses). Approval finds the pending request by token hash and, **before anything is signed or written**: verifies the request again (self-signature, key type, a signature algorithm that fits the key: `ecdsa-with-SHA256` for P-256, `sha256/384/512WithRSAEncryption` for RSA); works out the policy edit (below) and refuses a name that already has a `# wrapd pair:` block (another certificate for that name is in use, or the agent is renewing: `--replace` rewrites the block, `--no-rule` keeps it) or that an earlier rule's principal glob already matches (first match wins, 13.3: `--allow-shadowed`); builds the policy file with the block in place exactly as the host loads it (13.3–13.5, 13.8) and refuses it if the host would; and prints the request (id, name and principal, key type and full `key_fp`, source address, age, client string) and the policy action. On a console it then asks for confirmation (`--yes` skips the question; from a script there is none). Only then does it sign **only the request's public key** with Agents-CA as an agent leaf of the 5.2 profile: subject `CN=<name>, OU=Agents, O=<org>`, exactly one SAN `wrap://agent/<name>`, EKU clientAuth, digitalSignature, a fresh serial, default 7 days and at most 30 (`--days`); `<name>` is the request's, re-validated against 5.3, and the leaf's SubjectPublicKeyInfo is checked to be the request's byte for byte. It then writes the policy rule (below), the issued record, and deletes the pending one.
+5. **Pickup.** The client polls `enroll_poll` every `poll_after_ms` (3 000) on a **new** enrollment connection each time until the answer is `issued` or `denied`, or `not_found` after a `pending` (the request expired or was consumed), or its own timeout passes. An issued certificate is handed out **once**: the poll that returns it deletes the record, and a later poll with the same token is `not_found`.
+6. **Install.** On `issued` the client binds the certificate to its key container and installs it in `Cert:\CurrentUser\My` (5.9); its first `Connect-WrapSession -Certificate <thumbprint>` is an ordinary session.
+
+**Wire contract.** Frames and envelopes are the normal ones (6, 7): `kind:"req"` with a module-minted `id` (7.3), `op` `enroll` or `enroll_poll`, no `sid`; the response is `kind:"res"` with `ok` and `body`, or `err`. The two operations are not verbs (9): they are accepted **only** on an enrollment connection, and only as its first and only frame.
+
+| Message | Body |
+|---|---|
+| `enroll` request | `{"name": <agent name, 5.3>, "csr": <PEM PKCS#10>, "token": <token, any spelling>, "client": <client string, ≤ 128 chars>}` |
+| `enroll` response | `{"status": "pending", "request_id": <32 hex>, "expires_ms": <Unix ms the request lapses>, "poll_after_ms": 3000, "host": "wrap://host/<name>"}`. A repeat `enroll` with the same token hash returns the same pending request (idempotent). |
+| `enroll_poll` request | `{"token": <token>}` |
+| `enroll_poll` response | `{"status": "pending"}`, `{"status": "denied"}`, or `{"status": "issued", "cert": <PEM leaf>, "principal": "wrap://agent/<name>", "not_after_ms": <Unix ms>}` |
+
+Error codes reuse 7.7: `bad_request` (malformed or unverifiable CSR, a public key that is neither P-256 nor RSA ≥ 2048, a signature algorithm that does not fit the key, a name outside the 5.3 grammar, a missing field, an empty token); `limit_exceeded` (`enroll.max_pending` requests are pending, or a request for the same key arrived less than the replace cooldown ago; retryable); `not_found` (`enroll_poll` for a token no pending, issued or denied record carries); `auth_failed` with `details.reason = "enroll_only"` for any other op or kind on an enrollment connection, which also writes `auth_fail` reason `enroll_only`; `frame_error` for 6.5 conditions; `internal` when the store cannot be written. An enrollment connection gets the pre-authentication treatment of 12.8: the handshake timeout, the `hello` deadline as its first-frame deadline, the per-source-IP cap for its whole life, and one frame. After the one response the host sends `close_notify` and closes; a second frame is never read.
+
+Examples (the CSR and the certificate are abbreviated). An `enroll` request, on its own connection:
+
+<!-- wrap-schema: envelope_req_enroll -->
+```json
+{"v":1,"kind":"req","id":"01a173cc3b0a1f2e3d4c5b6a79880011","op":"enroll","seq":1,"ts":1792944600000,"pay":0,
+ "body":{"name":"ws-01","csr":"-----BEGIN CERTIFICATE REQUEST-----\nMIH...\n-----END CERTIFICATE REQUEST-----\n",
+  "token":"K7QM-3ZRX-PB2A-WYHC-WT4N-6DQS-GFJ5-L2UE-MVRA-QX7K-3HBT-ZCAP-N4YQ","client":"WrapClient/1.0 (PowerShell 7.4.6)"}}
+```
+
+Its response:
+
+<!-- wrap-schema: envelope_res_enroll -->
+```json
+{"v":1,"kind":"res","id":"01a173cc3b0a1f2e3d4c5b6a79880011","op":"enroll","seq":1,"ts":1792944600040,"pay":0,"ok":true,
+ "body":{"status":"pending","request_id":"7f0c2d9a4b1e8c3d5a6f7b8c9d0e1f2a","expires_ms":1792945500040,"poll_after_ms":3000,"host":"wrap://host/build-07"}}
+```
+
+The poll after the approval, on a new connection:
+
+<!-- wrap-schema: envelope_req_enroll_poll -->
+```json
+{"v":1,"kind":"req","id":"01a173d807a05e6f7a8b9c0d1e2f3a4b","op":"enroll_poll","seq":1,"ts":1792944900000,"pay":0,
+ "body":{"token":"K7QM3ZRXPB2AWYHCWT4N6DQSGFJ5L2UEMVRAQX7K3HBTZCAPN4YQ"}}
+```
+
+Its response, which hands the certificate out once:
+
+<!-- wrap-schema: envelope_res_enroll_poll -->
+```json
+{"v":1,"kind":"res","id":"01a173d807a05e6f7a8b9c0d1e2f3a4b","op":"enroll_poll","seq":1,"ts":1792944900030,"pay":0,"ok":true,
+ "body":{"status":"issued","cert":"-----BEGIN CERTIFICATE-----\nMII...\n-----END CERTIFICATE-----\n","principal":"wrap://agent/ws-01","not_after_ms":1793549700000}}
+```
+
+**Host rules.**
+
+- **Token handling.** The host keeps `token_sha256` = lowercase hex SHA-256 of the UTF-8 bytes of the normalised token, and nothing else of the token; every lookup compares hashes in constant time (`subtle`) over all candidates without an early exit. `wrapd pair approve` reads the token without echo and hashes it the same way.
+- **Store.** `<data_dir>\enroll\pending\<request_id>.json` holds `{request_id, token_sha256, name, csr_pem, key_fp, peer, received_ms, expires_ms, client}`, where `key_fp` is the lowercase hex SHA-256 of the request's SubjectPublicKeyInfo DER; `<data_dir>\enroll\issued\<request_id>.json` holds `{request_id, token_sha256, cert_pem, principal, not_after_ms, issued_ms, pickup_expires_ms, name, key_fp, peer}`; `<data_dir>\enroll\denied\<request_id>.json` holds `{request_id, token_sha256, name, key_fp, peer, denied_ms, expires_ms}`. The directory inherits the data directory ACL (16.13 step 2: SYSTEM and Administrators; the service identity reads and writes), which is why `wrapd pair`, run as an administrator (or as the user for a `--dev` instance), edits the store directly and needs no pipe to the service. Caps: at most `enroll.max_pending` pending requests; **one pending request per key** (`key_fp`): a new request with a known key replaces the old one, whatever its token, but not within the **replace cooldown** (60 000 ms, table 18) of the request it would replace, which is answered `limit_exceeded` and changes nothing (a replacement rewrites the store and writes two `enroll` records, so a sender without a certificate gets at most one per key per cooldown, 12.8); a repeat with a known token hash returns the existing request unchanged. A pending request lapses after `enroll.pending_ttl_ms` (900 000), an issued certificate or a denial after `enroll.pickup_ttl_ms` (3 600 000) from the approval; expired records are pruned at start and before every `enroll` / `enroll_poll`.
+- **Policy rule.** Unless `--no-rule` is given, `approve` writes one `[[rule]]` into the policy file (default `<data_dir>\policy.toml`, `--policy <file>` otherwise) between the marker comments `# wrapd pair: wrap://agent/<name> (begin)` and `# wrapd pair: wrap://agent/<name> (end)`, appending it, or with `--replace` rewriting an earlier block for the same principal in place, by writing a temporary file and renaming it, so the hot reload of 13.8 picks it up as one change (a file that changed after `approve` read it is left alone and the approval refused). Without `--replace` an existing block for the principal refuses the approval, and without `--allow-shadowed` so does an earlier rule whose principal glob matches it, both before anything is signed: the name is the requester's choice, and either case would hand the requester an existing agent's identity or a broader rule than the one the operator sees. The default rule is a narrow **starting point** for the operator to edit: `principal` exact, `allowed_verbs` the ten verbs, `exec_allowlist` the full paths of `cmd.exe` and `powershell.exe` under `%SystemRoot%\System32` (shells: they can run any program as the rule's `run_as` identity, and the host's load warns so, 13.5), `read_roots` and `write_roots` empty (no file access beyond the session scratch directory), `run_as` and `limits` omitted (the profile defaults of 13.3). `--rule <file>` supplies the body instead (one rule, bare fields or a single `[[rule]]`; its `principal` is overwritten). Whatever the body, the policy file **with the block in place** is built with the host's own loader (13.3–13.5: paths, globs, pins, `run_as`, the 13.5 refusals with the scratch root `<data_dir>\sessions`) under `--profile system|virtual`, or, when that is not given, under every service profile (16.2) the file as it stands loads under; if it would be refused, nothing is written and no certificate is issued, and a file that does not load even now is reported instead of edited. The rule is written **before** the issued record, so a certificate is never handed out for a rule that could not be. The command prints the rule it wrote, the host's load warnings about it, and an `edit:` line saying what the rule grants and where to change it. There is no unrestricted preset: what the agent may do is exactly what the operator leaves in the rule.
+- **Audit.** The `enroll` record (15.2, 15.5) is written by the service: `requested` when a new pending request is stored (a request that replaces another writes `expired` for the old one first); `issued` and `picked_up` at the pickup poll; `denied` at the poll that reports the denial; `expired` when a pending request or an unclaimed certificate is pruned (an unclaimed certificate writes `issued` first, an unpolled denial writes `denied`). The CLI never appends to the service's audit chain; it leaves the issued or denied record, and the service writes those phases when it next observes them. Every phase carries `request_id`, `name`, `key_fp`, `peer` and, once a certificate exists, `principal`.
+- **Configuration.** `[enroll]` of 16.14: `enabled` (default `false`), `max_pending` (16), `pending_ttl_ms` (900 000), `pickup_ttl_ms` (3 600 000). `enabled = true` under `host.mode = "relay"` or `"direct_dial"` is a startup error: enrollment runs over the listen port only.
+
+**Renewal and rotation.** Renewal is re-issuance. The host watches `host.key`/`host.crt`/`agents.crl` and hot-reloads; connections already established keep their old session keys; new handshakes use the new material. An agent renews by enrolling again under the same name (the operator approves with `--no-rule`, which keeps its rule block as it is, or `--replace`, which rewrites it) or, for a hand-issued credential, by replacing the PFX; the principal (SAN URI) is unchanged either way, so sessions can be resumed and ledger entries retried with the new certificate (ledger and session ownership key on the principal, never on `fp`). When agent pins are used, the new `fp` is added to the pin set before the new certificate is deployed. An agent whose key was lost is simply enrolled again; the old certificate expires within 30 days or is revoked with `wrapd cert crl`.
 
 ### 5.11 TLS versions and cipher suites
 
@@ -796,7 +857,7 @@ A session enters `closing` when: the client sends `goodbye`; grace expires while
 
 ## 9. Verbs
 
-WRAP v1 has exactly ten verbs: `hello`, `execute`, `stream_output`, `write_stdin`, `read_file`, `write_file`, `list_processes`, `kill_process`, `heartbeat`, `goodbye`. Resume is a field of `hello`; cancel is `kill_process` by `job_id`; there is no separate cancel, resume or stream-input verb.
+WRAP v1 has exactly ten verbs: `hello`, `execute`, `stream_output`, `write_stdin`, `read_file`, `write_file`, `list_processes`, `kill_process`, `heartbeat`, `goodbye`. Resume is a field of `hello`; cancel is `kill_process` by `job_id`; there is no separate cancel, resume or stream-input verb. `enroll` and `enroll_poll` (5.10) are **not** verbs: they are pre-authentication operations, accepted only as the single frame of an enrollment connection (one that presented no client certificate, on a host with `enroll.enabled`); on an authenticated connection they are unknown ops (`frame_error` before `hello`, which must come first; `bad_request` after it).
 
 Conventions for this section: "Required" in a request table means the field must be present in the body; absent optional fields take the stated default. Every verb can additionally raise `bad_request`, `busy`, `shutting_down`, `frame_error`, `policy_denied` (verb not allowed), `id_too_old`, `id_in_future` and `internal`; the per-verb error lists name only the codes specific to the verb. The summary of ledger treatment per verb is in 10.3.
 
@@ -1610,8 +1671,9 @@ Before a connection is authenticated it can consume only bounded resources:
 | `hello` deadline after handshake | 5 000 ms |
 | Per-source-IP concurrent pre-auth connections (listen mode) | 16 |
 | Bytes read before `hello` completes | one frame (≤ `max_header` + `max_payload`) |
+| Enrollment connection (5.10) | the same deadlines and cap; one request frame, one response, then `close_notify` |
 
-A handshake or `hello` that breaches these is dropped and audited (`auth_fail`); the Event Log entry for repeated failures from one source is rate-limited to avoid log flooding. `auth_fail` records are **not** fsync'd individually (15.2): they are batched and flushed within 1 s, and failures from one source address within one minute are coalesced into a single record carrying `count` and the distinct `reasons`, so an unauthenticated sender cannot drive one `fsync` per TCP connect.
+A handshake or `hello` that breaches these is dropped and audited (`auth_fail`); the Event Log entry for repeated failures from one source is rate-limited to avoid log flooding. An enrollment connection (5.10) never leaves the pre-authentication state: the `hello` deadline is its first-frame deadline, it is counted against the per-source-IP cap for its whole life, and anything but one `enroll` / `enroll_poll` request closes it (`auth_fail` reason `enroll_only`). The `enroll` records an enrollment connection can cause are bounded the same way: a new request is capped by `enroll.max_pending`, a replacement by the replace cooldown per key (5.10), and a refused request (`limit_exceeded`, `bad_request`) writes none. `auth_fail` records are **not** fsync'd individually (15.2): they are batched and flushed within 1 s, and failures from one source address within one minute are coalesced into a single record carrying `count` and the distinct `reasons`, so an unauthenticated sender cannot drive one `fsync` per TCP connect.
 
 ---
 
@@ -2052,6 +2114,7 @@ The closed set of host record types (schema `audit_record_type`; a record whose 
 | `countersign` | a relay countersignature received | yes |
 | `rotate` | file rotation, and retention deletion performed by the retention task (15.9) | yes |
 | `scratch_tamper` | a host-initiated scratch traversal found an entry resolving outside the scratch root (12.5) | yes |
+| `enroll` | a pairing request was received, issued, denied, expired or picked up (5.10) | yes |
 
 Two records bracket every side-effecting request (`request` at receipt, `result` at completion) so a crash mid-command still leaves evidence that it started. A `request` record MUST exist on disk before any side effect of that request.
 
@@ -2093,7 +2156,7 @@ Secrets never appear: environment values are never logged (names only); file con
 | `policy_load` | `ok`, `trigger` (`start` \| `change` \| `periodic`), `policy_digest` (64 hex \| null), `rules` (int \| null), `error` (string \| null), `warnings` (array<string>; the load-time warnings of 13.3/13.5/16.3) |
 | `crl_load` | `ok`, `trigger`, `class` (`agents` \| `hosts`), `path`, `this_update` (int \| null), `next_update` (int \| null), `revoked_count` (int \| null), `error` (string \| null) |
 | `auth_ok` | `conn_id`, `principal`, `peer`, `client` (the untrusted `hello.client`), `tls {version, cipher}` |
-| `auth_fail` | `conn_id` (string \| null), `peer`, `reason` (first reason in the window), `count`, `reasons` (array of distinct reasons), `window_ms`, `principal` (object \| null, when a certificate was presented). `reason` enum: `chain`, `no_san`, `pin_mismatch`, `cert_time`, `lifetime`, `crl_stale`, `revoked`, `skew`, `no_rule`, `unsupported_version`, `hello_timeout`, `handshake_timeout`, `preauth_limit`, `endpoint_principal` (direct-dial, 4.2). Every `hello` rejection writes one, not only handshake failures. |
+| `auth_fail` | `conn_id` (string \| null), `peer`, `reason` (first reason in the window), `count`, `reasons` (array of distinct reasons), `window_ms`, `principal` (object \| null, when a certificate was presented). `reason` enum: `chain`, `no_san`, `pin_mismatch`, `cert_time`, `lifetime`, `crl_stale`, `revoked`, `skew`, `no_rule`, `unsupported_version`, `hello_timeout`, `handshake_timeout`, `preauth_limit`, `endpoint_principal` (direct-dial, 4.2), `enroll_only` (a connection without a client certificate sent something other than one `enroll` / `enroll_poll`, 5.10). Every `hello` rejection writes one, not only handshake failures. |
 | `session_open` | `sid`, `conn_id`, `principal`, `peer`, `label`, `rule` (the matched principal glob), `policy_digest`, `scratch_dir`, `file_identity_sid` (the logon SID of the session file identity, 13.4) |
 | `session_resume` | `sid`, `conn_id`, `prev_conn_id` (string \| null), `principal`, `peer`, `jobs` (number of `resume_streams` entries) |
 | `session_takeover` | `sid`, `principal`, `old_conn_id`, `new_conn_id`, `old_peer`, `new_peer`, `count` (takeovers of this `sid` in the current 600 000 ms window, 8.3) |
@@ -2102,6 +2165,7 @@ Secrets never appear: environment values are never logged (names only); file con
 | `countersign` | `seal_seq`, `cumulative_hash`, `relay_fp`, `signature`, `relay_ts`, `relay_audit_seq` (14.7) |
 | `rotate` | `reason` (`daily` \| `size` \| `retention` \| `stop`), `file` (the file closed, or deleted for `retention`), `next_file` (string \| null) |
 | `scratch_tamper` | `sid`, `principal`, `entry` (the offending entry's path inside scratch), `final_path` (where it resolved), `action` (`aborted`) |
+| `enroll` | `phase` (`requested` \| `issued` \| `denied` \| `expired` \| `picked_up`), `request_id` (32 hex), `name` (the requested agent name), `key_fp` (SHA-256 of the request's SubjectPublicKeyInfo DER, 64 hex), `peer`, `principal` (string \| null: `wrap://agent/<name>` once a certificate carries it, from `issued` on). Written by the service only (5.10): `wrapd pair` leaves records in the enrollment store, and the service writes `issued` / `denied` when it next observes them. |
 
 ### 15.6 Worked hash-chain example
 
@@ -2508,9 +2572,15 @@ retention_days   = 90                       # read by the WRAP Audit Retention t
 [service]
 allow_service_run_as = false                # 13.3, 16.2
 drain_budget_ms      = 20000                # 16.10
+
+[enroll]                                    # client-initiated pairing (5.10); listen mode only
+enabled        = false                      # true: a connection without a client certificate may send enroll / enroll_poll
+max_pending    = 16                         # pending requests kept at once
+pending_ttl_ms = 900000                     # a request waits this long for `wrapd pair approve`
+pickup_ttl_ms  = 3600000                    # an issued certificate waits this long to be picked up
 ```
 
-The service identity profile (`system` / `virtual`, 16.2) is not in the file: it is the account the installer registered the service under, which `wrapd` reads from its own token at start and reports in `hello.service_profile`.
+`[enroll]` is honoured in listen mode only: `enabled = true` under `host.mode = "relay"` or `"direct_dial"` is a startup error (5.10). The service identity profile (`system` / `virtual`, 16.2) is not in the file: it is the account the installer registered the service under, which `wrapd` reads from its own token at start and reports in `hello.service_profile`.
 
 **`wrap-relay.toml` — complete example:**
 
@@ -2667,6 +2737,7 @@ On a dead connection during a call (read or write timeout, `IOException`, EOF wi
 | `Test-WrapSession` | `-Session` | liveness bool |
 | `Get-WrapPolicy` | `-Session` | the `hello.policy` object |
 | `Start-WrapListener` | `-ListenPort`, `-Host <uri>`, `-Certificate`, `-TrustRoot`, `-HostPin` | the long-running direct-dial form: binds the port and, on each inbound dial from the host named by `-Host`, runs the TLS client handshake and hands out a session; it can hand out successive sessions |
+| `Request-WrapEnrollment` | `-Host <addr:port>` (alias `-Target`), `-HostUri`, `-TrustRoot <dir>` (or `-Root`/`-HostsCA`), `-HostPin`, `-Name <agent name>` (default: the computer name, lower-cased and sanitised to 5.3), `-TimeoutSec` (default 900), `-OnToken <scriptblock>` (receives the display token and a hashtable with the request id, the host's expiry and this command's own deadline; the default prints it with the instruction to run `wrapd pair approve <token>` on the host, and says so when the command gives up before the host drops the request), `-OnKeyCreated <scriptblock>` (receives the key container's name and provider right after it is created, before anything is sent, so a caller that may kill the command can delete it), `-PollSeconds` (default 3), `-KeyAlgorithm ECDSA|RSA` (default ECDSA), `-PassThru` | `{Thumbprint, Principal, NotAfter, Certificate}`: pairing (5.10): generates a persisted, non-exportable key in the user KSP and a PKCS#10 request, sends `enroll` over a certificate-less connection with the host validation of 5.6, polls `enroll_poll` until `issued` (then installs the certificate in `Cert:\CurrentUser\My`), `denied` (`WrapPolicyException`, `policy_denied`), `not_found` after a `pending` (`WrapProtocolException`) or the timeout; a host that drops the certificate-less connection before answering `enroll` (no `[enroll]`: under TLS 1.3 the handshake completes and the refusal arrives on the first frame) is `WrapAuthException` `auth_failed` naming `[enroll] enabled = true`; the key is deleted on failure |
 
 `Invoke-RemoteExecute` without `-Stream` buffers output and returns it in `StdOut`/`StdErr`; with `-Stream` it invokes the scriptblock per `output` chunk (on the read path, 17.1 rule 10a) and still returns the terminal object. `-Shell powershell` injects the UTF-8 prelude and declares `codepage` 65001 (11.5). The returned `Reason` is the exit `reason` of 9.2; `session_closed`, `service_stop` and `unknown` mean the work's side effects are indeterminate, and the module never reissues such a command on its own.
 
@@ -2795,6 +2866,14 @@ This is the authoritative table. Every number elsewhere in this document matches
 | relay first-frame deadline after handshake | 5 000 | relay config | `limits.first_frame_ms` | 1 000 / 30 000 |
 | relay `relay_idle_ms` | 1 800 000 | relay config | `relay.relay_idle_ms` | 60 000 / — |
 | command line length | — | fixed | — | / 32 767 UTF-16 units |
+| enrollment enabled (5.10) | `false` | host config | `enroll.enabled` | — (listen mode only) |
+| enrollment pending requests | 16 | host config | `enroll.max_pending` | 1 / — |
+| enrollment pending TTL | 900 000 (15 min) | host config | `enroll.pending_ttl_ms` | 10 000 / — |
+| enrollment pickup TTL | 3 600 000 (1 h) | host config | `enroll.pickup_ttl_ms` | 10 000 / — |
+| enrollment poll interval (`poll_after_ms`) | 3 000 | fixed | — | — |
+| enrollment replace cooldown (same key, 5.10, 12.8) | 60 000 | fixed | — | — |
+| pairing token | 32 random bytes = 52 base32 characters, no padding | fixed | — | — |
+| paired agent cert lifetime | 7 d (max 30 d) | issuer | `wrapd pair approve --days` | 1 d / 30 d |
 | host OS (1.5) | Windows 10 1809 / Server 2019 or later recommended; 1607 / 2016 the floor | fixed | — | — |
 | client runtime (1.5) | Windows PowerShell 5.1 (.NET Framework 4.8); PowerShell 7.2 or later | fixed | — | — |
 
@@ -2882,12 +2961,20 @@ A conforming implementation MUST pass these integration tests. Each is numbered 
 52. **Takeover cap and client behaviour.** A fourth takeover of one `sid` within 600 000 ms closes the session with `goodbye` reason `limit` and Event Log 1504; a client whose connection was superseded by another holder raises `WrapTakeoverException` and does not resume.
 53. **Direct-dial endpoint principal.** An agent holding a valid certificate for a principal other than the endpoint's configured `principal` answers the dialled socket: the handshake succeeds, `hello` is answered `auth_failed`, an `auth_fail` record with reason `endpoint_principal` is written, no session exists, and the host redials after backoff; the configured principal then connects normally (4.2). A `wrapd.toml` with an unknown key, or with a `[listen]` table under `mode = "direct_dial"`, refuses to start with an Event Log entry (16.14).
 54. **Reader runspace.** On Windows PowerShell 5.1 an `Invoke-RemoteExecute -Stream` whose scriptblock sleeps 2 × `heartbeat_ms` per chunk completes without a detach (heartbeats answered by the reader runspace, 17.8), and a caller that pauses 4 × `heartbeat_ms` between calls while a `stdin:"stream"` job runs is detached by the host and resumed transparently on the next call (8.4 rule 7). The `-Shell powershell` and `-Shell cmd` requests carry exactly the program names, arguments and `raw_cmdline` of 17.7, and the same `Invoke-RemoteExecute` call from two module builds yields one ledger entry (no `id_conflict`) on retry.
+55. **Enrollment and first session.** With `enroll.enabled = true` on the listen host, `Request-WrapEnrollment` sends `enroll` over a certificate-less connection and shows a 52-character token; `wrapd pair approve <token> --ca-dir <ca> --data-dir <data>` signs the request's public key only (the issued leaf carries `CN=<name>, OU=Agents`, exactly one `wrap://agent/<name>` SAN, EKU clientAuth and the requester's key), appends the marked `[[rule]]` block to `policy.toml` (which the host hot-reloads) and the next `enroll_poll` returns `issued`; the certificate lands in `Cert:\CurrentUser\My` bound to a non-exportable key, and `Connect-WrapSession -Certificate <thumbprint>` followed by `Invoke-RemoteExecute` runs `cmd.exe`. The audit log holds `enroll` records `requested`, `issued` and `picked_up` for the request (5.10).
+56. **Wrong token.** `enroll_poll` with a token nobody enrolled with is `not_found`; `wrapd pair approve` with it changes nothing and says so.
+57. **Enrollment-only connection.** A `hello` (or any other op) on a certificate-less connection is answered `auth_failed` with `details.reason` `enroll_only`, the connection is closed, and an `auth_fail` record with reason `enroll_only` is written; a certificate-less connection never gets a session.
+58. **Enrollment disabled.** With `enroll.enabled = false` a handshake without a client certificate fails (5.5) and no frame is ever answered (under TLS 1.3 the client sees the refusal on its first frame), and `Request-WrapEnrollment` against such a host fails with `WrapAuthException` `auth_failed` naming `[enroll] enabled = true`; `enabled = true` under relay or direct-dial mode refuses to start (16.14).
+59. **One-time pickup.** A second `enroll_poll` after the one that returned `issued` is `not_found`; the issued record is gone from the store.
+60. **Expiry.** A pending request past `enroll.pending_ttl_ms` is pruned at the next `enroll` / `enroll_poll` (or at start), its poll is `not_found`, an `enroll` record with phase `expired` is written, and `wrapd pair approve` refuses it; an issued certificate past `enroll.pickup_ttl_ms` is pruned with `issued` + `expired`.
+61. **max_pending and replacement.** With `max_pending` pending requests from distinct keys the next `enroll` from a new key is `limit_exceeded`; a repeat `enroll` with a known token returns the same `request_id`; an `enroll` with a new token for a known key is `limit_exceeded` within the replace cooldown and replaces the earlier request after it (one pending request per key); a burst of same-key `enroll`s with fresh tokens stores one request and writes one `requested` record.
+62. **Approval checks.** `wrapd pair approve` refuses, before signing and with the policy file and the store untouched: a name that already has a `# wrapd pair:` block (unless `--replace`; `--no-rule` keeps the block), a name an earlier rule's glob matches (unless `--allow-shadowed`), a `--rule` body the host would refuse (a relative `exec_allowlist` entry, a pin that is not 64 hex, a `default_run_as` outside `run_as_allowed`, an allowlist entry under a write root or the scratch root), and a policy file that does not load now; a CSR whose signature algorithm does not fit its key is `bad_request` at `enroll`.
 
 ---
 
 ## Appendix A. JSON Schema map
 
-`schema/wrap-v1.schema.json` (draft 2020-12, `$id` `https://wrap.dev/schema/wrap-v1.schema.json`) defines, under `$defs`, a base envelope plus one definition per message kind/op and per audit record. Each message definition is `allOf [envelope_base, {properties:{kind:const, op:const, [evt:const,] body:{$ref body-def}}, required:[...]}]`. Bodies use `additionalProperties:true` (forward compatibility) with `required` lists matching this specification, enums for closed sets, integer bounds for caps, and patterns for ids, `sid`, `fp` and URIs.
+`schema/wrap-v1.schema.json` (draft 2020-12, `$id` `https://wrap.dev/schema/wrap-v1.schema.json`) defines, under `$defs`, a base envelope plus one definition per message kind/op (the verbs of 9, the relay plane of 14 and the enrollment operations of 5.10) and per audit record. Each message definition is `allOf [envelope_base, {properties:{kind:const, op:const, [evt:const,] body:{$ref body-def}}, required:[...]}]`. Bodies use `additionalProperties:true` (forward compatibility) with `required` lists matching this specification, enums for closed sets, integer bounds for caps, and patterns for ids, `sid`, `fp` and URIs.
 
 | Message / record | `$defs` key | Covers section |
 |---|---|---|
@@ -2905,11 +2992,12 @@ A conforming implementation MUST pass these integration tests. Each is numbered 
 | heartbeat req / res | `envelope_req_heartbeat` / `envelope_res_heartbeat` | 9.9 |
 | goodbye req / res / event | `envelope_req_goodbye` / `envelope_res_goodbye` / `envelope_evt_goodbye` | 9.10 |
 | generic failed response (`sid` present only after `hello`, 7.1) | `envelope_res_error` | 7.6 |
+| enroll / enroll_poll req + res (enrollment connection: no `sid`; pre-authentication operations, not verbs) | `envelope_req_enroll` `envelope_res_enroll` `envelope_req_enroll_poll` `envelope_res_enroll_poll` | 5.10 |
 | relay register / connect / open / data / seal (req + res), relay goodbye event | `relay_req_register` `relay_res_register` `relay_req_connect` `relay_res_connect` `relay_req_open` `relay_res_open` `relay_req_data` `relay_res_data` `relay_req_seal` `relay_res_seal` `relay_evt_goodbye` | 14 |
 | relay control-plane heartbeat and goodbye (req + res; same bodies as 9.9/9.10, no `sid`) | `relay_req_heartbeat` `relay_res_heartbeat` `relay_req_goodbye` `relay_res_goodbye` | 14.3 |
 | hello sub-objects | `hello_policy` `hello_limits` `hello_job` | 9.1 |
 | audit sub-objects and type enum | `audit_principal` `audit_peer` `audit_args` `audit_record_type` | 15 |
-| host audit records (one per type) | `audit_record_service_start` `audit_record_service_stop` `audit_record_unclean_shutdown` `audit_record_policy_load` `audit_record_crl_load` `audit_record_auth_ok` `audit_record_auth_fail` `audit_record_session_open` `audit_record_session_resume` `audit_record_session_takeover` `audit_record_session_close` `audit_record_request` `audit_record_result` `audit_record_seal` `audit_record_countersign` `audit_record_rotate` `audit_record_scratch_tamper` | 15 |
+| host audit records (one per type) | `audit_record_service_start` `audit_record_service_stop` `audit_record_unclean_shutdown` `audit_record_policy_load` `audit_record_crl_load` `audit_record_auth_ok` `audit_record_auth_fail` `audit_record_session_open` `audit_record_session_resume` `audit_record_session_takeover` `audit_record_session_close` `audit_record_request` `audit_record_result` `audit_record_seal` `audit_record_countersign` `audit_record_rotate` `audit_record_scratch_tamper` `audit_record_enroll` | 15 |
 | relay audit records | `relay_audit_record_register` `relay_audit_record_connect` `relay_audit_record_pair` `relay_audit_record_close` `relay_audit_record_countersign` | 14.7 |
 | policy file model (documentation) | `policy_file` | 13 |
 | host and relay configuration file models (documentation; `additionalProperties:false`, because an unknown key is a startup error) | `config_file` `relay_config_file` | 16.14 |
@@ -2990,6 +3078,6 @@ The operator-facing notes this document defers to (5.11, 16.8). `README.md` at t
 7. **Configuration files.** `wrapd.toml` and `policy.toml` under `%ProgramData%\WRAP`; `wrap-relay.toml` in the relay data directory (16.14, 13). `policy.toml`, the CRLs and the host certificate are hot-reloaded; `wrapd.toml` and `wrap-relay.toml` take effect at the next start.
 8. **Audit retention identity.** The installer creates the `WRAP Audit Operators` group and the `WrapAuditRetention` account (16.13 step 2b). Add break-glass administrators to the group when they must rotate or remove audit files by hand; add nothing else to it, and never re-point the retention task at `SYSTEM`.
 9. **Client trust directory.** `-TrustRoot` names a directory with `root.crt`, `hosts-ca.crt` and (relay mode) `relays-ca.crt`, one PEM certificate each (17.6). Do not copy `agents-ca.crt` there: it is never used, and its presence usually means the wrong bundle was copied.
-10. **Agent credentials.** The agent PFX is loaded with `UserKeySet`/`MachineKeySet`, never `EphemeralKeySet`, and its file ACL grants only the agent's account (5.9). Rotate agent certificates on the 7-day default and add a new `fp` to any pin set before deploying it (5.10).
+10. **Agent credentials.** Pair agents with `Request-WrapEnrollment` and `wrapd pair approve` (5.10): the key is generated on the agent, non-exportable, and never copied; edit the starting rule the approval writes (it allows `cmd.exe` and `powershell.exe`, which run anything, and no file roots); check the name `approve` shows before you confirm. Where a PFX is used instead, load it with `UserKeySet`/`MachineKeySet`, never `EphemeralKeySet`, and let its file ACL grant only the agent's account (5.9). Rotate agent certificates on the 7-day default (re-enrol under the same name) and add a new `fp` to any pin set before deploying it (5.10). Turn `enroll.enabled` on only while agents are being paired if the host is reachable from untrusted networks: an enrollment connection costs the host a pending record (capped by `enroll.max_pending`) but grants nothing until an administrator approves it.
 11. **Relay.** Runs on Linux by default; place the data directory on a volume sized for the audit retention you need (90 days of JSONL by default), and remember that the relay sees who talked to whom and when (3.1).
 

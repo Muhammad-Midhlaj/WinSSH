@@ -24,6 +24,7 @@ use crate::audit::{
 };
 use crate::authz::WinRootResolver;
 use crate::config::{Config, Mode};
+use crate::enroll::EnrollStore;
 use crate::identity::{HostIdentity, RunContext, RunMode};
 use crate::ledger::{Ledger, LedgerCfg};
 use crate::output::RetentionStore;
@@ -110,6 +111,8 @@ pub struct AppContext {
     pub started: Instant,
     /// A hard-quota rule can be served (12.6).
     pub hard_quota_ok: bool,
+    /// The enrollment store (5.10); `Some` only with `enroll.enabled = true` (listen mode).
+    pub enroll: Option<Arc<EnrollStore>>,
     listener: Mutex<Option<TcpListener>>,
     local_addr: OnceLock<SocketAddr>,
 }
@@ -368,8 +371,12 @@ pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App> {
 
     // TLS first: the host identity comes from host.crt (16.14).
     let hub = Arc::new(AuditHub::default());
-    let tls = TlsState::new(&config.tls, Arc::clone(&hub) as Arc<dyn CrlAuditSink>)
-        .context("TLS material")?;
+    let tls = TlsState::with_enrollment(
+        &config.tls,
+        config.enroll.enabled,
+        Arc::clone(&hub) as Arc<dyn CrlAuditSink>,
+    )
+    .context("TLS material")?;
     let host = tls.host_identity();
 
     let audit_cfg = audit::AuditCfg {
@@ -535,6 +542,14 @@ pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App> {
     sessions
         .job_nesting_ok
         .store(job_nesting_ok, std::sync::atomic::Ordering::Relaxed);
+    // 5.10: the enrollment store under <data_dir>\enroll (inherits the data directory ACL).
+    let enroll = if config.enroll.enabled {
+        let store = EnrollStore::open(&data_dir, &config.enroll).context("enrollment store")?;
+        tracing::info!(dir = %store.root().display(), "enrollment enabled: connections without a client certificate may enroll (5.10)");
+        Some(Arc::new(store))
+    } else {
+        None
+    };
     let listener = if config.mode() == Mode::Listen {
         let cfg = config.listen.clone().unwrap_or_default();
         Some(crate::transport::bind(&cfg).await?)
@@ -580,11 +595,16 @@ pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App> {
         codepage: codepage::oem(),
         started: Instant::now(),
         hard_quota_ok,
+        enroll,
         listener: Mutex::new(listener),
         local_addr: OnceLock::new(),
     });
     if let Some(a) = local {
         let _ = ctx.local_addr.set(a);
+    }
+    // 5.10: expired enrollment records are pruned (and audited) at start.
+    if let Some(store) = &ctx.enroll {
+        crate::enroll::prune_and_audit(&ctx, store).await;
     }
 
     // Background tasks.

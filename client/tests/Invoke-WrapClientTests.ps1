@@ -53,7 +53,7 @@ Test-Case 'module exports the cmdlets of 17.6' {
     $names = (Get-Command -Module WrapClient).Name
     foreach ($n in 'Connect-WrapSession', 'Disconnect-WrapSession', 'Invoke-RemoteExecute', 'Get-RemoteFile',
         'Send-RemoteFile', 'Get-RemoteProcess', 'Stop-RemoteProcess', 'Send-RemoteInput', 'Test-WrapSession',
-        'Get-WrapPolicy', 'Start-WrapListener', 'Wait-RemoteJob') {
+        'Get-WrapPolicy', 'Start-WrapListener', 'Wait-RemoteJob', 'Request-WrapEnrollment') {
         Assert-True ($names -contains $n) "exports $n"
     }
 }
@@ -113,6 +113,195 @@ Test-Case 'a trust file with two certificates is refused (17.6)' {
         try { Connect-WrapSession -Host $E.ListenAddr -HostUri $E.HostUri -Certificate $E.AgentPfx -TrustRoot $bad } catch { $err = $_ }
         Assert-True ($null -ne $err -and "$err" -match 'exactly one') "error: $err"
     } finally { Remove-Item $bad -Recurse -Force }
+}
+
+Test-Case 'enrollment: token, key and CSR are well-formed (5.10, local)' {
+    $m = Get-Module WrapClient
+    $t = & $m { New-WrapEnrollmentToken }
+    Assert-True ($t.Token -cmatch '^[A-Z2-7]{52}$') "52 base32 characters: $($t.Token)"
+    Assert-True ($t.Display -cmatch '^([A-Z2-7]{4}-){12}[A-Z2-7]{4}$') "display groups of four: $($t.Display)"
+    Assert-Equal $t.Token (& $m { param($d) ConvertTo-WrapNormalizedToken -Token $d } (' ' + $t.Display.ToLowerInvariant())) 'normalisation'
+    Assert-Equal 'MZXW6YTBOI' ([WrapClient.Enroll]::Base32([Text.Encoding]::ASCII.GetBytes('foobar'))) 'RFC 4648 vector'
+    Assert-Equal 'my-laptop' (& $m { ConvertTo-WrapAgentName -Value 'My Laptop!!' }) 'default name sanitising'
+    $key = & $m { param($n) New-WrapEnrollmentKey -Name $n } "WRAP agent test $([guid]::NewGuid().ToString('N'))"
+    try {
+        Assert-Equal 'None' ([string]$key.Key.ExportPolicy) 'key is not exportable'
+        $csr = & $m { param($k) New-WrapEnrollmentCsr -Name 'enroll-test' -KeyInfo $k } $key
+        Assert-True ($csr -match '^-----BEGIN CERTIFICATE REQUEST-----\n([A-Za-z0-9+/=]{1,64}\n)+-----END CERTIFICATE REQUEST-----\n$') 'PEM PKCS#10'
+        $file = Join-Path ([IO.Path]::GetTempPath()) "wrap-csr-$([guid]::NewGuid()).pem"
+        Set-Content -LiteralPath $file -Value $csr -NoNewline
+        try {
+            $dump = & certutil -dump $file 2>&1 | Out-String
+            Assert-True ($dump -match 'wrap://agent/enroll-test') 'certutil sees the SAN URI'
+            Assert-True ($dump -match 'CN=enroll-test' -and $dump -match 'OU=Agents') 'certutil sees the subject'
+        } finally { Remove-Item $file -ErrorAction SilentlyContinue }
+    } finally {
+        & $m { param($k) Remove-WrapEnrollmentKey -KeyInfo $k } $key
+    }
+    Assert-True (-not [System.Security.Cryptography.CngKey]::Exists($key.Name, [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider)) 'key container deleted'
+}
+
+# --- Enrollment against the listen host (5.10) ------------------------------------------------
+
+# The agent certificates and keys the enrollment tests create, removed by each test's finally.
+function Remove-EnrolledCertificate([string]$Thumbprint) {
+    if (-not $Thumbprint) { return }
+    foreach ($c in @(Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Thumbprint -eq $Thumbprint })) {
+        try {
+            $k = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($c)
+            if ($k -is [System.Security.Cryptography.ECDsaCng]) { $k.Key.Delete() }
+        } catch { }
+        Remove-Item -LiteralPath "Cert:\CurrentUser\My\$Thumbprint" -Force
+    }
+}
+function Get-EnrollEndpoint {
+    $m = Get-Module WrapClient
+    return (& $m {
+        param($E)
+        $trust = Resolve-WrapTrustMaterial -TrustRoot $E.Trust
+        @{
+            Address          = ConvertTo-WrapAddress -Value $E.ListenAddr
+            HostName         = Get-WrapUriName -Uri $E.HostUri
+            ValidationConfig = @{ TrustChain = $trust.HostTrustChain; RootFp = $trust.RootFp; IssuerFp = $trust.HostsIssuerFp; ExpectedUri = $E.HostUri; Pins = @() }
+        }
+    } $E)
+}
+
+Test-Case 'enrollment: pair a new agent, approve with wrapd pair, open the first session (5.10)' {
+    $name = "enroll-$tag-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $shared = [hashtable]::Synchronized(@{ Token = $null; KeyName = $null })
+    # The cmdlet runs in a background runspace (it blocks until the approval); the token comes
+    # back through -OnToken, which the runspace defines itself.
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript(@'
+param($Module, $E, $Name, $Shared)
+$ErrorActionPreference = 'Stop'
+Import-Module $Module -Force
+Request-WrapEnrollment -Host $E.ListenAddr -HostUri $E.HostUri -TrustRoot $E.Trust -Name $Name -TimeoutSec 120 -PollSeconds 1 -PassThru `
+    -OnToken { param($d, $i) $Shared.KeyName = $i.KeyName; $Shared.Token = $d }
+'@).AddArgument($Module).AddArgument($E).AddArgument($name).AddArgument($shared)
+    $async = $ps.BeginInvoke()
+    $thumb = $null
+    try {
+        $deadline = (Get-Date).AddSeconds(60)
+        while (-not $shared.Token -and -not $async.IsCompleted -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+        if ($async.IsCompleted -and -not $shared.Token) { $null = $ps.EndInvoke($async) }   # surfaces the error
+        Assert-True ([bool]$shared.Token) 'the token was shown'
+        Assert-True ($shared.Token -cmatch '^([A-Z2-7]{4}-){12}[A-Z2-7]{4}$') "token format $($shared.Token)"
+        # The operator's side: approve the token on the host (the test passes it on the command
+        # line; a person would let `wrapd pair approve` prompt for it). Windows PowerShell turns
+        # a native stderr line into a terminating error under 2>&1 with ErrorActionPreference
+        # Stop, so warnings from wrapd are collected with the preference relaxed.
+        $eap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $out = & $E.Wrapd pair approve $shared.Token --ca-dir $E.CaDir --data-dir $E.ListenData --yes 2>&1 | ForEach-Object { "$_" } | Out-String
+            $code = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $eap }
+        Assert-True ($code -eq 0) "wrapd pair approve: $out"
+        Assert-True ($out -notmatch 'warning: an earlier rule') "the pairing rule is the one that applies: $out"
+        Assert-True ($out -match "wrap://agent/$name") "approve names the principal: $out"
+        Assert-True ($out -match 'not_after:\s+\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC \(in 7 days\)') "approve shows the expiry as a date: $out"
+        Assert-True ($out -match '(?m)^edit:\s+this starting rule') "approve says the rule is a starting point to edit: $out"
+        $deadline = (Get-Date).AddSeconds(60)
+        while (-not $async.IsCompleted -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+        Assert-True $async.IsCompleted 'the cmdlet finished after the approval'
+        $r = @($ps.EndInvoke($async))[0]
+        Assert-True ($null -ne $r) 'a result came back'
+        $thumb = $r.Thumbprint
+        Assert-Equal "wrap://agent/$name" $r.Principal 'principal'
+        $stored = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Thumbprint -eq $thumb }
+        Assert-True ($null -ne $stored -and $stored.HasPrivateKey) 'certificate with key in Cert:\CurrentUser\My'
+        Assert-True (($r.NotAfter - (Get-Date)).TotalDays -le 30.1) 'lifetime within the 5.2 maximum'
+        # The first ordinary session with the new credential: the pairing rule allows cmd.exe.
+        $s = Connect-WrapSession -Host $E.ListenAddr -HostUri $E.HostUri -Certificate $thumb -TrustRoot $E.Trust -Label 'enrolled'
+        $script:Open += $s
+        Assert-Equal "wrap://agent/$name" $s.Principal 'session principal'
+        $x = Invoke-RemoteExecute -Session $s -Program $cmd -ArgumentList '/c', 'echo enrolled'
+        Assert-Equal "enrolled`r`n" $x.StdOut 'stdout'
+        # One-time pickup: the issued record is gone after the first poll that got it.
+        $m = Get-Module WrapClient
+        $ep = Get-EnrollEndpoint
+        $norm = [WrapClient.Enroll]::Normalize($shared.Token)
+        $null = Assert-Throws ([WrapClient.WrapNotFoundException]) {
+            & $m { param($ep, $t) Invoke-WrapEnrollmentRequest -Endpoint $ep -Op 'enroll_poll' -Body ([ordered]@{ token = $t }) } $ep $norm
+        } 'not_found'
+    } finally {
+        try { if (-not $async.IsCompleted) { $ps.Stop() } } catch { }
+        $ps.Dispose(); $rs.Dispose()
+        Remove-EnrolledCertificate $thumb
+        if ($shared.KeyName -and [System.Security.Cryptography.CngKey]::Exists($shared.KeyName, [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider)) {
+            [System.Security.Cryptography.CngKey]::Open($shared.KeyName, [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider).Delete()
+        }
+    }
+}
+
+Test-Case 'enrollment: a poll with an unknown token is not_found (5.10)' {
+    $m = Get-Module WrapClient
+    $ep = Get-EnrollEndpoint
+    $null = Assert-Throws ([WrapClient.WrapNotFoundException]) {
+        & $m { param($ep) $t = New-WrapEnrollmentToken; Invoke-WrapEnrollmentRequest -Endpoint $ep -Op 'enroll_poll' -Body ([ordered]@{ token = $t.Token }) } $ep
+    } 'not_found'
+}
+
+Test-Case 'enrollment: hello on a certificate-less connection is refused and the connection closes (5.10, 12.8)' {
+    $m = Get-Module WrapClient
+    $ep = Get-EnrollEndpoint
+    $ex = $null
+    try {
+        & $m { param($ep) Invoke-WrapEnrollmentRequest -Endpoint $ep -Op 'hello' -Body ([ordered]@{ version = 1; client = 'test'; label = ''; resume_sid = $null; resume_streams = @(); features = @() }) } $ep
+    } catch { $ex = $_.Exception }
+    # Either an auth_failed response or the host simply closing the connection.
+    Assert-True (($ex -is [WrapClient.WrapAuthException] -and $ex.Code -eq 'auth_failed') -or $ex -is [System.IO.IOException] -or $ex -is [System.IO.EndOfStreamException]) "refused: $($ex.GetType().FullName): $($ex.Message)"
+    # A second frame on the same connection is not possible: the host has closed it.
+    $c = & $m { param($ep) Connect-WrapEnrollmentTransport -Address $ep.Address -ValidationConfig $ep.ValidationConfig -HostName $ep.HostName } $ep
+    try {
+        $closed = $false
+        try {
+            $null = & $m { param($c) Invoke-WrapControlRequest -Stream $c.Ssl -SeqHolder $c.SeqHolder -Lock $c.Lock -Op 'list_processes' -Body ([ordered]@{ scope = 'session' }) -TimeoutMs 10000 } $c
+        } catch { $closed = $true }
+        Assert-True $closed 'a non-enroll op got no success response'
+        $eof = $false
+        try { $null = & $m { param($c) Read-WrapFrame -Stream $c.Ssl } $c } catch { $eof = $true }
+        Assert-True $eof 'the connection is closed afterwards'
+    } finally { & $m { param($c) Close-WrapEnrollmentTransport -Conn $c } $c }
+}
+
+Test-Case 'enrollment: a host without [enroll] is reported as such, and the key is deleted (5.10, 17.6)' {
+    $created = [hashtable]::Synchronized(@{ Name = $null; Provider = $null })
+    $ex = $null
+    try {
+        Request-WrapEnrollment -Host $E.NoEnrollAddr -HostUri $E.HostUri -TrustRoot $E.Trust -Name "noenroll-$tag" -TimeoutSec 30 `
+            -OnKeyCreated ({ param($k) $created.Name = $k.KeyName; $created.Provider = $k.KeyProvider }.GetNewClosure()) `
+            -OnToken { param($d, $i) throw 'no token may be shown' }
+    } catch { $ex = $_.Exception }
+    Assert-True ($ex -is [WrapClient.WrapAuthException]) "WrapAuthException, not a bare socket error: $(if ($ex) { $ex.GetType().FullName + ': ' + $ex.Message })"
+    Assert-Equal 'auth_failed' $ex.Code 'code'
+    Assert-True ($ex.Message -match '\[enroll\] enabled = true') "names [enroll]: $($ex.Message)"
+    Assert-True ([bool]$created.Name) '-OnKeyCreated ran before anything was sent'
+    $prov = New-Object System.Security.Cryptography.CngProvider($created.Provider)
+    $left = [System.Security.Cryptography.CngKey]::Exists($created.Name, $prov)
+    if ($left) { [System.Security.Cryptography.CngKey]::Open($created.Name, $prov).Delete() }
+    Assert-True (-not $left) 'the key container was deleted'
+}
+
+Test-Case 'enrollment: the token banner says when the command stops waiting before the host does (17.6)' {
+    $iv = $null
+    $ex = $null
+    $key = [hashtable]::Synchronized(@{ Name = $null; Provider = $null })
+    try {
+        Request-WrapEnrollment -Host $E.ListenAddr -HostUri $E.HostUri -TrustRoot $E.Trust -Name "banner-$tag-$([guid]::NewGuid().ToString('N').Substring(0, 6))" `
+            -TimeoutSec 6 -PollSeconds 1 -InformationVariable iv -OnKeyCreated ({ param($k) $key.Name = $k.KeyName; $key.Provider = $k.KeyProvider }.GetNewClosure())
+    } catch { $ex = $_.Exception }
+    $text = ($iv | ForEach-Object { "$_" }) -join "`n"
+    Assert-True ($ex -is [WrapClient.WrapRetryableException] -and $ex.Code -eq 'timeout') "times out: $(if ($ex) { $ex.Message })"
+    Assert-True ($text -match 'this command waits about \d+ s for the approval; the host keeps the request for about 15 min') "banner: $text"
+    Assert-True ($text -match 'wrapd pair approve [A-Z2-7]{4}-') "banner shows the approve command: $text"
+    $prov = New-Object System.Security.Cryptography.CngProvider($key.Provider)
+    Assert-True (-not [System.Security.Cryptography.CngKey]::Exists($key.Name, $prov)) 'the key container was deleted after the timeout'
 }
 
 # --- Listen mode: session ---------------------------------------------------------------------

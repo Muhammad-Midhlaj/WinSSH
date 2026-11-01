@@ -90,11 +90,59 @@ pub fn connector(agent: &Issued) -> tokio_rustls::TlsConnector {
     tokio_rustls::TlsConnector::from(Arc::new(cfg))
 }
 
+/// A TLS client that presents no certificate: an enrollment connection (5.10).
+pub fn anonymous_connector() -> tokio_rustls::TlsConnector {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
+        .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+}
+
 impl Client {
     /// Connects and completes the TLS handshake.
     pub async fn connect(addr: SocketAddr, agent: &Issued) -> Client {
         let tcp = TcpStream::connect(addr).await.expect("tcp connect");
         Client::connect_over(tcp, agent).await
+    }
+
+    /// Connects without a client certificate (5.10); `Err` when the host refuses the handshake.
+    pub async fn connect_anonymous(addr: SocketAddr) -> Result<Client, std::io::Error> {
+        let tcp = TcpStream::connect(addr).await.expect("tcp connect");
+        let tls = anonymous_connector()
+            .connect(ServerName::try_from("wrap-host").expect("server name"), tcp)
+            .await?;
+        let io: Io = Box::new(tls);
+        let (rd, wr) = tokio::io::split(io);
+        Ok(Client {
+            rd,
+            wr,
+            seq: 0,
+            last_in: 0,
+            caps: Caps::default(),
+            sid: None,
+        })
+    }
+
+    /// Writes already encoded bytes (for tests that must not panic on a closed connection).
+    pub async fn send_bytes_raw(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        self.wr.write_all(bytes).await?;
+        self.wr.flush().await
+    }
+
+    /// Reads the next frame, or `None` at EOF / on an error (a connection the host closed).
+    pub async fn try_next(&mut self) -> Option<Frame> {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            read_frame(&mut self.rd, &self.caps),
+        )
+        .await
+        .ok()?
+        .ok()
     }
 
     /// Runs the inner TLS client handshake over an existing stream (relay mode, 4.3).
@@ -289,6 +337,11 @@ default_run_as = \"restricted\"
 
 /// Writes `wrapd.toml` and `policy.toml` for a dev-mode listen host on loopback.
 pub fn write_config(data_dir: &Path, pki: &wrapd::cert::TestPki) -> PathBuf {
+    write_config_with(data_dir, pki, "")
+}
+
+/// [`write_config`] with extra TOML appended (another table, e.g. `[enroll]`).
+pub fn write_config_with(data_dir: &Path, pki: &wrapd::cert::TestPki, extra: &str) -> PathBuf {
     // `listen.bind` must name a port (1..65535): take a free one.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
@@ -296,7 +349,7 @@ pub fn write_config(data_dir: &Path, pki: &wrapd::cert::TestPki) -> PathBuf {
         .port();
     write_policy(data_dir);
     let config = format!(
-        "[host]\nmode = \"listen\"\ndata_dir = '{data}'\n\n[listen]\nbind = \"127.0.0.1:{port}\"\n\n[tls]\nhost_cert = '{hc}'\nhost_key = '{hk}'\nagents_ca = '{ca}'\n",
+        "[host]\nmode = \"listen\"\ndata_dir = '{data}'\n\n[listen]\nbind = \"127.0.0.1:{port}\"\n\n[tls]\nhost_cert = '{hc}'\nhost_key = '{hk}'\nagents_ca = '{ca}'\n{extra}",
         data = data_dir.display(),
         hc = pki.host.cert_path.display(),
         hk = pki.host.key_path.display(),

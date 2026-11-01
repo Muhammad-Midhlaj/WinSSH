@@ -16,6 +16,7 @@ namespace WrapSetup
         public readonly Font Title;
         public readonly Font Glyph;     // null without an icon font
         public readonly Font Large;     // choice titles
+        public readonly Font Token;     // the pairing token: large, fixed pitch
 
         static string glyphFamily;
         static bool glyphChecked;
@@ -32,6 +33,7 @@ namespace WrapSetup
             Bold = new Font(msg.FontFamily, pt, FontStyle.Bold, GraphicsUnit.Point);
             Title = new Font(msg.FontFamily, pt * 1.45f, FontStyle.Regular, GraphicsUnit.Point);
             Large = new Font(msg.FontFamily, pt * 1.2f, FontStyle.Regular, GraphicsUnit.Point);
+            Token = new Font("Consolas", pt, FontStyle.Bold, GraphicsUnit.Point);
             string g = GlyphFamily();
             if (g != null) Glyph = new Font(g, pt * 1.2f, FontStyle.Regular, GraphicsUnit.Point);
         }
@@ -75,6 +77,7 @@ namespace WrapSetup
             Bold.Dispose();
             Title.Dispose();
             Large.Dispose();
+            Token.Dispose();
             if (Glyph != null) Glyph.Dispose();
         }
     }

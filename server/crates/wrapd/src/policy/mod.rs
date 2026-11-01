@@ -33,6 +33,7 @@ use crate::config::LimitsCfg;
 use crate::identity::Principal;
 use crate::pathrules::{self, CanonicalRoot, RootResolver};
 
+pub(crate) use rules::{check_policy_text, check_rule_text, principals_matching};
 pub use rules::{
     effective_rule, file_name_of, glob_base_dir, is_protected_env, is_shell_name, parent_dir,
     AllowEntry, EffectiveRule, Limits, Policy, PolicyError, QuotaMode, Rule, DEFAULT_ENV_ALLOW,
