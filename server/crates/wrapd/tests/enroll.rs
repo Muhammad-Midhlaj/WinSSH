@@ -16,7 +16,7 @@ use wrap_proto::envelope::Kind;
 use wrapd::app::{self, StopRequest};
 use wrapd::cert::Issued;
 use wrapd::enroll::cli::{approve, deny, ApproveOptions, RuleSource};
-use wrapd::enroll::{display_token, generate_token};
+use wrapd::enroll::{display_token, generate_token, HostLayout};
 use wrapd::identity::RunMode;
 
 fn code(env: &wrap_proto::envelope::Envelope) -> Option<String> {
@@ -337,4 +337,185 @@ fn enroll_enabled_outside_listen_mode_is_a_startup_error() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("enroll.enabled"), "{err}");
+}
+
+/// `wrapd pair approve --preset full` (5.10, 20.2 test 63): the rule it writes loads on the
+/// host, `hello` reports it intersected with the `--dev` (virtual) profile, programs run by
+/// bare name and through the System32 glob, another certificate for the same name is refused
+/// because the rule pins the one the approval issued, and a `--repin` renewal admits the old
+/// and the new certificate side by side.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_preset_rule_loads_and_is_pinned_to_the_issued_certificate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("wrap");
+    std::fs::create_dir_all(&data).expect("data dir");
+    let pki = wrapd::cert::generate_test_pki(&dir.path().join("pki")).expect("test pki");
+    let config = write_config_with(&data, &pki, "\n[enroll]\nenabled = true\n");
+    // No catch-all rule: the pairing block alone decides what the new agent may do.
+    std::fs::write(
+        data.join("policy.toml"),
+        "[[rule]]\nprincipal = \"wrap://agent/ci-07\"\nallowed_verbs = [\"hello\", \"goodbye\"]\n",
+    )
+    .expect("policy");
+    let host = app::start(&config, RunMode::Dev)
+        .await
+        .expect("wrapd starts");
+    let addr = host.ctx.local_addr().expect("bound address");
+
+    let layout = HostLayout::current().expect("host layout");
+    let first = pair(
+        addr,
+        &data,
+        &pki,
+        "ops-01",
+        RuleSource::Full {
+            run_as_users: Vec::new(),
+            layout,
+        },
+    )
+    .await;
+    let policy = std::fs::read_to_string(data.join("policy.toml")).expect("policy");
+    assert!(policy.contains(&first.fp), "pinned: {policy}");
+
+    let (mut c, hello) = hello_when_admitted(addr, &first).await;
+    let pol = &hello.body["policy"];
+    let verbs: Vec<&str> = pol["allowed_verbs"]
+        .as_array()
+        .expect("verbs")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for v in wrapd::policy::VERBS {
+        assert!(verbs.contains(v), "{v} in {verbs:?}");
+    }
+    for flag in [
+        "process_scope_all",
+        "kill_outside_session",
+        "cmdline_in_list",
+    ] {
+        assert_eq!(pol[flag], json!(true), "{flag}: {pol}");
+    }
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let reads: Vec<String> = pol["read_roots"]
+        .as_array()
+        .expect("read_roots")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_ascii_uppercase())
+        .collect();
+    assert!(
+        reads
+            .iter()
+            .any(|r| r.trim_end_matches('\\') == drive.to_ascii_uppercase()),
+        "{drive} in {reads:?}"
+    );
+    // `--dev` has virtual-profile semantics (16.2): runner, service and elevation are removed
+    // by the profile, whatever the rule allows.
+    assert_eq!(pol["run_as_allowed"], json!(["restricted"]), "{pol}");
+    assert_eq!(pol["elevation_allowed"], json!(false), "{pol}");
+
+    // A bare name resolves through the literal entry, another program through the glob.
+    let windir = wrapd::enroll::windows_dir().expect("Windows directory");
+    for (program, args) in [
+        ("cmd.exe".to_owned(), json!(["/c", "echo", "full"])),
+        (format!("{windir}\\System32\\whoami.exe"), json!([])),
+    ] {
+        let id = c
+            .request("execute", json!({"program": program, "args": args}), &[])
+            .await;
+        let res = c.response(id).await;
+        assert_eq!(res.ok, Some(true), "execute {program}: {:?}", res.err);
+        let (_, _, exit) = c.collect_job(id).await;
+        assert_eq!(exit["exit_code"], json!(0), "{program}");
+    }
+    let gid = c.request("goodbye", json!({"reason": "done"}), &[]).await;
+    assert_eq!(c.response(gid).await.ok, Some(true));
+
+    // Another certificate for the same name, from the same Agents-CA: the pin refuses it.
+    let other = pki.issue_agent("ops-01", 24).expect("second certificate");
+    assert_ne!(other.fp, first.fp);
+    assert_refused(addr, &other).await;
+
+    // Renewal with --repin: the new certificate is admitted and the old one still is (5.4).
+    let second = pair(addr, &data, &pki, "ops-01", RuleSource::Repin).await;
+    let (mut c2, _) = hello_when_admitted(addr, &second).await;
+    let gid = c2.request("goodbye", json!({"reason": "done"}), &[]).await;
+    assert_eq!(c2.response(gid).await.ok, Some(true));
+    let mut c1 = Client::connect(addr, &first).await;
+    let hello = c1.hello(None).await;
+    assert_eq!(hello.ok, Some(true), "old certificate: {:?}", hello.err);
+    let gid = c1.request("goodbye", json!({"reason": "done"}), &[]).await;
+    assert_eq!(c1.response(gid).await.ok, Some(true));
+    assert_refused(addr, &other).await;
+
+    host.stop(StopRequest::Stop, None).await.expect("stop");
+}
+
+/// Enrolls `name` with a fresh key, approves it with `rule`, picks the certificate up.
+async fn pair(
+    addr: std::net::SocketAddr,
+    data: &std::path::Path,
+    pki: &wrapd::cert::TestPki,
+    name: &str,
+    rule: RuleSource,
+) -> Issued {
+    let (key, csr_pem) = csr(name);
+    let token = generate_token();
+    let res = one_shot(addr, "enroll", enroll_body(name, &csr_pem, &token)).await;
+    assert_eq!(res.ok, Some(true), "enroll: {:?}", res.err);
+    let opts = ApproveOptions {
+        days: 7,
+        rule,
+        org: "WRAP".into(),
+        ..ApproveOptions::new(data.to_path_buf(), pki.dir.clone())
+    };
+    let done = approve(&token, &opts).expect("approve");
+    let picked = one_shot(addr, "enroll_poll", json!({ "token": token })).await;
+    assert_eq!(picked.body["status"], json!("issued"));
+    let cert_pem = picked.body["cert"].as_str().expect("cert").to_owned();
+    Issued {
+        cert_path: PathBuf::new(),
+        key_path: PathBuf::new(),
+        cert_pem: cert_pem.clone(),
+        chain_pem: cert_pem,
+        key_pem: key.serialize_pem(),
+        cert_der: done.leaf.cert_der.clone(),
+        fp: done.leaf.fp.clone(),
+        serial_hex: done.leaf.serial_hex.clone(),
+        uri: Some(done.leaf.uri.clone()),
+        not_before: done.leaf.not_before,
+        not_after: done.leaf.not_after,
+    }
+}
+
+/// `hello` with `agent` until the host has reloaded the policy that admits it (13.8).
+async fn hello_when_admitted(
+    addr: std::net::SocketAddr,
+    agent: &Issued,
+) -> (Client, wrap_proto::envelope::Envelope) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let mut c = Client::connect(addr, agent).await;
+        let hello = c.hello(None).await;
+        if hello.ok == Some(true) {
+            return (c, hello);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never admitted: {:?}",
+            hello.err
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+async fn assert_refused(addr: std::net::SocketAddr, agent: &Issued) {
+    let mut c = Client::connect(addr, agent).await;
+    let hello = c.hello(None).await;
+    assert_eq!(hello.ok, Some(false));
+    assert_eq!(
+        code(&hello).as_deref(),
+        Some("auth_failed"),
+        "{:?}",
+        hello.err
+    );
 }

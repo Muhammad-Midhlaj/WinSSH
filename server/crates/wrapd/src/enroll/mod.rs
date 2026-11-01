@@ -2,8 +2,9 @@
 //! connects to the listen port **without** a client certificate, sends one `enroll` request
 //! (its name, a PKCS#10 request for a key it generated, a one-time pairing token), and polls
 //! with `enroll_poll` until the operator has run `wrapd pair approve <token>` on the host. The
-//! host signs the request's public key with Agents-CA, adds a narrow starting `[[rule]]` for the
-//! new principal to `policy.toml`, and hands the certificate out exactly once. From then on
+//! host signs the request's public key with Agents-CA, adds a narrow starting `[[rule]]` (or, with
+//! `--preset full`, the widest rule the policy allows, pinned to the certificate) for the new
+//! principal to `policy.toml`, and hands the certificate out exactly once. From then on
 //! every session is ordinary mutual TLS.
 //!
 //! Layout: `token.rs` (tokens, hashing, constant-time lookup), `store.rs` (the file store under
@@ -28,8 +29,10 @@ use wrap_proto::limits;
 use crate::cert;
 
 pub use rule::{
-    begin_marker, body_from_rule_file, check_body, default_rule_body, end_marker,
-    insert_rule_block, read_policy, replace_policy, rule_block, Placement,
+    begin_marker, body_from_rule_file, check_body, default_rule_body, end_marker, existing_block,
+    existing_block_pins, full_rule_body, insert_rule_block, read_policy, repin_body,
+    replace_policy, rule_block, windows_dir, HostLayout, Placement, Preset, FULL_PRESET_MARK,
+    PIN_PLACEHOLDER,
 };
 #[cfg(windows)]
 pub use serve::{prune_and_audit, serve};

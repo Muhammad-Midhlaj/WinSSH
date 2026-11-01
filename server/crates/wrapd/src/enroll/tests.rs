@@ -807,3 +807,452 @@ fn same_key_enrolls_cannot_drive_a_store_write_per_connect() {
     assert_eq!(written, 1);
     assert_eq!(s.list_pending().unwrap().len(), 1);
 }
+
+use wrap_proto::messages::ServiceProfile;
+
+fn layout(drives: &[char]) -> HostLayout {
+    HostLayout {
+        system_root: r"C:\Windows".into(),
+        fixed_drives: drives.to_vec(),
+        pwsh: Some(r"C:\Program Files\PowerShell\7\pwsh.exe".into()),
+        program_data: Some(r"C:\ProgramData".into()),
+    }
+}
+
+fn rule_of(body: &str) -> toml::Table {
+    let t: toml::Table = toml::from_str(body).unwrap();
+    t["rule"].as_array().unwrap()[0].as_table().unwrap().clone()
+}
+
+fn strings(rule: &toml::Table, key: &str) -> Vec<String> {
+    rule[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn block_rule(policy: &str, principal: &str) -> toml::Table {
+    rule_of(existing_block(policy, principal).unwrap())
+}
+
+#[test]
+fn full_preset_body_is_the_widest_rule_the_policy_loads() {
+    let p = "wrap://agent/ops-01";
+    let fp = "ab".repeat(32);
+    let body = full_rule_body(
+        p,
+        std::slice::from_ref(&fp),
+        &layout(&['D', 'C', 'C']),
+        &["ops".into(), " ops ".into(), "O'Brien".into()],
+        true,
+    );
+    check_body(&body, p).unwrap();
+    assert!(body.contains(FULL_PRESET_MARK));
+    let rule = rule_of(&body);
+    assert_eq!(strings(&rule, "pin"), vec![fp.clone()]);
+    assert_eq!(
+        strings(&rule, "allowed_verbs"),
+        crate::policy::VERBS.to_vec()
+    );
+    let exec = strings(&rule, "exec_allowlist");
+    for e in [
+        r"C:\Windows\System32\cmd.exe",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+        r"C:\Windows\System32\*.exe",
+        r"C:\Windows\*.exe",
+    ] {
+        assert!(exec.contains(&e.to_owned()), "{e}: {exec:?}");
+    }
+    assert_eq!(strings(&rule, "read_roots"), vec![r"C:\", r"D:\"]);
+    // C: holds the allowlisted programs, so it is not a write root (13.5); D: is.
+    assert_eq!(
+        strings(&rule, "write_roots"),
+        vec![r"C:\Users", r"C:\ProgramData", r"D:\"]
+    );
+    assert_eq!(strings(&rule, "env_allow"), vec!["*"]);
+    assert!(!rule.contains_key("env_allow_dangerous"));
+    assert_eq!(
+        strings(&rule, "run_as_allowed"),
+        vec![
+            "runner",
+            "restricted",
+            "service",
+            "user:ops",
+            "user:O'Brien"
+        ]
+    );
+    for flag in [
+        "elevation_allowed",
+        "process_scope_all",
+        "kill_outside_session",
+        "cmdline_in_list",
+    ] {
+        assert_eq!(rule[flag].as_bool(), Some(true), "{flag}");
+    }
+    assert!(!rule.contains_key("limits") && !rule.contains_key("audit"));
+
+    // It loads through the host's own checks under both profiles.
+    let scratch = r"C:\ProgramData\WRAP\sessions";
+    for profile in [ServiceProfile::System, ServiceProfile::Virtual] {
+        crate::policy::check_policy_text(&body, profile, true, Some(scratch)).unwrap();
+    }
+    // The naive widest rule (write on C:\ as well) is exactly what 13.5 refuses.
+    let mut t: toml::Table = toml::from_str(&body).unwrap();
+    let r = t.get_mut("rule").unwrap().as_array_mut().unwrap()[0]
+        .as_table_mut()
+        .unwrap();
+    let roots = [r"C:\", r"D:\"].map(|x| toml::Value::String(x.to_owned()));
+    r.insert("write_roots".into(), toml::Value::Array(roots.to_vec()));
+    let naive = toml::to_string(&t).unwrap();
+    let err = crate::policy::check_policy_text(&naive, ServiceProfile::System, true, Some(scratch))
+        .unwrap_err();
+    assert!(err.contains("write root"), "{err}");
+
+    // Without service.allow_service_run_as the rule carries no dormant `service` grant.
+    let no_service = rule_of(&full_rule_body(
+        p,
+        std::slice::from_ref(&fp),
+        &layout(&['C']),
+        &[],
+        false,
+    ));
+    assert_eq!(
+        strings(&no_service, "run_as_allowed"),
+        vec!["runner", "restricted"]
+    );
+
+    // Windows on D: (a fixed drive list that leaves it out): D: holds the programs, so it is
+    // not a bare write root, and C: is.
+    let d = HostLayout {
+        system_root: r"D:\Windows".into(),
+        fixed_drives: vec!['C'],
+        pwsh: None,
+        program_data: Some(r"D:\ProgramData".into()),
+    };
+    let rule = rule_of(&full_rule_body(p, std::slice::from_ref(&fp), &d, &[], true));
+    assert!(strings(&rule, "exec_allowlist")
+        .iter()
+        .all(|e| e.starts_with("D:")));
+    assert_eq!(strings(&rule, "read_roots"), vec![r"C:\", r"D:\"]);
+    assert_eq!(
+        strings(&rule, "write_roots"),
+        vec![r"C:\", r"D:\Users", r"D:\ProgramData"]
+    );
+
+    // Without PowerShell 7 or a second drive.
+    let mut l = layout(&['C']);
+    l.pwsh = None;
+    let rule = rule_of(&full_rule_body(p, std::slice::from_ref(&fp), &l, &[], true));
+    assert!(!strings(&rule, "exec_allowlist")
+        .iter()
+        .any(|e| e.contains("pwsh")));
+    assert_eq!(strings(&rule, "read_roots"), vec![r"C:\"]);
+    // A path with a quote stays valid TOML.
+    let mut q = layout(&['C']);
+    q.program_data = Some(r"C:\Data 'shared'".into());
+    check_body(
+        &full_rule_body(p, std::slice::from_ref(&fp), &q, &[], true),
+        p,
+    )
+    .unwrap();
+    // This machine's own layout loads too, and its system drive root is never a write root.
+    let mine = HostLayout::current().unwrap();
+    let body = full_rule_body(p, &[fp], &mine, &[], true);
+    crate::policy::check_policy_text(&body, ServiceProfile::System, true, None).unwrap();
+    let sys_drive = format!("{}\\", &mine.system_root[..2]);
+    assert!(!strings(&rule_of(&body), "write_roots")
+        .iter()
+        .any(|w| w.eq_ignore_ascii_case(&sys_drive)));
+}
+
+#[test]
+fn repin_adds_the_new_fp_and_keeps_the_block() {
+    let old = "aa".repeat(32);
+    let new = "bb".repeat(32);
+    let block = format!(
+        "[[rule]]\n# hand edit: no file writes\nprincipal = \"wrap://agent/x\"\npin = [\"{old}\"]  # first certificate\nallowed_verbs = [\"hello\"]\nelevation_allowed = false\n"
+    );
+    let body = repin_body(&block, &new).unwrap();
+    let rule = rule_of(&body);
+    assert_eq!(strings(&rule, "pin"), vec![old.clone(), new.clone()]);
+    assert_eq!(rule["elevation_allowed"].as_bool(), Some(false));
+    assert!(body.contains("# hand edit: no file writes"), "{body}");
+    assert!(body.contains("# first certificate"), "{body}");
+    // Twice is the same as once.
+    assert_eq!(repin_body(&body, &new).unwrap(), body);
+    // A block without a pin admits any certificate already: nothing to re-pin.
+    let open = "[[rule]]\nprincipal = \"wrap://agent/x\"\nallowed_verbs = [\"hello\"]\n";
+    assert!(repin_body(open, &new).unwrap_err().contains("no pin"));
+    let empty = "[[rule]]\nprincipal = \"wrap://agent/x\"\npin = []\n";
+    assert!(repin_body(empty, &new).is_err());
+}
+
+#[test]
+fn approve_with_the_full_preset_pins_the_issued_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let pki = crate::cert::generate_test_pki(&dir.path().join("pki")).unwrap();
+    let s = store(&data, 8);
+    let now = wrap_proto::time::now_ms();
+    let (_, c1) = csr("ops-01");
+    s.submit(request("ops-01", "FULL-ONE", &c1, 1), now)
+        .unwrap();
+    let existing = "[[rule]]\nprincipal = \"wrap://agent/ci-07\"\nallowed_verbs = [\"hello\"]\n";
+    std::fs::write(data.join("policy.toml"), existing).unwrap();
+    let full = |users: Vec<String>| RuleSource::Full {
+        run_as_users: users,
+        layout: layout(&['C', 'E']),
+    };
+
+    // --run-as-user values are checked before anything happens.
+    for bad in ["user:ops", "a:b", " ", "x\ny"] {
+        let err = approve(
+            "FULL-ONE",
+            &ApproveOptions {
+                rule: full(vec![bad.into()]),
+                ..opts(&data, &pki.dir)
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--run-as-user"), "{bad:?}: {err}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("policy.toml")).unwrap(),
+        existing
+    );
+
+    // The plan holds the checked body; nothing is written yet.
+    let o = ApproveOptions {
+        rule: full(vec!["ops".into()]),
+        ..opts(&data, &pki.dir)
+    };
+    let plan = super::cli::prepare("FULL-ONE", &o).unwrap();
+    let rp = plan.rule.as_ref().unwrap();
+    assert!(matches!(
+        rp.finish,
+        super::cli::Finish::Full {
+            include_service: false,
+            ..
+        }
+    ));
+    assert!(rp.body.contains(PIN_PLACEHOLDER));
+    assert_eq!(
+        std::fs::read_to_string(data.join("policy.toml")).unwrap(),
+        existing
+    );
+
+    let done = super::cli::commit(plan, &o).unwrap();
+    let policy = std::fs::read_to_string(data.join("policy.toml")).unwrap();
+    assert!(!policy.contains(PIN_PLACEHOLDER), "{policy}");
+    assert!(
+        policy.starts_with(existing),
+        "the earlier rule is untouched"
+    );
+    let p = "wrap://agent/ops-01";
+    assert_eq!(
+        existing_block_pins(&policy, p),
+        Some(vec![done.leaf.fp.clone()])
+    );
+    let rule = block_rule(&policy, p);
+    assert_eq!(strings(&rule, "read_roots"), vec![r"C:\", r"E:\"]);
+    // No wrapd.toml: service.allow_service_run_as is off, so `service` is left out.
+    assert_eq!(
+        strings(&rule, "run_as_allowed"),
+        vec!["runner", "restricted", "user:ops"]
+    );
+    for profile in [ServiceProfile::System, ServiceProfile::Virtual] {
+        crate::policy::check_policy_text(&policy, profile, false, None).unwrap();
+    }
+    assert_eq!(check_rule_count(&policy), 2);
+
+    // The operator narrows the block by hand.
+    let narrowed = policy.replace(
+        "elevation_allowed    = true",
+        "elevation_allowed    = false",
+    );
+    assert_ne!(narrowed, policy);
+    std::fs::write(data.join("policy.toml"), &narrowed).unwrap();
+
+    // The agent renews: a plain approval is refused and points at --repin, not at a preset.
+    let (_, c2) = csr("ops-01");
+    s.submit(request("ops-01", "FULL-TWO", &c2, 2), now)
+        .unwrap();
+    let err = approve("FULL-TWO", &opts(&data, &pki.dir))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--repin"), "{err}");
+    // --no-rule would keep a block that refuses the new certificate: the plan says so.
+    let keep = ApproveOptions {
+        rule: RuleSource::None,
+        ..opts(&data, &pki.dir)
+    };
+    let plan = super::cli::prepare("FULL-TWO", &keep).unwrap();
+    assert_eq!(plan.kept_pins, vec![done.leaf.fp.clone()]);
+    // --repin keeps the old pin and the operator's edit and adds the new certificate.
+    let renewed = approve(
+        "FULL-TWO",
+        &ApproveOptions {
+            rule: RuleSource::Repin,
+            ..opts(&data, &pki.dir)
+        },
+    )
+    .unwrap();
+    assert!(renewed.replaced);
+    assert!(renewed.dropped_pins.is_empty());
+    let policy = std::fs::read_to_string(data.join("policy.toml")).unwrap();
+    assert_eq!(
+        existing_block_pins(&policy, p),
+        Some(vec![done.leaf.fp.clone(), renewed.leaf.fp.clone()])
+    );
+    assert_eq!(
+        block_rule(&policy, p)["elevation_allowed"].as_bool(),
+        Some(false)
+    );
+    assert!(policy.contains(FULL_PRESET_MARK));
+    assert_eq!(check_rule_count(&policy), 2);
+
+    // --replace --preset full rewrites the block, drops the old pins and says which.
+    let (_, c3) = csr("ops-01");
+    s.submit(request("ops-01", "FULL-THREE", &c3, 3), now)
+        .unwrap();
+    let replaced = approve(
+        "FULL-THREE",
+        &ApproveOptions {
+            replace: true,
+            rule: full(Vec::new()),
+            ..opts(&data, &pki.dir)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        replaced.dropped_pins,
+        vec![done.leaf.fp.clone(), renewed.leaf.fp.clone()]
+    );
+    let policy = std::fs::read_to_string(data.join("policy.toml")).unwrap();
+    assert_eq!(
+        existing_block_pins(&policy, p),
+        Some(vec![replaced.leaf.fp.clone()])
+    );
+    assert_eq!(
+        block_rule(&policy, p)["elevation_allowed"].as_bool(),
+        Some(true)
+    );
+
+    // --repin without a pinned block for the name is refused before anything happens.
+    let (_, c4) = csr("plain-01");
+    s.submit(request("plain-01", "PLAIN", &c4, 4), now).unwrap();
+    let err = approve(
+        "PLAIN",
+        &ApproveOptions {
+            rule: RuleSource::Repin,
+            ..opts(&data, &pki.dir)
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("no complete"), "{err}");
+    // The default stays the narrow starting rule.
+    let plain = approve("PLAIN", &opts(&data, &pki.dir)).unwrap();
+    assert_eq!(
+        plain.rule_body.as_deref(),
+        Some(default_rule_body("wrap://agent/plain-01").as_str())
+    );
+    // A hand-pinned narrow block: the hint offers --repin and never the full preset.
+    let hand = std::fs::read_to_string(data.join("policy.toml"))
+        .unwrap()
+        .replace(
+            "principal      = \"wrap://agent/plain-01\"\n",
+            &format!(
+                "principal      = \"wrap://agent/plain-01\"\npin = [\"{}\"]\n",
+                plain.leaf.fp
+            ),
+        );
+    std::fs::write(data.join("policy.toml"), &hand).unwrap();
+    let (_, c5) = csr("plain-01");
+    s.submit(request("plain-01", "PLAIN-TWO", &c5, 5), now)
+        .unwrap();
+    let err = approve("PLAIN-TWO", &opts(&data, &pki.dir))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--repin") && !err.contains("--preset full"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_name_equal_to_the_pin_placeholder_is_pinned_correctly() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let pki = crate::cert::generate_test_pki(&dir.path().join("pki")).unwrap();
+    let s = store(&data, 4);
+    let name = PIN_PLACEHOLDER; // 64 zeros: a valid agent name (5.3) the requester may choose
+    let (_, c1) = csr(name);
+    s.submit(request(name, "ZEROS", &c1, 1), wrap_proto::time::now_ms())
+        .unwrap();
+    let done = approve(
+        "ZEROS",
+        &ApproveOptions {
+            rule: RuleSource::Full {
+                run_as_users: Vec::new(),
+                layout: layout(&['C']),
+            },
+            ..opts(&data, &pki.dir)
+        },
+    )
+    .unwrap();
+    let principal = format!("wrap://agent/{name}");
+    let policy = std::fs::read_to_string(data.join("policy.toml")).unwrap();
+    let rule = block_rule(&policy, &principal);
+    assert_eq!(rule["principal"].as_str(), Some(principal.as_str()));
+    assert_eq!(strings(&rule, "pin"), vec![done.leaf.fp.clone()]);
+}
+
+#[test]
+fn no_rule_warns_only_when_the_pinned_block_decides() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let pki = crate::cert::generate_test_pki(&dir.path().join("pki")).unwrap();
+    let s = store(&data, 4);
+    let p = "wrap://agent/ops-02";
+    let pinned = format!(
+        "{}\n[[rule]]\nprincipal = \"{p}\"\npin = [\"{}\"]\nallowed_verbs = [\"hello\"]\n{}\n",
+        begin_marker(p),
+        "cd".repeat(32),
+        end_marker(p)
+    );
+    std::fs::write(data.join("policy.toml"), &pinned).unwrap();
+    let (_, c1) = csr("ops-02");
+    s.submit(
+        request("ops-02", "NR-ONE", &c1, 1),
+        wrap_proto::time::now_ms(),
+    )
+    .unwrap();
+    let keep = ApproveOptions {
+        rule: RuleSource::None,
+        ..opts(&data, &pki.dir)
+    };
+    let done = approve("NR-ONE", &keep).unwrap();
+    assert_eq!(done.kept_pins, vec!["cd".repeat(32)]);
+    // An earlier unpinned rule decides instead: no warning.
+    let shadowed = format!(
+        "[[rule]]\nprincipal = \"wrap://agent/ops-*\"\nallowed_verbs = [\"hello\"]\n\n{pinned}"
+    );
+    std::fs::write(data.join("policy.toml"), &shadowed).unwrap();
+    let (_, c2) = csr("ops-02");
+    s.submit(
+        request("ops-02", "NR-TWO", &c2, 2),
+        wrap_proto::time::now_ms(),
+    )
+    .unwrap();
+    let done = approve("NR-TWO", &keep).unwrap();
+    assert!(done.kept_pins.is_empty());
+    assert_eq!(
+        done.matching.first().map(String::as_str),
+        Some("wrap://agent/ops-*")
+    );
+}

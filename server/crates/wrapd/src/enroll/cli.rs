@@ -7,7 +7,7 @@
 //! | Command | Does |
 //! |---|---|
 //! | `wrapd pair list` | prints the pending requests: id, name, key fingerprint, source, age, expiry |
-//! | `wrapd pair approve [<token>] --ca-dir <dir>` | finds the request by token hash (constant time) and shows it; refuses a name that already has a pairing block (`--replace`) or that an earlier rule matches (`--allow-shadowed`) and a policy file the host would not load; asks for confirmation on a console (`--yes`); then signs the CSR's public key with Agents-CA per the 5.2 agent profile (name from the request, default 7 days, at most 30), writes the marked `[[rule]]` block to `policy.toml` (`--rule <file>` for another body, `--no-rule` to skip), stores the issued record and drops the pending one |
+//! | `wrapd pair approve [<token>] --ca-dir <dir>` | finds the request by token hash (constant time) and shows it; refuses a name that already has a pairing block (`--replace`) or that an earlier rule matches (`--allow-shadowed`) and a policy file the host would not load; asks for confirmation on a console (`--yes`); then signs the CSR's public key with Agents-CA per the 5.2 agent profile (name from the request, default 7 days, at most 30), writes the marked `[[rule]]` block to `policy.toml` (`--preset full` for the widest rule the policy allows, pinned to the new certificate; `--repin` to renew a pinned block by adding the new certificate's fp to it; `--rule <file>` for another body; `--no-rule` to skip), stores the issued record and drops the pending one |
 //! | `wrapd pair deny <request_id\|token>` | writes a denial the agent's next poll reports |
 //!
 //! The token is read without echo from the console when it is not given on the command line;
@@ -24,8 +24,9 @@ use wrap_proto::uri::{Class, WrapUri};
 
 use super::store::{DeniedRecord, EnrollStore, IssuedRecord, PendingRecord};
 use super::{
-    body_from_rule_file, check_body, default_rule_body, insert_rule_block, is_request_id,
-    read_policy, replace_policy, token_hash, Placement,
+    body_from_rule_file, check_body, default_rule_body, existing_block, existing_block_pins,
+    full_rule_body, insert_rule_block, is_request_id, read_policy, repin_body, replace_policy,
+    token_hash, HostLayout, Placement, Preset, FULL_PRESET_MARK, PIN_PLACEHOLDER,
 };
 use crate::cert::{self, SignedLeaf};
 use crate::config::{Config, EnrollCfg};
@@ -59,10 +60,27 @@ pub enum PairCmd {
         /// Certificate lifetime in days, 1..=30.
         #[arg(long, default_value_t = limits::AGENT_CERT_DAYS)]
         days: u32,
-        /// A TOML file with the rule body to write instead of the conservative default
-        /// (its `principal` is overwritten).
+        /// A TOML file with the rule body to write instead of the starting rule (its
+        /// `principal` is overwritten).
         #[arg(long, conflicts_with = "no_rule")]
         rule: Option<PathBuf>,
+        /// The rule template: `narrow` (the starting rule: the ten verbs, cmd.exe and
+        /// powershell.exe, no file roots) or `full` (every verb, the shells and every program in
+        /// %SystemRoot% and System32, read on every fixed drive, write on every other fixed
+        /// drive and on \Users and %ProgramData% of the system drive, every run_as with
+        /// elevation, all processes; pinned to the certificate this approval issues). Both
+        /// load through the normal policy checks.
+        #[arg(long, value_enum, default_value_t = Preset::Narrow, conflicts_with_all = ["rule", "no_rule"])]
+        preset: Preset,
+        /// With `--preset full`: also allow `run_as = "user:<NAME>"` (repeatable); elevation
+        /// needs one (13.7) and the `system` profile.
+        #[arg(long = "run-as-user", value_name = "NAME")]
+        run_as_user: Vec<String>,
+        /// Renew an agent whose pairing block pins its certificate (as `--preset full` writes):
+        /// add the new certificate's fp to the block's `pin` set and keep the rest of the block,
+        /// edits included. The old certificate stays admitted until you remove its fp.
+        #[arg(long, conflicts_with_all = ["rule", "no_rule", "preset", "replace", "run_as_user"])]
+        repin: bool,
         /// Do not touch the policy file.
         #[arg(long)]
         no_rule: bool,
@@ -102,12 +120,92 @@ pub enum PairCmd {
 /// Where the rule body of an approval comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleSource {
-    /// [`default_rule_body`].
+    /// [`default_rule_body`] (`--preset narrow`, the default).
     Default,
+    /// [`full_rule_body`] (`--preset full`), pinned to the certificate the approval issues.
+    Full {
+        /// `--run-as-user` names.
+        run_as_users: Vec<String>,
+        /// The host the rule is written for ([`HostLayout::current`] on the command line).
+        layout: HostLayout,
+    },
+    /// `--repin`: the existing pinned block, with the new certificate's `fp` added to its pins.
+    Repin,
     /// `--rule <file>`.
     File(PathBuf),
     /// `--no-rule`.
     None,
+}
+
+/// How [`commit`] builds the body it writes from the issued certificate's `fp`. [`prepare`]
+/// builds the checked body the same way with [`PIN_PLACEHOLDER`], so the two differ only in
+/// that one `pin` value (no text substitution: the requester chooses the name, which could
+/// contain any such value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finish {
+    /// The checked body is written as it is (it pins nothing new).
+    AsChecked,
+    /// [`full_rule_body`] pinned to the new certificate.
+    Full {
+        layout: HostLayout,
+        run_as_users: Vec<String>,
+        /// `service` goes into `run_as_allowed` (the host allows it at approval).
+        include_service: bool,
+    },
+    /// [`repin_body`] of the existing block.
+    Repin {
+        /// The existing block's body.
+        block: String,
+    },
+}
+
+impl Finish {
+    /// The body for a certificate with fingerprint `fp`; `checked` is the [`Finish::AsChecked`]
+    /// body.
+    pub fn body(&self, principal: &str, fp: &str, checked: &str) -> Result<String, String> {
+        match self {
+            Finish::AsChecked => Ok(checked.to_owned()),
+            Finish::Full {
+                layout,
+                run_as_users,
+                include_service,
+            } => Ok(full_rule_body(
+                principal,
+                &[fp.to_owned()],
+                layout,
+                run_as_users,
+                *include_service,
+            )),
+            Finish::Repin { block } => repin_body(block, fp),
+        }
+    }
+}
+
+/// What the operator sees in place of the `fp` that does not exist yet.
+const FP_TO_COME: &str = "<fp of the certificate about to be issued>";
+
+/// A `--run-as-user` value: an account name (`DOMAIN\name` allowed), without the `user:`
+/// prefix and without the characters Windows refuses in account names.
+fn check_run_as_user(u: &str) -> anyhow::Result<()> {
+    let t = u.trim();
+    if t.len() >= 5 && t[..5].eq_ignore_ascii_case("user:") {
+        bail!("--run-as-user {u:?}: give the account name without \"user:\"");
+    }
+    if t.is_empty()
+        || t.chars()
+            .any(|c| c.is_control() || "\"/[]:;|=,+*?<>".contains(c))
+    {
+        bail!("--run-as-user {u:?} is not an account name");
+    }
+    Ok(())
+}
+
+/// `service.allow_service_run_as` of `<data_dir>\wrapd.toml` (the table-18 default when the
+/// file does not load).
+fn allow_service_run_as(data_dir: &Path) -> bool {
+    Config::load(&data_dir.join(CONFIG_FILE))
+        .map(|c| c.service.allow_service_run_as)
+        .unwrap_or(limits::ALLOW_SERVICE_RUN_AS)
 }
 
 fn parse_profile(s: &str) -> Result<ServiceProfile, String> {
@@ -171,14 +269,19 @@ impl ApproveOptions {
 pub struct RulePlan {
     /// The policy file.
     pub path: PathBuf,
-    /// The rule body (one `[[rule]]`).
+    /// The checked rule body (one `[[rule]]`; with [`PIN_PLACEHOLDER`] where the new `fp` goes).
     pub body: String,
     /// The file as it was read (the edit is refused if it changes before it is written).
     pub existing: String,
-    /// The file with the block in place.
+    /// The file with the checked block in place.
     pub placement: Placement,
     /// Load-time warnings (13.3, 13.5) about the new rule.
     pub warnings: Vec<String>,
+    /// How [`commit`] builds the written body.
+    pub finish: Finish,
+    /// Pins of the block being replaced that the new body does not keep: those certificates
+    /// are refused once the host reloads.
+    pub dropped_pins: Vec<String>,
 }
 
 /// What an approval will do, worked out (and checked) before anything is signed or written:
@@ -196,6 +299,10 @@ pub struct Plan {
     /// With `--no-rule`: the `principal` globs of the rules in the policy file that match the
     /// principal (the first decides what the agent may do).
     pub matching: Vec<String>,
+    /// With `--no-rule`: the pins of the pairing block for the name when that block is the
+    /// first rule matching it (it decides) and has pins: the new certificate is not among them,
+    /// so the block refuses it.
+    pub kept_pins: Vec<String>,
 }
 
 /// What [`approve`] did.
@@ -220,6 +327,10 @@ pub struct Approved {
     pub warnings: Vec<String>,
     /// With `--no-rule`: the rules of the policy file that match the principal.
     pub matching: Vec<String>,
+    /// With `--no-rule`: see [`Plan::kept_pins`] (the new certificate is refused by them).
+    pub kept_pins: Vec<String>,
+    /// See [`RulePlan::dropped_pins`].
+    pub dropped_pins: Vec<String>,
 }
 
 /// Opens the store of `data_dir`, taking the `[enroll]` settings from `<data_dir>\wrapd.toml`
@@ -282,28 +393,90 @@ pub fn prepare(token: &str, opts: &ApproveOptions) -> anyhow::Result<Plan> {
 
     let path = opts.policy_path();
     let existing = read_policy(&path).map_err(anyhow::Error::msg)?;
+    let old_pins = existing_block_pins(&existing, &principal).unwrap_or_default();
+    let kept_pins = match &opts.rule {
+        // The pairing block decides only when no earlier rule matches the name first.
+        RuleSource::None => match existing.find(&super::begin_marker(&principal)) {
+            Some(bi) if principals_matching(&existing[..bi], &principal).is_empty() => {
+                old_pins.clone()
+            }
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
     let (rule, matching) = match &opts.rule {
         RuleSource::None => (None, principals_matching(&existing, &principal)),
         source => {
-            let body = match source {
+            let (body, finish) = match source {
                 RuleSource::File(file) => {
                     let text = std::fs::read_to_string(file)
                         .with_context(|| format!("reading {}", file.display()))?;
-                    body_from_rule_file(&text, &principal).map_err(anyhow::Error::msg)?
+                    (
+                        body_from_rule_file(&text, &principal).map_err(anyhow::Error::msg)?,
+                        Finish::AsChecked,
+                    )
                 }
-                _ => default_rule_body(&principal),
+                RuleSource::Full {
+                    run_as_users,
+                    layout,
+                } => {
+                    for u in run_as_users {
+                        check_run_as_user(u)?;
+                    }
+                    let finish = Finish::Full {
+                        layout: layout.clone(),
+                        run_as_users: run_as_users.clone(),
+                        include_service: allow_service_run_as(&opts.data_dir),
+                    };
+                    let body = finish
+                        .body(&principal, PIN_PLACEHOLDER, "")
+                        .map_err(anyhow::Error::msg)?;
+                    (body, finish)
+                }
+                RuleSource::Repin => {
+                    let block = existing_block(&existing, &principal).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--repin: {} has no complete `# wrapd pair: {principal}` block to renew; approve without --repin. Nothing was changed.",
+                            path.display()
+                        )
+                    })?;
+                    let finish = Finish::Repin {
+                        block: block.to_owned(),
+                    };
+                    let body = finish
+                        .body(&principal, PIN_PLACEHOLDER, "")
+                        .map_err(|e| anyhow::anyhow!("--repin: {e}. Nothing was changed."))?;
+                    (body, finish)
+                }
+                _ => (default_rule_body(&principal), Finish::AsChecked),
             };
             check_body(&body, &principal).map_err(anyhow::Error::msg)?;
             let placement = insert_rule_block(&existing, &principal, &body)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("editing {}", path.display()))?;
-            if placement.replaced && !opts.replace {
+            let repin = matches!(source, RuleSource::Repin);
+            if placement.replaced && !opts.replace && !repin {
+                let full_block = existing_block(&existing, &principal)
+                    .is_some_and(|b| b.contains(FULL_PRESET_MARK));
+                let hint = if old_pins.is_empty() {
+                    "--no-rule (keeps the current rule) or --replace (rewrites it with the new body)".to_owned()
+                } else {
+                    format!(
+                        "--repin (adds the new certificate's fp to the block's {} pin(s) and keeps the rest of the block; remove the old fp once the agent has its new certificate) or --replace (rewrites the block{}; the old certificate is refused as soon as the host reloads)",
+                        old_pins.len(),
+                        if full_block {
+                            ", e.g. --replace --preset full"
+                        } else {
+                            " with the new body"
+                        }
+                    )
+                };
                 bail!(
-                    "{} already has a `# wrapd pair: {principal}` block: another certificate for this name is already in use, or this agent is renewing. Check `wrapd pair list` (request {} from {}:{}); to renew, approve again with --no-rule (keeps the current rule) or --replace (rewrites it with the new body). Nothing was changed.",
+                    "{} already has a `# wrapd pair: {principal}` block: another certificate for this name is already in use, or this agent is renewing. Check `wrapd pair list` (request {} from {}:{}); to renew, approve again with {hint}. Nothing was changed.",
                     path.display(),
                     request.request_id,
                     request.peer.ip,
-                    request.peer.port
+                    request.peer.port,
                 );
             }
             if !placement.shadowed_by.is_empty() && !opts.allow_shadowed {
@@ -319,6 +492,31 @@ pub fn prepare(token: &str, opts: &ApproveOptions) -> anyhow::Result<Plan> {
                 );
             }
             let warnings = check_policy_file(opts, &path, &existing, &placement.text, &principal)?;
+            let dropped_pins = if placement.replaced && !repin {
+                let new_pins: Vec<String> = toml::from_str::<toml::Table>(&body)
+                    .ok()
+                    .and_then(|t| {
+                        t.get("rule")?
+                            .as_array()?
+                            .first()?
+                            .as_table()?
+                            .get("pin")?
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                    })
+                    .unwrap_or_default();
+                old_pins
+                    .iter()
+                    .filter(|p| !new_pins.iter().any(|n| n.eq_ignore_ascii_case(p)))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (
                 Some(RulePlan {
                     path,
@@ -326,6 +524,8 @@ pub fn prepare(token: &str, opts: &ApproveOptions) -> anyhow::Result<Plan> {
                     existing,
                     placement,
                     warnings,
+                    finish,
+                    dropped_pins,
                 }),
                 Vec::new(),
             )
@@ -337,6 +537,7 @@ pub fn prepare(token: &str, opts: &ApproveOptions) -> anyhow::Result<Plan> {
         key_kind: facts.key_kind,
         rule,
         matching,
+        kept_pins,
     })
 }
 
@@ -350,9 +551,7 @@ fn check_policy_file(
     merged: &str,
     principal: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let allow_service_run_as = Config::load(&opts.data_dir.join(CONFIG_FILE))
-        .map(|c| c.service.allow_service_run_as)
-        .unwrap_or(limits::ALLOW_SERVICE_RUN_AS);
+    let allow_service_run_as = allow_service_run_as(&opts.data_dir);
     let data_dir = std::path::absolute(&opts.data_dir).unwrap_or_else(|_| opts.data_dir.clone());
     let scratch = format!(
         "{}\\{}",
@@ -436,15 +635,30 @@ pub fn commit(plan: Plan, opts: &ApproveOptions) -> anyhow::Result<Approved> {
 
     // The rule first: an approval whose rule cannot be written must not hand out a certificate
     // that no rule admits (the operator would see a policy_denied agent and no explanation).
+    let mut dropped_pins = Vec::new();
     let (policy_path, rule_body, replaced, shadowed_by, warnings) = match plan.rule {
         None => (None, None, false, Vec::new(), Vec::new()),
         Some(r) => {
-            replace_policy(&r.path, &r.existing, &r.placement.text).map_err(anyhow::Error::msg)?;
+            // The body `prepare` checked, built again with the issued certificate's fp in its
+            // `pin` (nothing else differs, so the check holds for what is written).
+            let (body, placement) = if r.finish == Finish::AsChecked {
+                (r.body, r.placement)
+            } else {
+                let body = r
+                    .finish
+                    .body(&plan.principal, &leaf.fp, &r.body)
+                    .map_err(anyhow::Error::msg)?;
+                let placement = insert_rule_block(&r.existing, &plan.principal, &body)
+                    .map_err(anyhow::Error::msg)?;
+                (body, placement)
+            };
+            replace_policy(&r.path, &r.existing, &placement.text).map_err(anyhow::Error::msg)?;
+            dropped_pins = r.dropped_pins;
             (
                 Some(r.path),
-                Some(r.body),
-                r.placement.replaced,
-                r.placement.shadowed_by,
+                Some(body),
+                placement.replaced,
+                placement.shadowed_by,
                 r.warnings,
             )
         }
@@ -476,6 +690,8 @@ pub fn commit(plan: Plan, opts: &ApproveOptions) -> anyhow::Result<Approved> {
         shadowed_by,
         warnings,
         matching: plan.matching,
+        kept_pins: plan.kept_pins,
+        dropped_pins,
     })
 }
 
@@ -662,16 +878,21 @@ fn print_plan(plan: &Plan) {
     );
     match &plan.rule {
         Some(rp) => {
+            let repin = matches!(rp.finish, Finish::Repin { .. });
             println!(
                 "policy:     {} {} ({})",
-                if rp.placement.replaced {
+                if repin {
+                    "RE-PINS the existing pairing block for this name in"
+                } else if rp.placement.replaced {
                     "REPLACES the existing pairing block for this name in"
                 } else {
                     "appends a rule block to"
                 },
                 rp.path.display(),
-                if rp.placement.replaced {
-                    "--replace"
+                if repin {
+                    "--repin: adds the new certificate's fp to its pin set, keeps the rest; checked: the host loads it"
+                } else if rp.placement.replaced {
+                    "--replace; checked: the host loads it"
                 } else {
                     "checked: the host loads it"
                 }
@@ -682,7 +903,42 @@ fn print_plan(plan: &Plan) {
                     plan.principal
                 );
             }
+            if !rp.dropped_pins.is_empty() {
+                eprintln!(
+                    "warning: the block being replaced pins {} certificate(s) the new rule does not ({}); they are refused as soon as the host reloads, before the agent has picked up its new certificate (--repin keeps them)",
+                    rp.dropped_pins.len(),
+                    rp.dropped_pins
+                        .iter()
+                        .map(|p| short_fp(p))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            if let Finish::Full {
+                include_service, ..
+            } = &rp.finish
+            {
+                println!(
+                    "access:     FULL (--preset full). {} gets the rule below: every verb, any program through the shells, files on every fixed drive, every run_as with elevation, all processes. It is pinned to the certificate this approval issues.",
+                    plan.principal
+                );
+                if !include_service {
+                    println!(
+                        "note:       run_as \"service\" is left out: wrapd.toml has service.allow_service_run_as = false (16.14). Set it and approve the agent's next request with --replace --preset full, or add \"service\" to the block, if this agent needs the service identity."
+                    );
+                }
+            }
+            // The rule exactly as it will be written, with the fp still to come.
+            match rp.finish.body(&plan.principal, FP_TO_COME, &rp.body) {
+                Ok(b) => println!("{b}"),
+                Err(_) => println!("{}", rp.body),
+            }
         }
+        None if !plan.kept_pins.is_empty() => println!(
+            "policy:     not edited (--no-rule); WARNING: the pairing block for {} pins {} other certificate(s), so it will refuse the new one (auth_failed) until you add its fp or approve with --replace",
+            plan.principal,
+            plan.kept_pins.len()
+        ),
         None if plan.matching.is_empty() => println!(
             "policy:     not edited (--no-rule), and no rule matches {} yet: its sessions are refused until you add one",
             plan.principal
@@ -773,6 +1029,9 @@ pub fn run(cmd: PairCmd) -> anyhow::Result<()> {
             data_dir,
             days,
             rule,
+            preset,
+            run_as_user,
+            repin,
             no_rule,
             policy,
             org,
@@ -781,14 +1040,26 @@ pub fn run(cmd: PairCmd) -> anyhow::Result<()> {
             profile,
             yes,
         } => {
+            if !run_as_user.is_empty() && preset != Preset::Full {
+                bail!("--run-as-user needs --preset full (with another rule, write run_as_allowed in it)");
+            }
             let token = match token {
                 Some(t) => t,
                 None => read_token_no_echo()?,
             };
             let rule = if no_rule {
                 RuleSource::None
+            } else if repin {
+                RuleSource::Repin
+            } else if let Some(file) = rule {
+                RuleSource::File(file)
+            } else if preset == Preset::Full {
+                RuleSource::Full {
+                    run_as_users: run_as_user,
+                    layout: HostLayout::current().map_err(anyhow::Error::msg)?,
+                }
             } else {
-                rule.map_or(RuleSource::Default, RuleSource::File)
+                RuleSource::Default
             };
             let opts = ApproveOptions {
                 days,
@@ -834,7 +1105,30 @@ pub fn run(cmd: PairCmd) -> anyhow::Result<()> {
                     for w in &done.warnings {
                         println!("note:       {w}");
                     }
-                    if matches!(opts.rule, RuleSource::Default) {
+                    for p in &done.dropped_pins {
+                        println!(
+                            "note:       the certificate with fp {p} is no longer pinned and is refused from now on"
+                        );
+                    }
+                    if matches!(opts.rule, RuleSource::Repin) {
+                        println!(
+                            "edit:       the block now also pins fp {}. Once {} has picked up and uses this certificate, remove the old fp(s) from `pin` in the block between \"{}\" and \"{}\" in {}; the host reloads the file when it is saved.",
+                            done.leaf.fp,
+                            done.leaf.uri,
+                            super::begin_marker(&done.issued.principal),
+                            super::end_marker(&done.issued.principal),
+                            path.display()
+                        );
+                    } else if matches!(opts.rule, RuleSource::Full { .. }) {
+                        println!(
+                            "edit:       this rule gives {} the widest access the policy allows and admits only the certificate fp {}. To narrow it, edit the block between \"{}\" and \"{}\" in {}; the host reloads the file when it is saved. To renew, approve the agent's next request with --repin (keeps this block and your edits).",
+                            done.leaf.uri,
+                            done.leaf.fp,
+                            super::begin_marker(&done.issued.principal),
+                            super::end_marker(&done.issued.principal),
+                            path.display()
+                        );
+                    } else if matches!(opts.rule, RuleSource::Default) {
                         println!(
                             "edit:       this starting rule lets {} connect and start cmd.exe and powershell.exe, which can run any program as its run_as identity, and gives it no file access beyond its session scratch directory. Narrow exec_allowlist, or add read_roots / write_roots, in the block between \"{}\" and \"{}\" in {}; the host reloads the file when it is saved.",
                             done.leaf.uri,
@@ -852,6 +1146,12 @@ pub fn run(cmd: PairCmd) -> anyhow::Result<()> {
                         );
                     }
                 }
+                _ if !done.kept_pins.is_empty() => println!(
+                    "policy:     not edited (--no-rule); WARNING: the pairing block for {} pins {} other certificate(s) and refuses this one (auth_failed) until you add fp {} to its pin set (or approve the agent's next request with --repin)",
+                    done.leaf.uri,
+                    done.kept_pins.len(),
+                    done.leaf.fp
+                ),
                 _ if done.matching.is_empty() => println!(
                     "policy:     not edited (--no-rule); add a [[rule]] for {} yourself",
                     done.leaf.uri
