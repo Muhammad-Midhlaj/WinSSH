@@ -208,9 +208,34 @@ impl Connection {
         self.cursors.lock().get(&(job_id, ch)).copied().unwrap_or(0)
     }
 
-    /// Sets the cursor of `(job, channel)`.
-    pub fn set_cursor(&self, job_id: RequestId, ch: Channel, seq: u64) {
+    /// Sets a job's cursors from the client (`hello.resume_streams`, `stream_output`) and cancels
+    /// its stream, so that no delivery still in flight can move them afterwards (11.3: the
+    /// client's cursor wins over a superseded replay).
+    pub fn reset_cursors(&self, job_id: RequestId, stdout_seq: u64, stderr_seq: u64) {
+        let mut a = self.attachments.lock();
+        if let Some((_, t)) = a.remove(&job_id) {
+            t.cancel();
+        }
+        let mut c = self.cursors.lock();
+        c.insert((job_id, Channel::Stdout), stdout_seq);
+        c.insert((job_id, Channel::Stderr), stderr_seq);
+    }
+
+    /// Records a delivery of attachment `generation`; `false` (cursor unchanged) once that
+    /// attachment was replaced, detached or reset.
+    pub fn advance_cursor(
+        &self,
+        job_id: RequestId,
+        ch: Channel,
+        seq: u64,
+        generation: u64,
+    ) -> bool {
+        let a = self.attachments.lock();
+        if !a.get(&job_id).is_some_and(|(g, _)| *g == generation) {
+            return false;
+        }
         self.cursors.lock().insert((job_id, ch), seq);
+        true
     }
 
     fn has_streams(&self) -> bool {

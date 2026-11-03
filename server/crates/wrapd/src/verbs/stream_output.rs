@@ -46,8 +46,7 @@ pub async fn handle(
                 serde_json::to_value(&res).unwrap_or_else(|_| json!({})),
             ));
         }
-        conn.set_cursor(job_id, Channel::Stdout, req.stdout_seq);
-        conn.set_cursor(job_id, Channel::Stderr, req.stderr_seq);
+        conn.reset_cursors(job_id, req.stdout_seq, req.stderr_seq);
         let gap = output::gap(req.stdout_seq, out) || output::gap(req.stderr_seq, err);
         let res = respond(state, out, err, gap);
         conn.respond(
@@ -82,8 +81,7 @@ pub async fn handle(
             serde_json::to_value(&res).unwrap_or_else(|_| json!({})),
         ));
     }
-    conn.set_cursor(job_id, Channel::Stdout, req.stdout_seq);
-    conn.set_cursor(job_id, Channel::Stderr, req.stderr_seq);
+    conn.reset_cursors(job_id, req.stdout_seq, req.stderr_seq);
     let gap = output::gap(req.stdout_seq, out) || output::gap(req.stderr_seq, err);
     let res = respond(JobState::Completed, out, err, gap);
     conn.respond(

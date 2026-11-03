@@ -473,17 +473,46 @@ fn exit_event(job_id: RequestId, sid: Option<Sid>, exit: &ExitInfo) -> Envelope 
     )
 }
 
-/// Sends a chunk if it is past the connection's cursor, advancing the cursor.
-async fn deliver(conn: &Arc<Connection>, job_id: RequestId, c: &OutputChunk) -> bool {
+/// One stream of a job's events on a connection ([`Connection::begin_attachment`]).
+struct Attachment {
+    generation: u64,
+    token: CancellationToken,
+}
+
+impl Attachment {
+    fn begin(conn: &Connection, job_id: RequestId) -> Attachment {
+        let (generation, token) = conn.begin_attachment(job_id);
+        Attachment { generation, token }
+    }
+
+    /// Queues a frame unless the attachment is cancelled first: a stream that a `stream_output`,
+    /// a detach or a newer attachment superseded sends nothing more, even mid-send.
+    async fn send(&self, conn: &Connection, env: Envelope, payload: Bytes) -> bool {
+        tokio::select! {
+            biased;
+            () = self.token.cancelled() => false,
+            r = conn.send(env, payload) => r.is_ok(),
+        }
+    }
+}
+
+/// Sends a chunk if it is past the connection's cursor, advancing the cursor. `false` ends the
+/// stream: the connection is gone, or the attachment was superseded, whose client-set cursor
+/// then stands (11.3).
+async fn deliver(
+    conn: &Arc<Connection>,
+    att: &Attachment,
+    job_id: RequestId,
+    c: &OutputChunk,
+) -> bool {
     if c.seq <= conn.cursor(job_id, c.channel) {
         return true;
     }
     let env = output_event(job_id, conn.sid(), c);
-    if conn.send(env, c.bytes.clone()).await.is_err() {
+    if !att.send(conn, env, c.bytes.clone()).await {
         return false;
     }
-    conn.set_cursor(job_id, c.channel, c.seq);
-    true
+    conn.advance_cursor(job_id, c.channel, c.seq, att.generation)
 }
 
 /// Streams a job that is still in memory on `conn` from its cursors: retained events, live
@@ -494,51 +523,52 @@ pub fn attach_live(
     conn: &Arc<Connection>,
     job: Arc<Job>,
 ) {
-    let (generation, token) = conn.begin_attachment(job.id);
+    let att = Attachment::begin(conn, job.id);
     let conn = Arc::clone(conn);
     tokio::spawn(async move {
-        stream_live(&conn, &job, &token).await;
-        conn.end_attachment(job.id, generation);
+        stream_live(&conn, &job, &att).await;
+        conn.end_attachment(job.id, att.generation);
     });
 }
 
 async fn resubscribe(
     conn: &Arc<Connection>,
+    att: &Attachment,
     job: &Arc<Job>,
     ch: Channel,
 ) -> Option<broadcast::Receiver<OutputChunk>> {
     let (replay, rx) = job.output.subscribe(ch, conn.cursor(job.id, ch));
     for c in &replay.chunks {
-        if !deliver(conn, job.id, c).await {
+        if !deliver(conn, att, job.id, c).await {
             return None;
         }
     }
     Some(rx)
 }
 
-async fn stream_live(conn: &Arc<Connection>, job: &Arc<Job>, token: &CancellationToken) {
-    let Some(mut out) = resubscribe(conn, job, Channel::Stdout).await else {
+async fn stream_live(conn: &Arc<Connection>, job: &Arc<Job>, att: &Attachment) {
+    let Some(mut out) = resubscribe(conn, att, job, Channel::Stdout).await else {
         return;
     };
-    let Some(mut err) = resubscribe(conn, job, Channel::Stderr).await else {
+    let Some(mut err) = resubscribe(conn, att, job, Channel::Stderr).await else {
         return;
     };
     let (mut out_done, mut err_done) = (false, false);
     while !(out_done && err_done) {
         let (ch, r) = tokio::select! {
-            () = token.cancelled() => return,
+            () = att.token.cancelled() => return,
             r = out.recv(), if !out_done => (Channel::Stdout, r),
             r = err.recv(), if !err_done => (Channel::Stderr, r),
         };
         match r {
             Ok(c) => {
-                if !deliver(conn, job.id, &c).await {
+                if !deliver(conn, att, job.id, &c).await {
                     return;
                 }
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 // 11.4: a slow client gets a gap, never a stalled job: resume from the ring.
-                let Some(rx) = resubscribe(conn, job, ch).await else {
+                let Some(rx) = resubscribe(conn, att, job, ch).await else {
                     return;
                 };
                 match ch {
@@ -554,15 +584,14 @@ async fn stream_live(conn: &Arc<Connection>, job: &Arc<Job>, token: &Cancellatio
     }
     let mut rx = job.exit.subscribe();
     let exit = tokio::select! {
-        () = token.cancelled() => return,
+        () = att.token.cancelled() => return,
         r = rx.wait_for(Option::is_some) => match r {
             Ok(v) => v.clone(),
             Err(_) => return,
         },
     };
     if let Some(exit) = exit {
-        let _ = conn
-            .send(exit_event(job.id, conn.sid(), &exit), Bytes::new())
+        att.send(conn, exit_event(job.id, conn.sid(), &exit), Bytes::new())
             .await;
     }
 }
@@ -577,7 +606,7 @@ pub fn attach_completed(
     job_id: RequestId,
     exit: ExitInfo,
 ) {
-    let (generation, token) = conn.begin_attachment(job_id);
+    let att = Attachment::begin(conn, job_id);
     let conn = Arc::clone(conn);
     let retention = Arc::clone(&ctx.retention);
     tokio::spawn(async move {
@@ -588,19 +617,16 @@ pub fn attach_completed(
                 tokio::task::spawn_blocking(move || r.replay(job_sid, job_id, ch, cursor)).await;
             if let Ok(Ok(replay)) = replay {
                 for c in &replay.chunks {
-                    if token.is_cancelled() || !deliver(&conn, job_id, c).await {
-                        conn.end_attachment(job_id, generation);
+                    if !deliver(&conn, &att, job_id, c).await {
+                        conn.end_attachment(job_id, att.generation);
                         return;
                     }
                 }
             }
         }
-        if !token.is_cancelled() {
-            let _ = conn
-                .send(exit_event(job_id, conn.sid(), &exit), Bytes::new())
-                .await;
-        }
-        conn.end_attachment(job_id, generation);
+        att.send(&conn, exit_event(job_id, conn.sid(), &exit), Bytes::new())
+            .await;
+        conn.end_attachment(job_id, att.generation);
     });
 }
 

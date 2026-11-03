@@ -548,8 +548,7 @@ async fn resume(
     let mut jobs = Vec::with_capacity(req.resume_streams.len());
     let mut replays = Vec::new();
     for rs in &req.resume_streams {
-        conn.set_cursor(rs.job_id, Channel::Stdout, rs.stdout_seq);
-        conn.set_cursor(rs.job_id, Channel::Stderr, rs.stderr_seq);
+        conn.reset_cursors(rs.job_id, rs.stdout_seq, rs.stderr_seq);
         let (state, out, err, target) = job_state(ctx, &sess, rs.job_id).await;
         let gap = output::gap(rs.stdout_seq, out) || output::gap(rs.stderr_seq, err);
         jobs.push(HelloJob {
