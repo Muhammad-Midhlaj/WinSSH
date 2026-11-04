@@ -79,6 +79,7 @@ function New-WrapSessionObject {
         SelfReplaced          = $false
         Cursors               = @{}       # job_id -> @{ stdout_seq; stderr_seq } (17.1 rule 4)
         Jobs                  = @{}       # job_id -> @{ Codepage }
+        Pending               = @{}       # job_id -> events kept for its next call (Add-WrapPendingEvent)
         InFlight              = @{}
         Sid                   = $null
         ConnId                = $null

@@ -91,6 +91,50 @@ Test-Case 'JSON helpers coerce strings and numbers (7.5, 17.1 rule 6)' {
     Assert-Equal ([uint64]133000000000000000) $r.Ft 'start_ft'
 }
 
+Test-Case 'output of another job that arrives during a call is kept for that job''s next call (11.3, local)' {
+    $m = Get-Module WrapClient
+    $r = & $m {
+        $q = New-Object 'System.Collections.Concurrent.BlockingCollection[object]'
+        $s = @{
+            State = 'alive'; Sid = 's1'; MaxRetries = 0; HeartbeatMs = 20000
+            Rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            Cursors = @{}; Jobs = @{}; Pending = @{}; InFlight = @{}
+            Ssl = New-Object System.IO.MemoryStream; Lock = New-Object object; SeqHolder = @{ Seq = [int64]0 }
+            Conn = @{ Queue = $q; LastActivityTicks = [DateTime]::UtcNow.Ticks; InflightIds = @() }
+        }
+        $job = New-WrapRequestId
+        $s.Cursors[$job] = @{ stdout_seq = [int64]0; stderr_seq = [int64]0 }
+        $frame = { param($json, [string]$text) @{ Env = (ConvertFrom-WrapJson -Json $json); Pay = [Text.Encoding]::ASCII.GetBytes($text) } }
+        $out = { param($seq, $text) & $frame ('{"kind":"evt","op":"execute","id":"' + $job + '","evt":"output","body":{"channel":"stdout","seq":' + $seq + ',"codepage":65001}}') $text }
+
+        # A heartbeat while the host replays the job after a resume: its events are kept, once each.
+        $hb = New-WrapRequestId
+        $q.Add((& $out 1 'a')); $q.Add((& $out 2 'b')); $q.Add((& $out 1 'a'))
+        $q.Add((& $frame ('{"kind":"res","op":"heartbeat","id":"' + $hb + '","ok":true,"body":{}}') ''))
+        $null = Invoke-WrapExchange -Session $s -Op 'heartbeat' -Body ([ordered]@{}) -RequestId $hb
+        $kept = $s.Pending[$job].Frames.Count
+        $cursorAfterHeartbeat = $s.Cursors[$job].stdout_seq
+
+        # The job's stream_output delivers them first and asks only for what follows.
+        $so = New-WrapRequestId
+        $q.Add((& $frame ('{"kind":"res","op":"stream_output","id":"' + $so + '","ok":true,"body":{"state":"running","gap":false}}') ''))
+        $q.Add((& $out 2 'b')); $q.Add((& $out 3 'c'))
+        $q.Add((& $frame ('{"kind":"evt","op":"execute","id":"' + $job + '","evt":"exit","body":{"exit_code":0,"reason":"exited"}}') ''))
+        $st = New-WrapJobCollector -Session $s -JobId $job -Codepage 65001
+        $body = [ordered]@{ job_id = $job; stdout_seq = [int64]0; stderr_seq = [int64]0; detach = $false }
+        $onSend = { param($state) $body['stdout_seq'] = [int64]$state.Session.Cursors[$state.JobId].stdout_seq }.GetNewClosure()
+        $null = Invoke-WrapExchange -Session $s -Op 'stream_output' -Body $body -RequestId $so -EventId $job `
+            -OnRes $script:WrapStreamOnRes -OnEvt $script:WrapJobOnEvt -OnSend $onSend -State $st
+        $res = Complete-WrapJob -State $st
+        @{ Kept = $kept; Cursor = $cursorAfterHeartbeat; Asked = $body['stdout_seq']; Out = $res.StdOut; Pending = $s.Pending.Count }
+    }
+    Assert-Equal 2 $r.Kept 'events kept during the heartbeat (a repeat replay not kept twice)'
+    Assert-Equal 0 $r.Cursor 'cursor not advanced by kept events'
+    Assert-Equal 2 $r.Asked 'stream_output asks after the kept events'
+    Assert-Equal 'abc' $r.Out 'stdout complete, in order, nothing twice'
+    Assert-Equal 0 $r.Pending 'nothing left kept after the job completed'
+}
+
 Test-Case 'a trust directory with a missing file is refused before any socket (17.6)' {
     $bad = Join-Path ([IO.Path]::GetTempPath()) "wrap-trust-$([guid]::NewGuid())"
     $null = New-Item -ItemType Directory $bad

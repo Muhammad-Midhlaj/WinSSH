@@ -103,6 +103,7 @@ function Complete-WrapJob {
     $s = $State.Session
     [void]$s.Cursors.Remove($State.JobId)
     [void]$s.Jobs.Remove($State.JobId)
+    [void]$s.Pending.Remove($State.JobId)
     $x = $State.Exit
     $enc = Get-WrapEncoding -Codepage $State.Codepage
     if ($State.Unknown -or $null -eq $x) {

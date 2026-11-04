@@ -46,6 +46,58 @@ function Resume-WrapConnection {
     return $hello.Resumed
 }
 
+function Add-WrapPendingEvent {
+    <#
+        Keeps an output or exit event of another job the session awaits that arrives while this
+        call is waiting (after a resume the host replays every resumed job at once, 11.3): in
+        order, without advancing the cursor, for that job's next stream_output or execute retry.
+        Returns $false for any other frame, which the caller ignores.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Session, [Parameter(Mandatory)]$Frame)
+    $e = $Frame.Env
+    if ((Get-WrapString -Object $e -Name 'kind') -ne 'evt') { return $false }
+    $evt = Get-WrapString -Object $e -Name 'evt'
+    if ($evt -ne 'output' -and $evt -ne 'exit') { return $false }
+    $jobId = Get-WrapString -Object $e -Name 'id'
+    if (-not $jobId -or -not $Session.Cursors.ContainsKey($jobId)) { return $false }
+    if (-not $Session.Pending.ContainsKey($jobId)) {
+        $Session.Pending[$jobId] = @{ Frames = New-Object System.Collections.Generic.List[object]; stdout = [int64]0; stderr = [int64]0 }
+    }
+    $p = $Session.Pending[$jobId]
+    if ($evt -eq 'output') {
+        # A second replay of what is already kept (another resume) is not kept twice.
+        $b = Get-WrapField -Object $e -Name 'body'
+        $channel = Get-WrapString -Object $b -Name 'channel'
+        $seq = Get-WrapInt64 -Object $b -Name 'seq'
+        if ($p.ContainsKey($channel)) {
+            if ($seq -le [int64]$p[$channel]) { return $true }
+            $p[$channel] = $seq
+        }
+    }
+    $p.Frames.Add($Frame)
+    return $true
+}
+
+function Invoke-WrapPendingEvents {
+    <#
+        Delivers the events kept for job $EventId to $OnEvt, in order, before its request is
+        sent, so the request asks only for what follows. Returns $true when one was terminal.
+    #>
+    param(
+        [Parameter(Mandatory)][hashtable]$Session,
+        [Parameter(Mandatory)][string]$EventId,
+        [Parameter(Mandatory)][scriptblock]$OnEvt,
+        [hashtable]$State
+    )
+    if (-not $Session.Pending.ContainsKey($EventId)) { return $false }
+    $frames = $Session.Pending[$EventId].Frames
+    [void]$Session.Pending.Remove($EventId)
+    foreach ($f in $frames) {
+        if (& $OnEvt $f $State) { return $true }
+    }
+    return $false
+}
+
 function Invoke-WrapGoodbyeDrain {
     <#
         Drain a host goodbye (17.5): stop sending, keep reading until close_notify /
@@ -77,7 +129,10 @@ function Invoke-WrapGoodbyeDrain {
         $fid = Get-WrapString -Object $e -Name 'id'
         if ($kind -eq 'evt' -and $evt -eq 'goodbye') { continue }
         if ($kind -eq 'req') { continue }
-        if ($fid -ne $(if ($kind -eq 'evt') { $EventId } else { $RequestId })) { continue }
+        if ($fid -ne $(if ($kind -eq 'evt') { $EventId } else { $RequestId })) {
+            $null = Add-WrapPendingEvent -Session $Session -Frame $frame
+            continue
+        }
         if ($kind -eq 'res') {
             $ok = Get-WrapBool -Object $e -Name 'ok' $false
             if ($ok) { if ($OnRes -and (& $OnRes $e $State)) { $terminal = $true } }
@@ -141,8 +196,12 @@ function Receive-WrapForExchange {
         }
         if ($kind -eq 'req') { continue }               # reader answers heartbeats; ignore other host reqs
         # A response answers this request; an event belongs to the job it names, which is this
-        # request for execute and the re-attached job for stream_output (9.3).
-        if ($fid -ne $(if ($kind -eq 'evt') { $EventId } else { $RequestId })) { continue }
+        # request for execute and the re-attached job for stream_output (9.3). Another awaited
+        # job's events are kept for its own next call.
+        if ($fid -ne $(if ($kind -eq 'evt') { $EventId } else { $RequestId })) {
+            $null = Add-WrapPendingEvent -Session $Session -Frame $frame
+            continue
+        }
         if ($kind -eq 'res') {
             $ok = Get-WrapBool -Object $e -Name 'ok' $false
             if (-not $ok) {
@@ -190,6 +249,7 @@ function Invoke-WrapExchange {
         throw [WrapClient.WrapProtocolException]::new('wrap: the session is closed', 'cancelled')
     }
     if (-not $RequestId) { $RequestId = New-WrapRequestId -Rng $Session.Rng }
+    if (-not $EventId) { $EventId = $RequestId }
     if ($null -eq $Payload) { $Payload = [byte[]]@() }
     if ($null -eq $State) { $State = @{} }
     if (-not $OnRes) { $OnRes = { param($e, $s) $true } }
@@ -211,6 +271,8 @@ function Invoke-WrapExchange {
                 }
             }
             try { $Session.Conn.InflightIds = @($RequestId) } catch { }
+            # Events of this job kept by earlier calls go first; $OnSend then reads the cursors.
+            if (Invoke-WrapPendingEvents -Session $Session -EventId $EventId -OnEvt $OnEvt -State $State) { return $State }
             if ($OnSend) { & $OnSend $State }
             $env = New-WrapReqEnvelope -Id $RequestId -Op $Op -Sid $Session.Sid -Body $Body -PayLen $Payload.Length
             try {
