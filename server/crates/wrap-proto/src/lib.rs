@@ -14,6 +14,7 @@ pub mod envelope;
 pub mod fingerprint;
 pub mod frame;
 pub mod ids;
+pub mod keys;
 pub mod limits;
 pub mod messages;
 pub mod time;

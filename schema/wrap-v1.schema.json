@@ -3933,6 +3933,36 @@
             }
           },
           "additionalProperties": false
+        },
+        "enroll": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "max_pending": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pending_ttl_ms": {
+              "type": "integer",
+              "minimum": 10000
+            },
+            "pickup_ttl_ms": {
+              "type": "integer",
+              "minimum": 10000
+            }
+          },
+          "additionalProperties": false
+        },
+        "access": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
         }
       },
       "required": [
@@ -4566,6 +4596,7 @@
         "unclean_shutdown",
         "policy_load",
         "crl_load",
+        "access_load",
         "auth_ok",
         "auth_fail",
         "session_open",
@@ -4911,6 +4942,107 @@
       ],
       "additionalProperties": true
     },
+    "audit_record_access_load": {
+      "type": "object",
+      "properties": {
+        "ts": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "type": {
+          "const": "access_load"
+        },
+        "host_uri": {
+          "type": "string",
+          "pattern": "^wrap://host/[A-Za-z0-9._-]+$"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "trigger": {
+          "enum": [
+            "start",
+            "change",
+            "periodic"
+          ]
+        },
+        "access_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "keys": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tailscale": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "ts",
+        "seq",
+        "prev",
+        "hash",
+        "type",
+        "host_uri",
+        "ok",
+        "trigger",
+        "access_digest",
+        "keys",
+        "tailscale",
+        "allow",
+        "error"
+      ],
+      "additionalProperties": true
+    },
     "audit_record_auth_ok": {
       "type": "object",
       "properties": {
@@ -5035,6 +5167,7 @@
             "hello_timeout",
             "handshake_timeout",
             "preauth_limit",
+            "network",
             "endpoint_principal",
             "enroll_only"
           ]
@@ -5060,6 +5193,7 @@
               "hello_timeout",
               "handshake_timeout",
               "preauth_limit",
+              "network",
               "endpoint_principal",
               "enroll_only"
             ]

@@ -98,7 +98,7 @@ impl Host {
                 },
                 host_uri: self.host_uri(),
                 host_pins: Vec::new(),
-                trust: self.trust(),
+                trust: self.trust().into(),
                 credential: Some(credential),
             },
             client_id: wrap_client::client_id(),

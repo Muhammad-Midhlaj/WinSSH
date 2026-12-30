@@ -1198,6 +1198,37 @@ fn issue_leaf_unchecked(
     ))
 }
 
+/// Years a key envelope is dated for. Nothing checks these dates (5.12): the key decides.
+const ENVELOPE_YEARS: i64 = 50;
+
+/// The self-signed certificate that carries a bare key in the TLS handshake (5.12): the
+/// profile of 5.2 for `class` without an issuer.
+pub fn key_envelope(class: CaClass, name: &str, key: &KeyPair) -> Result<Certificate, CertError> {
+    let uri = WrapUri::new(class.uri_class(), name)
+        .map_err(|e| CertError::Invalid(format!("name {name:?}: {e}")))?;
+    let mut params = CertificateParams::default();
+    let (not_before, not_after) = validity(Duration::days(DAYS_PER_YEAR * ENVELOPE_YEARS));
+    params.not_before = not_before;
+    params.not_after = not_after;
+    params.serial_number = Some(random_serial());
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, name);
+    dn.push(DnType::OrganizationalUnitName, "WRAP access key");
+    params.distinguished_name = dn;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = match class {
+        CaClass::Agents => vec![ExtendedKeyUsagePurpose::ClientAuth],
+        CaClass::Hosts | CaClass::Relays => vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ],
+    };
+    let san = Ia5String::try_from(uri.to_string())
+        .map_err(|e| CertError::Invalid(format!("SAN URI: {e}")))?;
+    params.subject_alt_names = vec![SanType::URI(san)];
+    Ok(params.self_signed(key)?)
+}
+
 // ---------------------------------------------------------------------------------------------
 // CLI (5.10) — wired by `main.rs` as `wrapd cert <subcommand>`
 // ---------------------------------------------------------------------------------------------

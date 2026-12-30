@@ -36,3 +36,11 @@ client/tests/certs/
 # Client setup wizard: build output and generated sources (client/setup/Build-Setup.ps1)
 client/setup/bin/
 client/setup/obj/
+
+# WRAP Host app: build output and generated sources (host-app/Build-HostApp.ps1)
+host-app/bin/
+host-app/obj/
+
+# Access files (a .wrapkey holds a private key)
+*.wrapkey
+*.wraphost

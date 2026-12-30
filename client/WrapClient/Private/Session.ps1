@@ -66,6 +66,7 @@ function New-WrapSessionObject {
             IssuerFp    = $Trust.HostsIssuerFp
             ExpectedUri = $ExpectedHostUri
             Pins        = @($HostPin)
+            HostKey     = $Trust['HostKey']
         }
         RelayValidationConfig = $null
         RelayPins             = @($RelayPin)

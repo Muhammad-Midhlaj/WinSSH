@@ -2,6 +2,11 @@
 //! only, CRLs with the default deny-unknown / whole-chain policy) plus the four WRAP additions:
 //! CRL staleness (fail closed, 5.7), the `notBefore` tolerance, the `cert_time` deferral and the
 //! agent lifetime cap. Every check uses the `now` rustls passes in, so tests can drive it.
+//!
+//! With `access.enabled` (5.12) a **self-issued** certificate is only the envelope of a bare key:
+//! it is accepted exactly when that key is in `access.toml`, and nothing else in it counts (not
+//! its names, not its dates). Everything else takes the certificate path, which without an
+//! Agents-CA accepts nobody. The handshake signature proves possession on both paths.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -10,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rustls::client::danger::HandshakeSignatureValid;
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error, OtherError, SignatureScheme,
@@ -17,6 +23,7 @@ use rustls::{
 use rustls_pki_types::{CertificateDer, UnixTime};
 
 use super::x509::leaf_facts;
+use crate::access::{AccessState, KeyRefusal};
 
 /// The `cert_time` deferral window of 5.5 / 5.8 (fixed by the spec, not configurable): a
 /// certificate whose validity window is within this distance of `now` is accepted at the
@@ -109,7 +116,10 @@ pub(crate) enum CrlGate {
 
 /// The client certificate verifier of 5.5.
 pub struct WrapClientVerifier {
-    inner: Arc<dyn ClientCertVerifier>,
+    /// The Agents-CA verifier; `None` on a host that accepts access keys only.
+    inner: Option<Arc<dyn ClientCertVerifier>>,
+    access: Option<Arc<AccessState>>,
+    provider: Arc<CryptoProvider>,
     crl: CrlGate,
     client_auth_mandatory: bool,
     notbefore_tolerance_ms: u64,
@@ -172,13 +182,17 @@ fn is_expired(e: &Error) -> bool {
 
 impl WrapClientVerifier {
     pub(crate) fn new(
-        inner: Arc<dyn ClientCertVerifier>,
+        inner: Option<Arc<dyn ClientCertVerifier>>,
+        access: Option<Arc<AccessState>>,
+        provider: Arc<CryptoProvider>,
         crl: CrlGate,
         settings: VerifierSettings,
         deferred: Arc<DeferredSet>,
     ) -> Self {
         WrapClientVerifier {
             inner,
+            access,
+            provider,
             crl,
             client_auth_mandatory: settings.client_auth_mandatory,
             notbefore_tolerance_ms: settings.notbefore_tolerance_ms,
@@ -188,6 +202,23 @@ impl WrapClientVerifier {
                 .saturating_mul(MS_PER_DAY),
             deferred,
         }
+    }
+
+    /// 5.12: `Some` when the certificate is the envelope of a bare key and access keys are on.
+    fn check_access_key(
+        &self,
+        facts: &super::x509::LeafFacts,
+        now_ms: i64,
+    ) -> Option<Result<ClientCertVerified, Error>> {
+        let access = self.access.as_ref()?;
+        if !facts.self_issued {
+            return None;
+        }
+        Some(match access.current().key(&facts.spki, now_ms) {
+            Ok(_) => Ok(ClientCertVerified::assertion()),
+            Err(KeyRefusal::Expired) => Err(CertificateError::Expired.into()),
+            Err(KeyRefusal::Unknown) => Err(CertificateError::UnknownIssuer.into()),
+        })
     }
 
     fn check_crl_gate(&self, now_ms: i64) -> Result<(), Error> {
@@ -207,6 +238,19 @@ impl WrapClientVerifier {
                     Ok(())
                 }
             }
+        }
+    }
+
+    /// The Agents-CA chain check of 5.5.
+    fn verify_chain(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        match &self.inner {
+            Some(v) => v.verify_client_cert(end_entity, intermediates, now),
+            None => Err(CertificateError::UnknownIssuer.into()),
         }
     }
 
@@ -247,9 +291,7 @@ impl WrapClientVerifier {
         } else {
             return Err(original);
         };
-        let verified = self
-            .inner
-            .verify_client_cert(end_entity, intermediates, at_ms(probe_ms))?;
+        let verified = self.verify_chain(end_entity, intermediates, at_ms(probe_ms))?;
         self.check_lifetime(facts.not_before_ms, facts.not_after_ms)?;
         self.deferred.insert(facts.fp.clone());
         tracing::warn!(fp = %facts.fp, "agent certificate outside its validity window; deferring to hello (cert_time)");
@@ -267,7 +309,11 @@ impl ClientCertVerifier for WrapClientVerifier {
     }
 
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        self.inner.root_hint_subjects()
+        match &self.inner {
+            // A hint naming Agents-CA alone would tell a client to hold back its bare key.
+            Some(v) if self.access.is_none() => v.root_hint_subjects(),
+            _ => &[],
+        }
     }
 
     fn verify_client_cert(
@@ -277,27 +323,28 @@ impl ClientCertVerifier for WrapClientVerifier {
         now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
         let now_ms = unix_ms(now);
+        let facts = leaf_facts(end_entity.as_ref());
+        if let Some(r) = facts
+            .as_ref()
+            .ok()
+            .and_then(|f| self.check_access_key(f, now_ms))
+        {
+            return r;
+        }
         self.check_crl_gate(now_ms)?;
-        let facts = match leaf_facts(end_entity.as_ref()) {
+        let facts = match facts {
             Ok(f) => f,
             // Let webpki produce the precise encoding error.
-            Err(_) => {
-                return self
-                    .inner
-                    .verify_client_cert(end_entity, intermediates, now)
-            }
+            Err(_) => return self.verify_chain(end_entity, intermediates, now),
         };
-        match self
-            .inner
-            .verify_client_cert(end_entity, intermediates, now)
-        {
+        match self.verify_chain(end_entity, intermediates, now) {
             Ok(v) => {
                 self.check_lifetime(facts.not_before_ms, facts.not_after_ms)?;
                 Ok(v)
             }
             Err(e) if is_not_valid_yet(&e) => {
                 let tolerance = i64::try_from(self.notbefore_tolerance_ms).unwrap_or(i64::MAX);
-                match self.inner.verify_client_cert(
+                match self.verify_chain(
                     end_entity,
                     intermediates,
                     at_ms(now_ms.saturating_add(tolerance)),
@@ -323,7 +370,12 @@ impl ClientCertVerifier for WrapClientVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
@@ -332,10 +384,17 @@ impl ClientCertVerifier for WrapClientVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.inner.supported_verify_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }

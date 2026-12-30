@@ -12,6 +12,9 @@
 //! Root is the only anchor and the intermediate the only allowed issuer, whatever the peer
 //! sends), EKU serverAuth, exactly one `wrap://` URI SAN equal to the expected URI, and the
 //! optional pin set of leaf fingerprints. No DNS name is checked.
+//!
+//! With an access key (5.12) there is no CA: the host is whoever proves possession of the one key
+//! the access file names ([`PeerVerifier::for_key`]), as with SSH's `known_hosts`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -46,6 +49,27 @@ pub struct TrustMaterial {
     pub hosts_ca: TrustCert,
     /// `relays-ca.crt`: the required issuer of relay leaves; `None` when not supplied.
     pub relays_ca: Option<TrustCert>,
+}
+
+/// How the host is recognised.
+#[derive(Debug, Clone)]
+pub enum HostTrust {
+    /// By a certificate of the deployment's PKI (5.6).
+    Pki(Arc<TrustMaterial>),
+    /// By its key (5.12).
+    Key {
+        /// The host's key fingerprint; empty when the user has not confirmed one yet, in which
+        /// case the handshake fails and says which key the host presented.
+        fp: String,
+        /// Also require the certificate to carry the expected `wrap://host/` URI.
+        check_uri: bool,
+    },
+}
+
+impl From<Arc<TrustMaterial>> for HostTrust {
+    fn from(t: Arc<TrustMaterial>) -> Self {
+        HostTrust::Pki(t)
+    }
 }
 
 fn trust_err(message: impl Into<String>) -> WrapError {
@@ -328,6 +352,8 @@ pub struct PeerVerifier {
     issuer: CertificateDer<'static>,
     expected_uri: String,
     pins: Vec<String>,
+    /// 5.12: the host's key fingerprint; everything above but `expected_uri` is then unused.
+    key: Option<String>,
     provider: Arc<CryptoProvider>,
     last_failure: Mutex<Option<String>>,
 }
@@ -350,9 +376,59 @@ impl PeerVerifier {
             issuer: issuer.der.clone(),
             expected_uri: expected_uri.to_owned(),
             pins: pins.iter().map(|p| p.trim().to_lowercase()).collect(),
+            key: None,
             provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             last_failure: Mutex::new(None),
         })
+    }
+
+    /// A verifier that accepts exactly the host whose key has the fingerprint `fp` (5.12) and,
+    /// unless `expected_uri` is empty, names itself `expected_uri`. Dates and issuer do not count.
+    pub fn for_key(fp: &str, expected_uri: &str) -> PeerVerifier {
+        PeerVerifier {
+            anchors: Vec::new(),
+            issuer: CertificateDer::from(Vec::new()),
+            expected_uri: expected_uri.to_owned(),
+            pins: Vec::new(),
+            key: Some(fp.trim().to_lowercase()),
+            provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            last_failure: Mutex::new(None),
+        }
+    }
+
+    fn check_key(&self, end_entity: &[u8], want: &str) -> std::result::Result<(), Error> {
+        let Ok((_, cert)) = X509Certificate::from_der(end_entity) else {
+            return Err(self.fail(
+                "the host's certificate cannot be parsed".to_owned(),
+                CertificateError::BadEncoding.into(),
+            ));
+        };
+        let got = wrap_proto::keys::key_fp(cert.public_key().raw);
+        if want.is_empty() {
+            return Err(self.fail(
+                format!(
+                    "the host's key is not known yet. It presented {got}; compare that with \"host key\" in `wrapd status` on the host and, if they are equal, pass --host-key {got}"
+                ),
+                CertificateError::UnknownIssuer.into(),
+            ));
+        }
+        if got != want {
+            return Err(self.fail(
+                format!(
+                    "the host's key is {got}, not {want}: this is another machine, or the host was set up again with a new key"
+                ),
+                CertificateError::UnknownIssuer.into(),
+            ));
+        }
+        if !self.expected_uri.is_empty()
+            && single_wrap_uri(end_entity).as_deref() != Some(self.expected_uri.as_str())
+        {
+            return Err(self.fail(
+                format!("the host does not name itself {}", self.expected_uri),
+                CertificateError::NotValidForName.into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Why the last handshake was rejected by this verifier, if it was.
@@ -373,6 +449,9 @@ impl PeerVerifier {
         end_entity: &CertificateDer<'_>,
         now: UnixTime,
     ) -> std::result::Result<(), Error> {
+        if let Some(want) = &self.key {
+            return self.check_key(end_entity.as_ref(), want);
+        }
         let cert = webpki::EndEntityCert::try_from(end_entity).map_err(|e| {
             self.fail(
                 format!("the peer certificate cannot be parsed: {e}"),

@@ -6,11 +6,14 @@ mod cli {
 
     use anyhow::Context;
     use clap::{Parser, Subcommand};
+    use wrapd::access::cli::{KeyCmd, NetworkCmd};
+    use wrapd::access::Cidr;
     use wrapd::cert::{self, CaClass, LeafRequest};
     use wrapd::config::Mode;
     use wrapd::enroll::cli::PairCmd;
     use wrapd::identity::RunMode;
     use wrapd::install;
+    use wrapd::setup::{self, NetworkMode};
 
     #[derive(Parser)]
     #[command(name = "wrapd", version, about = "WRAP host service for Windows")]
@@ -32,6 +35,58 @@ mod cli {
         Service {
             #[arg(long, default_value = wrapd::app::DEFAULT_CONFIG)]
             config: PathBuf,
+        },
+        /// Set this machine up as a WRAP host that agents reach with access keys: works out the
+        /// network, makes the host key, installs and starts the service (run elevated).
+        /// Running it again keeps keys, policy and settings.
+        Setup {
+            /// The host's name (default: the computer name).
+            #[arg(long)]
+            name: Option<String>,
+            /// Who may connect: auto (the tailnet when Tailscale is connected here, otherwise
+            /// the --allow list), tailscale or direct. Default: keep the current setting, or auto.
+            #[arg(long, value_enum)]
+            network: Option<NetworkMode>,
+            /// An agent's address or range, e.g. 192.168.1.20 (repeatable).
+            #[arg(long)]
+            allow: Vec<Cidr>,
+            /// The port to listen on (default 9727).
+            #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+            port: Option<u16>,
+            /// `host.data_dir`.
+            #[arg(long, default_value = wrap_proto::limits::DEFAULT_DATA_DIR)]
+            data_dir: PathBuf,
+            /// Where wrapd.exe is installed (default %ProgramFiles%\WRAP\wrapd.exe).
+            #[arg(long)]
+            bin: Option<PathBuf>,
+            /// Service identity profile (16.2).
+            #[arg(long, value_enum, default_value_t = install::Profile::System)]
+            profile: install::Profile,
+            /// Do not start the service.
+            #[arg(long)]
+            no_start: bool,
+            /// Print the plan and change nothing.
+            #[arg(long)]
+            dry_run: bool,
+        },
+        /// Access keys: make, accept, list or remove them (PROTOCOL.md 5.12).
+        Key {
+            #[command(subcommand)]
+            cmd: KeyCmd,
+        },
+        /// Who may connect: show or change the network gate (PROTOCOL.md 4.5).
+        Network {
+            #[command(subcommand)]
+            cmd: NetworkCmd,
+        },
+        /// Show the service, the host key, the network gate and the number of keys.
+        Status {
+            /// `host.data_dir`.
+            #[arg(long, default_value = wrap_proto::limits::DEFAULT_DATA_DIR)]
+            data_dir: PathBuf,
+            /// Print one JSON object.
+            #[arg(long)]
+            json: bool,
         },
         /// Install the service, accounts, directories, ACLs and firewall rule (PROTOCOL.md 16.13).
         /// Idempotent: re-running repairs or upgrades an installation.
@@ -324,6 +379,37 @@ mod cli {
                 rt.block_on(wrapd::app::run(&config, mode))
             }
             Cmd::Service { config } => wrapd::app::run_service(config),
+            Cmd::Setup {
+                name,
+                network,
+                allow,
+                port,
+                data_dir,
+                bin,
+                profile,
+                no_start,
+                dry_run,
+            } => {
+                let opts = setup::SetupOptions {
+                    name,
+                    mode: network,
+                    allow,
+                    port,
+                    data_dir: absolute(data_dir)?,
+                    bin: match bin {
+                        Some(b) => absolute(b)?,
+                        None => setup::default_bin(),
+                    },
+                    profile,
+                    start: !no_start,
+                };
+                setup::setup(&opts, dry_run, &mut std::io::stdout().lock())
+            }
+            Cmd::Key { cmd } => wrapd::access::cli::run_key(cmd),
+            Cmd::Network { cmd } => wrapd::access::cli::run_network(cmd),
+            Cmd::Status { data_dir, json } => {
+                wrapd::access::cli::run_status(&data_dir, json, &mut std::io::stdout().lock())
+            }
             Cmd::Install {
                 profile,
                 mode,
@@ -350,6 +436,7 @@ mod cli {
                     firewall_remote,
                     no_firewall,
                     start,
+                    setup: None,
                 };
                 install::install(&opts, dry_run, &mut std::io::stdout().lock())
             }

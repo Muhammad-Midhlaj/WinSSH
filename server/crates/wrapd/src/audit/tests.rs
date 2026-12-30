@@ -352,13 +352,43 @@ fn record_types_cover_the_closed_set_and_field_names_match_the_spec() {
     let mut types: Vec<&str> = records.iter().map(|(_, r)| r.type_name()).collect();
     types.sort_unstable();
     types.dedup();
-    // 15.8 shows every type except `enroll` (5.10), whose records are not part of the 15.8
-    // chain; its field names are checked below.
-    assert_eq!(types.len() + 1, RECORD_TYPES.len(), "{types:?}");
+    // 15.8 shows every type except `enroll` (5.10) and `access_load` (5.12), whose records are
+    // not part of the 15.8 chain; their field names are checked below.
+    assert_eq!(types.len() + 2, RECORD_TYPES.len(), "{types:?}");
     for t in &types {
         assert!(RECORD_TYPES.contains(t));
     }
     assert!(!types.contains(&"enroll") && RECORD_TYPES.contains(&"enroll"));
+    assert!(!types.contains(&"access_load") && RECORD_TYPES.contains(&"access_load"));
+    let access = Record::AccessLoad(AccessLoad {
+        ok: true,
+        trigger: LoadTrigger::Change,
+        access_digest: Some("a".repeat(64)),
+        keys: Some(2),
+        tailscale: Some(true),
+        allow: vec!["192.168.1.20".into()],
+        error: None,
+    })
+    .to_map();
+    let mut keys: Vec<&str> = access.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "access_digest",
+            "allow",
+            "error",
+            "keys",
+            "ok",
+            "tailscale",
+            "trigger",
+            "type"
+        ]
+    );
+    assert_eq!(
+        serde_json::to_value(AuthFailReason::Network).unwrap(),
+        Value::String("network".into())
+    );
     let enroll = Record::Enroll(Enroll {
         phase: EnrollPhase::Requested,
         request_id: "0".repeat(32),

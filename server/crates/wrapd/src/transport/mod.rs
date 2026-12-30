@@ -185,6 +185,22 @@ async fn listen(
         let _ = tcp.set_nodelay(true);
         let peer = peer_of(addr);
         let ip = addr.ip();
+        // 4.5: who may connect at all, before a single byte is read.
+        if let Some(access) = &ctx.access {
+            let admitted = tcp.local_addr().is_ok_and(|local| {
+                access.current().network.admits(
+                    ip,
+                    local.ip(),
+                    crate::access::adapters::on_tailscale,
+                )
+            });
+            if !admitted {
+                tracing::info!(%ip, "connection refused: the address is not admitted by access.toml");
+                audit_fail(&ctx, peer, AuthFailReason::Network);
+                drop(tcp);
+                continue;
+            }
+        }
         let admitted = {
             let mut t = table.lock();
             let n = t.entry(ip).or_insert(0);

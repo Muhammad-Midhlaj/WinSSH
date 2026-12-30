@@ -7,6 +7,7 @@
 //! `scripts/cargo-linux.sh` can run their unit tests); everything that touches Win32 is behind
 //! `cfg(windows)`.
 
+pub mod access;
 pub mod audit;
 pub mod cert;
 pub mod config;
@@ -32,6 +33,8 @@ pub mod relay_countersign;
 pub mod scratch;
 #[cfg(windows)]
 pub mod session;
+#[cfg(windows)]
+pub mod setup;
 #[cfg(windows)]
 pub mod transport;
 #[cfg(windows)]

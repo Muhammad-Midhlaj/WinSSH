@@ -15,6 +15,7 @@ use rustls::sign::{CertifiedKey, SigningKey};
 use rustls::{ClientConfig, SignatureScheme};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use wrap_proto::fingerprint::fp_of_der;
+use wrap_proto::keys::{is_openssh_private, openssh_private_to_pkcs8, AccessFile};
 
 use crate::error::{Result, WrapError};
 use crate::trust::{single_wrap_uri, PeerVerifier};
@@ -37,6 +38,21 @@ pub enum CredentialSource {
         /// PKCS#8 key PEM.
         key: PathBuf,
     },
+    /// An access file that holds a private key (5.12, `*.wrapkey`).
+    AccessFile(PathBuf),
+    /// The agent's own private key (5.12): an OpenSSH or PKCS#8 private key file.
+    Identity(PathBuf),
+}
+
+/// Reads an access file.
+pub fn read_access(path: &Path) -> Result<AccessFile> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        WrapError::usage(format!(
+            "wrap: cannot read the access file {}: {e}",
+            path.display()
+        ))
+    })?;
+    AccessFile::parse(&text).map_err(|e| WrapError::usage(format!("wrap: {}: {e}", path.display())))
 }
 
 /// A loaded agent credential.
@@ -61,7 +77,56 @@ impl Credential {
                 thumbprint,
                 machine,
             } => Credential::from_store(thumbprint, *machine),
+            CredentialSource::AccessFile(path) => Credential::from_access(&read_access(path)?),
+            CredentialSource::Identity(path) => {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    WrapError::usage(format!(
+                        "wrap: cannot read the private key {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                Credential::from_identity(&text).map_err(|mut e| {
+                    e.message = format!("{} ({})", e.message, path.display());
+                    e
+                })
+            }
         }
+    }
+
+    /// The key of an access file.
+    pub fn from_access(f: &AccessFile) -> Result<Credential> {
+        match (&f.certificate, &f.private_key) {
+            (Some(c), Some(k)) => Credential::from_pem(c.as_bytes(), k.as_bytes()),
+            _ => Err(WrapError::usage(
+                "wrap: this access file holds no private key; pass the agent's own key with --identity <file>",
+            )),
+        }
+    }
+
+    /// A bare private key (OpenSSH or PKCS#8 PEM): the certificate that carries it in the
+    /// handshake is made here and means nothing by itself (5.12).
+    pub fn from_identity(text: &str) -> Result<Credential> {
+        let bad = |e: String| WrapError::usage(format!("wrap: the private key is not usable: {e}"));
+        let pem = if is_openssh_private(text) {
+            openssh_private_to_pkcs8(text).map_err(bad)?
+        } else if text.contains("-----BEGIN PRIVATE KEY-----") {
+            text.to_owned()
+        } else if text.contains("PRIVATE KEY-----") {
+            return Err(bad(
+                "it is encrypted or in an old format; make a converted copy with \"ssh-keygen -p -m PKCS8 -f <copy>\" and an empty new passphrase".to_owned(),
+            ));
+        } else {
+            return Err(bad("the file holds no private key".to_owned()));
+        };
+        let key = rcgen::KeyPair::from_pem(&pem).map_err(|e| bad(e.to_string()))?;
+        let mut params = rcgen::CertificateParams::default();
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CommonName, "WRAP access key");
+        params.distinguished_name = dn;
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params.self_signed(&key).map_err(|e| bad(e.to_string()))?;
+        Credential::from_pem(cert.pem().as_bytes(), pem.as_bytes())
     }
 
     /// A certificate PEM file and a PKCS#8 key PEM file.

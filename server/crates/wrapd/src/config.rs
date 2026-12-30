@@ -155,6 +155,9 @@ pub struct Config {
     /// `[enroll]`: client-initiated pairing (5.10); listen mode only.
     #[serde(default)]
     pub enroll: EnrollCfg,
+    /// `[access]`: access keys and the network gate (4.5, 5.12); listen mode only.
+    #[serde(default)]
+    pub access: AccessCfg,
 }
 
 /// `[host]` (16.14).
@@ -483,6 +486,16 @@ impl Default for ServiceCfg {
     }
 }
 
+/// `[access]` (16.14, 4.5, 5.12): `<data_dir>\access.toml` says which bare keys authenticate and
+/// from which addresses anyone may connect. `enabled = true` in relay or direct-dial mode is a
+/// startup error.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AccessCfg {
+    /// Whether `access.toml` is in force. Default false: certificates only, no address check.
+    pub enabled: bool,
+}
+
 /// `[enroll]` (16.14, 5.10): client-initiated pairing over the listen port. `enabled = true` in
 /// relay or direct-dial mode is a startup error.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -680,6 +693,7 @@ impl Config {
         self.validate_tls()?;
         self.validate_audit_service()?;
         self.validate_enroll()?;
+        self.validate_access()?;
         self.resolve_paths();
         Ok(())
     }
@@ -989,6 +1003,19 @@ impl Config {
         Ok(())
     }
 
+    fn validate_access(&self) -> Result<(), ConfigError> {
+        if self.access.enabled && self.host.mode != Mode::Listen {
+            return Err(invalid(
+                "access.enabled",
+                format!(
+                    "access keys and the network gate belong to the listen port (4.5); host.mode = \"{}\"",
+                    self.host.mode
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn resolve_paths(&mut self) {
         let data_dir = self.host.data_dir.clone();
         let t = &mut self.tls;
@@ -1127,6 +1154,9 @@ enabled        = false                      # true: a connection without a clien
 max_pending    = 16                         # pending requests kept at once
 pending_ttl_ms = 900000                     # a request waits this long for `wrapd pair approve`
 pickup_ttl_ms  = 3600000                    # an issued certificate waits this long to be picked up
+
+[access]                                    # access keys and the network gate (4.5, 5.12); listen mode only
+enabled        = false                      # true: access.toml says which keys authenticate and who may connect
 "#;
 
 #[cfg(test)]
@@ -1147,6 +1177,7 @@ mod tests {
             assert_eq!(cfg.audit, AuditCfg::default());
             assert_eq!(cfg.service, ServiceCfg::default());
             assert_eq!(cfg.enroll, EnrollCfg::default());
+            assert_eq!(cfg.access, AccessCfg::default());
             let expected_tls = TlsCfg {
                 relays_ca: Some(PathBuf::from(DEFAULT_RELAYS_CA)),
                 root: Some(PathBuf::from(DEFAULT_ROOT)),

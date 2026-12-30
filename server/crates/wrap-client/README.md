@@ -34,7 +34,26 @@ wrap-client --json put .\build.zip C:\ci\out\build.zip --write-mode overwrite
 wrap-client --json get C:\ci\out\report.xml .\report.xml
 ```
 
-## Connecting
+## Connecting with an access key
+
+The host's operator gives you one file (PROTOCOL.md 5.12); nothing else is needed.
+
+```powershell
+wrap-client --access .\my-agent.wrapkey --json exec --shell cmd "hostname"              # the file holds the key
+wrap-client --access .\laptop.wraphost --identity $HOME\.ssh\id_ed25519 hello           # your own key
+wrap-client --host 100.64.1.2 --host-key <fp> --identity .\my.key hello                 # no file at all
+```
+
+| Option | Meaning |
+|---|---|
+| `--access <file>` | the access file; also read from `WRAP_ACCESS`. Its addresses are tried in order |
+| `--identity <file>` | your private key: OpenSSH (Ed25519, ECDSA P-256 or P-384, no passphrase) or PKCS#8 PEM; also read from `WRAP_IDENTITY` |
+| `--host-key <fp>` | the host's key fingerprint from `wrapd status`; without it (and without a file) the client shows the key it was offered and does not connect |
+| `keygen <file>` | makes `<file>` and `<file>.pub`; give the `.pub` to the host (`wrapd key add`) |
+
+Relay and wait mode need certificates.
+
+## Connecting with a certificate
 
 | Option | Meaning |
 |---|---|

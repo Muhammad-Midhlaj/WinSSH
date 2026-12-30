@@ -26,6 +26,11 @@ pub(crate) struct LeafFacts {
     pub serial: Vec<u8>,
     /// DER of the issuer name.
     pub issuer_raw: Vec<u8>,
+    /// DER of the `SubjectPublicKeyInfo`.
+    pub spki: Vec<u8>,
+    /// Issuer and subject are the same name: the envelope of a bare key (5.12), never a leaf of
+    /// Agents-CA.
+    pub self_issued: bool,
 }
 
 /// Parses `der` into [`LeafFacts`].
@@ -55,6 +60,8 @@ pub(crate) fn leaf_facts(der: &[u8]) -> Result<LeafFacts, String> {
         not_after_ms: validity.not_after.timestamp().saturating_mul(1000),
         serial: normalise_serial(cert.raw_serial()),
         issuer_raw: cert.issuer().as_raw().to_vec(),
+        spki: cert.public_key().raw.to_vec(),
+        self_issued: cert.issuer().as_raw() == cert.subject().as_raw(),
     })
 }
 

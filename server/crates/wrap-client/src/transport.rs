@@ -24,10 +24,13 @@ use wrap_proto::ids::RequestId;
 use crate::conn::BoxIo;
 use crate::creds::{client_config, Credential};
 use crate::error::{ErrorKind, Result, WrapError};
-use crate::trust::{PeerVerifier, TrustMaterial};
+use crate::trust::{HostTrust, PeerVerifier, TrustCert, TrustMaterial};
 
 /// Handshake and connect timeout (60 000 ms, the pre-`hello` window of 8.4 rule 6).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Connect timeout of one address of [`Mode::AnyOf`]: another one may be the right one.
+const ANY_OF_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// How the agent reaches the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +39,12 @@ pub enum Mode {
     Listen {
         /// `host:port`.
         addr: String,
+    },
+    /// Dial the first of these `host:port` addresses that turns out to be the host (an access
+    /// file may name a Tailscale and a local address, 5.12).
+    AnyOf {
+        /// The addresses, in order.
+        addrs: Vec<String>,
     },
     /// Through a relay (4.3).
     Relay {
@@ -64,8 +73,8 @@ pub struct Endpoint {
     pub host_uri: String,
     /// Optional host leaf pins (5.4).
     pub host_pins: Vec<String>,
-    /// Trust material (17.6).
-    pub trust: Arc<TrustMaterial>,
+    /// How the host is recognised (17.6, 5.12).
+    pub trust: HostTrust,
     /// The agent credential; `None` for an enrollment connection.
     pub credential: Option<Credential>,
 }
@@ -101,24 +110,37 @@ fn server_name(name: &str) -> rustls_pki_types::ServerName<'static> {
     })
 }
 
+/// The verifier of the inner connection.
+fn host_verifier(ep: &Endpoint) -> Result<PeerVerifier> {
+    match &ep.trust {
+        HostTrust::Pki(t) => PeerVerifier::new(&t.root, &t.hosts_ca, &ep.host_uri, &ep.host_pins),
+        HostTrust::Key { fp, check_uri } => Ok(PeerVerifier::for_key(
+            fp,
+            if *check_uri { &ep.host_uri } else { "" },
+        )),
+    }
+}
+
+fn relay_verifier(
+    trust: &TrustMaterial,
+    relays_ca: &TrustCert,
+    relay_uri: &str,
+    pins: &[String],
+) -> Result<PeerVerifier> {
+    PeerVerifier::new(&trust.root, relays_ca, relay_uri, pins)
+}
+
 /// The TLS client handshake over `io`, verifying the peer with a fresh 5.6 verifier.
 async fn handshake<S>(
     io: S,
-    trust: &TrustMaterial,
-    class_ca: &crate::trust::TrustCert,
+    verifier: PeerVerifier,
     expected_uri: &str,
-    pins: &[String],
     credential: Option<&Credential>,
 ) -> Result<tokio_rustls::client::TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let verifier = Arc::new(PeerVerifier::new(
-        &trust.root,
-        class_ca,
-        expected_uri,
-        pins,
-    )?);
+    let verifier = Arc::new(verifier);
     let cfg = client_config(Arc::clone(&verifier), credential)?;
     let name = uri_name(expected_uri)?;
     let connector = TlsConnector::from(cfg);
@@ -172,8 +194,12 @@ pub fn split_addr(addr: &str, default_port: u16) -> Result<(String, u16)> {
 }
 
 async fn dial(addr: &str, default_port: u16) -> Result<TcpStream> {
+    dial_within(addr, default_port, CONNECT_TIMEOUT).await
+}
+
+async fn dial_within(addr: &str, default_port: u16, limit: Duration) -> Result<TcpStream> {
     let (h, p) = split_addr(addr, default_port)?;
-    match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((h.as_str(), p))).await {
+    match tokio::time::timeout(limit, TcpStream::connect((h.as_str(), p))).await {
         Ok(Ok(s)) => {
             let _ = s.set_nodelay(true);
             Ok(s)
@@ -239,21 +265,42 @@ where
 
 /// Opens the transport of `ep` and returns the stream the inner WRAP frames run over.
 pub async fn open(ep: &Endpoint) -> Result<BoxIo> {
-    let trust = &ep.trust;
     let cred = ep.credential.as_ref();
     match &ep.mode {
         Mode::Listen { addr } => {
             let tcp = dial(addr, wrap_proto::limits::LISTEN_PORT).await?;
-            let tls = handshake(
-                tcp,
-                trust,
-                &trust.hosts_ca,
-                &ep.host_uri,
-                &ep.host_pins,
-                cred,
-            )
-            .await?;
+            let tls = handshake(tcp, host_verifier(ep)?, &ep.host_uri, cred).await?;
             Ok(Box::new(tls))
+        }
+        Mode::AnyOf { addrs } => {
+            let mut failures: Vec<WrapError> = Vec::new();
+            for addr in addrs {
+                let attempt = async {
+                    let tcp =
+                        dial_within(addr, wrap_proto::limits::LISTEN_PORT, ANY_OF_TIMEOUT).await?;
+                    handshake(tcp, host_verifier(ep)?, &ep.host_uri, cred).await
+                };
+                match attempt.await {
+                    Ok(tls) => return Ok(Box::new(tls)),
+                    Err(e) => {
+                        crate::diag(&format!("{addr}: {}", e.message));
+                        failures.push(e);
+                    }
+                }
+            }
+            // A host that answered and was refused says more than an address that did not answer.
+            let pick = failures
+                .iter()
+                .position(|e| e.code != "connection_lost")
+                .unwrap_or(0);
+            if failures.is_empty() {
+                return Err(WrapError::usage("wrap: no host address to dial"));
+            }
+            let mut e = failures.swap_remove(pick);
+            if addrs.len() > 1 {
+                e.message = format!("{} (tried {})", e.message, addrs.join(", "));
+            }
+            Err(e)
         }
         Mode::Wait {
             port,
@@ -284,15 +331,7 @@ pub async fn open(ep: &Endpoint) -> Result<BoxIo> {
             drop(listener);
             crate::diag(&format!("accepted a dial from {peer}"));
             let _ = tcp.set_nodelay(true);
-            let tls = handshake(
-                tcp,
-                trust,
-                &trust.hosts_ca,
-                &ep.host_uri,
-                &ep.host_pins,
-                cred,
-            )
-            .await?;
+            let tls = handshake(tcp, host_verifier(ep)?, &ep.host_uri, cred).await?;
             Ok(Box::new(tls))
         }
         Mode::Relay {
@@ -300,6 +339,11 @@ pub async fn open(ep: &Endpoint) -> Result<BoxIo> {
             relay_uri,
             pins,
         } => {
+            let HostTrust::Pki(trust) = &ep.trust else {
+                return Err(WrapError::usage(
+                    "wrap: access keys reach the host directly; relay mode needs certificates",
+                ));
+            };
             let relays_ca = trust.relays_ca.as_ref().ok_or_else(|| {
                 WrapError::new(
                     ErrorKind::Connection,
@@ -310,7 +354,8 @@ pub async fn open(ep: &Endpoint) -> Result<BoxIo> {
             let port = wrap_proto::limits::RELAY_PORT;
             // Control connection: relay_connect, then close_notify.
             let tcp = dial(addr, port).await?;
-            let mut control = handshake(tcp, trust, relays_ca, relay_uri, pins, cred).await?;
+            let verifier = relay_verifier(trust, relays_ca, relay_uri, pins)?;
+            let mut control = handshake(tcp, verifier, relay_uri, cred).await?;
             let mut seq = SeqTracker::new();
             let res = relay_call(
                 &mut control,
@@ -333,7 +378,8 @@ pub async fn open(ep: &Endpoint) -> Result<BoxIo> {
                 })?;
             // A NEW data connection: relay_data, then the inner TLS over it (14.4, 14.10).
             let tcp = dial(addr, port).await?;
-            let mut outer = handshake(tcp, trust, relays_ca, relay_uri, pins, cred).await?;
+            let verifier = relay_verifier(trust, relays_ca, relay_uri, pins)?;
+            let mut outer = handshake(tcp, verifier, relay_uri, cred).await?;
             let mut seq = SeqTracker::new();
             let paired = relay_call(
                 &mut outer,
@@ -348,15 +394,7 @@ pub async fn open(ep: &Endpoint) -> Result<BoxIo> {
                     "wrap: the relay did not pair the connection",
                 ));
             }
-            let inner = handshake(
-                outer,
-                trust,
-                &trust.hosts_ca,
-                &ep.host_uri,
-                &ep.host_pins,
-                cred,
-            )
-            .await?;
+            let inner = handshake(outer, host_verifier(ep)?, &ep.host_uri, cred).await?;
             Ok(Box::new(inner))
         }
     }

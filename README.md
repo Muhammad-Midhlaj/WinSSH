@@ -1,9 +1,10 @@
-# WRAP: Windows Remote Agent Protocol
+# WRAP (WinSSH): Windows Remote Agent Protocol
 
 WRAP lets an automated agent (typically an AI orchestrator driving PowerShell) run programs, move files and manage processes on Windows machines over one mutually authenticated TLS connection. It's SSH-like, but built for agents:
 
 - **Every request is safe to retry.** Each request carries a unique id, and the host's durable ledger answers a retry with the stored result instead of running the command again, across dropped connections and service restarts.
-- **Both sides prove who they are with certificates.** There are no passwords; certificate classes and `wrap://` names come from one private PKI.
+- **Keys, not passwords.** Give an agent one key file the host made, or let the host accept the agent's own SSH public key. Larger deployments can use a private PKI instead, or both.
+- **Closed by default.** Only your Tailscale network, or only the addresses you list, can reach the port at all.
 - **No inbound port required.** The host can listen, dial out to the agent, or meet it through a relay that only ever sees ciphertext.
 - **Isolated sessions.** Every session's processes run in Windows Job Objects with CPU, memory, process-count and time limits, under a low-privilege identity, and die with the session.
 - **A tamper-evident audit log.** Records are hash-chained and append-only, with seals mirrored to the Windows Event Log and countersigned by the relay.
@@ -30,7 +31,67 @@ The normative specification is [docs/PROTOCOL.md](docs/PROTOCOL.md); [docs/DESIG
 
 A session starts with `hello`, after which the agent sends requests from a small verb set: `execute`, `stream_output`, `write_stdin`, `read_file`, `write_file`, `list_processes`, `kill_process`, `heartbeat`, `goodbye`. Output streams back as events, followed by exactly one `exit`. If a connection drops, the module reconnects, resumes the session and resends the same request id. The host then re-attaches to the running job or returns its stored result; nothing runs twice and no output is duplicated.
 
-## Quick start
+## Quick start with access keys
+
+This is the short way: no CA, no certificates to issue. For the certificate way see [With a private PKI](#with-a-private-pki).
+
+**On the Windows machine agents should reach**, run `wrap-host.exe` (the WRAP Host app). It asks for administrator rights, then:
+
+1. Choose who may connect: every machine on your Tailscale network, or only the addresses you list. Press **Set up this machine**.
+2. Give an agent access, one of two ways:
+   - **Create a key and download it.** You get one file, `<name>.wrapkey`. Give it to the agent. It holds the private key, the host keeps no copy, and anyone who has the file can connect.
+   - **Add a public key.** Paste the agent's `~/.ssh/id_ed25519.pub` (or open the file). You get `<name>.wraphost`, which only says where the host is and holds no secret.
+
+The same from an elevated prompt:
+
+```powershell
+wrapd setup                                             # Tailscale if this machine is on a tailnet
+wrapd setup --network direct --allow 192.168.1.20       # no Tailscale: only this agent address
+wrapd key new claude-agent                              # writes claude-agent.wrapkey
+wrapd key add laptop --public-key .\id_ed25519.pub      # writes laptop.wraphost
+wrapd status                                            # who may connect, where, the host key
+```
+
+**On the agent's machine:**
+
+```powershell
+wrap-client --access .\claude-agent.wrapkey exec --shell cmd "hostname"
+wrap-client --access .\laptop.wraphost --identity $HOME\.ssh\id_ed25519 exec --shell cmd "hostname"
+```
+
+or from PowerShell, without `wrap-client.exe`:
+
+```powershell
+Import-Module .\client\WrapClient\WrapClient.psd1
+$s = Connect-WrapSession -AccessFile .\claude-agent.wrapkey
+Invoke-RemoteExecute -Shell cmd -Command hostname
+```
+
+Set `WRAP_ACCESS` (and `WRAP_IDENTITY`) to leave the options out. `wrap-client keygen <file>` makes a key pair for an agent that has none.
+
+**Changing access later:**
+
+| To | Run (or use the app) |
+|---|---|
+| Admit one more address | `wrapd network allow 192.168.1.21` |
+| Stop admitting it | `wrapd network deny 192.168.1.21` |
+| Switch between Tailscale and a list | `wrapd network set --mode tailscale`, or `--mode direct --allow ...` |
+| Let a key lapse by itself | `wrapd key new <name> --days 30` |
+| Take a key back | `wrapd key remove <name>` (ends its open sessions) |
+| Move an agent from a certificate to a key, same rights | `wrapd key add <name> --public-key <file> --existing-rule` |
+| Let an agent administer the host | `wrapd key new <name> --role full` |
+
+Good to know:
+
+- **What a key may do** is its rule in `%ProgramData%\WRAP\policy.toml`. The default role runs any command as `WrapRunner`, a local account without administrator rights, and moves no files outside the session's scratch directory. Edit the rule to allow folders.
+- **Tailscale mode checks the adapter,** not just the address: `100.64.0.0/10` is also used by some carriers and hotspots.
+- **The host key is what agents trust.** `wrapd uninstall --purge` followed by a new setup makes a new one, and every access file must be handed out again.
+- **Keys with a passphrase** do not work unattended, and SSH keys of type RSA need converting first; `wrap-client` prints the command.
+- **An existing certificate host** can run `wrapd setup` too: its certificates, agents and policy keep working, and access keys are added. The network gate then applies to every agent.
+
+Build the app with `powershell -File host-app\Build-HostApp.ps1` after `cargo build --release -p wrapd -p wrap-client`. It is one file and needs nothing else on the target.
+
+## With a private PKI
 
 ### 1. Build
 
@@ -189,7 +250,7 @@ Reproduced from spec Appendix C.
 3. **Required patch level for 5.1 clients on Windows 11.** Install the September 2022 or later .NET Framework cumulative update (the KB5015732 fix). Without it, a TLS 1.3 handshake with a client certificate can hang indefinitely.
 4. **Long paths.** Paths longer than 259 characters need `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled = 1`; the installer sets it.
 5. **Event Forwarding.** Subscribe the `WRAP/Operational` channel to an off-box collector with Windows Event Forwarding. Without it the seal mirror lives on the same box as the log and proves nothing against a local administrator.
-6. **Firewall.** Listen mode needs the inbound rule, scoped to the agents' addresses (`--firewall-remote`). Relay and direct-dial modes need no inbound rule.
+6. **Firewall.** With access keys the rule follows `wrapd network` and needs no care. Otherwise listen mode needs the inbound rule, scoped to the agents' addresses (`--firewall-remote`). Relay and direct-dial modes need no inbound rule.
 7. **Configuration files.** `wrapd.toml` and `policy.toml` live in `%ProgramData%\WRAP`; `wrap-relay.toml` lives in the relay's data directory. `policy.toml`, the CRLs and the host certificate are hot-reloaded. Changes to `wrapd.toml` and `wrap-relay.toml` take effect at the next start.
 8. **Audit retention identity.** The installer creates the `WRAP Audit Operators` group and the `WrapAuditRetention` account. Add break-glass administrators to the group when they must rotate or remove audit files by hand. Add nothing else to it, and never re-point the retention task at `SYSTEM`.
 9. **Client trust directory.** `-TrustRoot` names a directory holding `root.crt`, `hosts-ca.crt` and (relay mode) `relays-ca.crt`, one PEM certificate each. Don't copy `agents-ca.crt` there: it is never used, and its presence usually means the wrong bundle was copied.
@@ -213,6 +274,7 @@ Spec section 3 has the full threat model; the design rationale lists the open ri
 | `docs/DESIGN-RATIONALE.md` | Architecture decision records and open risks |
 | `schema/` | JSON Schema of every message and audit record, and the validator for the spec's examples |
 | `server/` | Cargo workspace: `wrap-proto` (framing, envelopes, canonical JSON, audit chain), `wrapd`, `wrap-relay`, `wrap-client` (the Rust agent client); [ARCHITECTURE.md](server/ARCHITECTURE.md), [INTERFACES.md](server/INTERFACES.md) |
+| `host-app/` | The WRAP Host app `wrap-host.exe` (C#, .NET Framework 4.8): setup, network and keys in one window |
 | `client/` | The `WrapClient` module and its end-to-end tests; `client/setup`, the setup wizard `wrap-client-setup.exe` (C#, .NET Framework 4.8); `client/dist`, the download page |
 | `test/` | Integration suites: Windows container and Hyper-V VM ([test/README.md](test/README.md)) |
 
@@ -223,6 +285,8 @@ Spec section 3 has the full threat model; the design rationale lists the open ri
 | Server unit and integration tests | `server/scripts/cargo-wincontainer.sh test --workspace` | In a Hyper-V isolated Windows container: framing, ledger, audit, policy and relay tests, in-process dev-mode hosts, a relay-mode host, and a real `wrapd install` of the service |
 | Lints | `server/scripts/cargo-wincontainer.sh clippy --workspace --all-targets -- -D warnings` and `... fmt --all --check` | |
 | Client suite (quick) | `client/tests/run-container-tests.sh` | WrapClient against dev-mode listen, relay and direct-dial hosts, on PowerShell 5.1 and 7 |
+| Access files from PowerShell | `powershell -File client\tests\Invoke-AccessFileTests.ps1` | `Connect-WrapSession -AccessFile` against a dev host |
+| Network gate on real addresses | `cargo test -p wrap-client --test access -- --ignored` | Refusal and admission over the LAN and Tailscale addresses of this machine; Windows Firewall may ask about the test program |
 | wrap-client parity | `pwsh client/tests/Invoke-WrapClientParity.ps1 -Root <dir> -Bin server\target\debug` | `wrap-client` and WrapClient against dev hosts: identical request bodies (ledger `arg_digest`), certificates usable both ways |
 | Container suite | `pwsh test/run-container.ps1` | WrapClient against the installed service, plus host tests (virtual profile, `user:<name>`, Event Log), on both runtimes |
 | Native suite | `.\test\run-native.ps1` (elevated; Smart App Control off) | Both suites on this machine against the real service, plus UAC and the administrator token (tests 25, 25b) and the firewall rule; asks before it changes the machine and cleans up after |
@@ -235,13 +299,17 @@ Server tests also run natively (`cd server; cargo test --workspace`) on a machin
 WRAP v1 is implemented end to end.
 
 **Verified so far:**
+- Access keys and the network gate, natively on Windows 11 Pro 26300 (the whole workspace: 411 tests, clippy and format clean): downloaded keys, uploaded SSH keys (Ed25519, ECDSA P-256 and P-384), removal ending a live session, forged and expired keys, refusal and admission over real LAN and Tailscale addresses, and `Connect-WrapSession -AccessFile` on Windows PowerShell 5.1.
 - The Rust workspace (296 tests, clippy and format clean), in the Windows container and natively.
 - The client suite on Windows PowerShell 5.1 and PowerShell 7 (31 tests each against the installed service, in listen, relay and direct-dial modes).
 - The container host suite (9 tests per runtime).
 - `wrap-client`, natively on Windows 11 Pro 26300: the workspace's 392 tests (67 of them wrap-client's: every verb through the binary, the session file across processes, enrollment into files and CNG, relay and wait mode, a connection cut during an `execute`, and the failure paths against a scripted host); `client/tests/Invoke-WrapClientParity.ps1` (23 checks: identical ledger `arg_digest` and output for the same calls from the module on 5.1 and 7 and from `wrap-client`, certificates of either client used by the other, ECDSA and RSA); the WrapClient suite unchanged (37 per runtime). Its Linux build is not verified.
 - The native suite on Windows 11 Pro 26300 with UAC on, Windows PowerShell 5.1 and PowerShell 7.6: the client suite (31 per runtime) and the host suite (18 per runtime). It covers user:<name> logons, UAC and the administrator token (tests 25, 25b), the virtual profile's restricted children (test 47), the Event Log mirror of every seal (19) and the firewall rule (16.9). Everything passed.
 
+- `wrapd setup` as an upgrade of a certificate host on Windows 11 (2026-12-30): policy and host key kept, firewall rule rewritten, an agent moved to a key with `--existing-rule`, its old certificate still accepted.
+
 **Not yet verified:**
+- **The WRAP Host app elevated, and a first-time `wrapd setup`.** The app was driven against a dev instance only, and `setup` has run for real only as an upgrade. `-AccessFile` on PowerShell 7 has not run either.
 - **`-Shell pwsh` natively.** That machine had only the Store/winget PowerShell 7, which no job account can execute: Program Files\WindowsApps grants execute only to tokens carrying the package's app id. Hosts that offer pwsh to agents need the MSI or zip install; the container suite covers the leg with one.
 - **The VM suite** (Event Log forwarding, firewall enforcement from another machine) has not run; it needs a Hyper-V host and a Windows Server ISO.
 - The suites cover a large part of the conformance matrix in spec section 20.2, but not all 69 tests as named cases. Notably missing: the wrong-issuer certificates of tests 14b/25b, the VHDX hard-quota variant, and the CRL, takeover-cap and admission-limit scenarios as end-to-end tests.

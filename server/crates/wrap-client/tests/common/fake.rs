@@ -108,7 +108,8 @@ impl FakeHost {
                 trust: Arc::new(
                     wrap_client::trust::TrustMaterial::from_dir(&self.pki.dir, false)
                         .expect("trust"),
-                ),
+                )
+                .into(),
                 credential: Some(
                     wrap_client::creds::Credential::from_files(
                         &self.pki.agent.cert_path,

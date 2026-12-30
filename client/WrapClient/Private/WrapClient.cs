@@ -166,6 +166,39 @@ namespace WrapClient
             }
         }
 
+        // Lowercase hex SHA-256 of the certificate's SubjectPublicKeyInfo (5.12): the fingerprint
+        // of the key, whatever certificate carries it. Null when the DER cannot be walked.
+        public static string KeyFingerprint(X509Certificate2 cert)
+        {
+            byte[] der = cert.RawData;
+            int p = 0;
+            // Certificate ::= SEQUENCE { tbsCertificate ::= SEQUENCE { [0] version, serial,
+            // signature, issuer, validity, subject, subjectPublicKeyInfo, ... } ... }
+            for (int depth = 0; depth < 2; depth++)
+            {
+                if (p >= der.Length || der[p++] != 0x30) return null;
+                if (DerLength(der, ref p) < 0) return null;
+            }
+            int skip = p < der.Length && der[p] == 0xA0 ? 6 : 5;
+            for (int i = 0; ; i++)
+            {
+                int start = p;
+                if (p >= der.Length) return null;
+                byte tag = der[p++];
+                int len = DerLength(der, ref p);
+                if (len < 0 || p + len > der.Length) return null;
+                p += len;
+                if (i < skip) continue;
+                if (tag != 0x30) return null;
+                using (SHA256 sha = SHA256.Create())
+                {
+                    StringBuilder sb = new StringBuilder(64);
+                    foreach (byte b in sha.ComputeHash(der, start, p - start)) sb.Append(b.ToString("x2"));
+                    return sb.ToString();
+                }
+            }
+        }
+
         public static bool HasEku(X509Certificate2 cert, string oid)
         {
             foreach (X509Extension ext in cert.Extensions)
@@ -262,6 +295,10 @@ namespace WrapClient
         readonly string expectedUri;
         readonly string[] pins;
 
+        // 5.12: with an access file the host is recognised by its key alone, and the chain, its
+        // issuer and its dates do not count. Null: the certificate recipe of 5.6.
+        public string HostKey { get; set; }
+
         // The reason of the last rejection, for the caller's error message.
         public string LastFailure { get; private set; }
 
@@ -292,6 +329,17 @@ namespace WrapClient
                 if (certificate == null || (errors & SslPolicyErrors.RemoteCertificateNotAvailable) != 0)
                     return Fail("no peer certificate");
                 X509Certificate2 leaf = new X509Certificate2(certificate);
+                if (HostKey != null)
+                {
+                    string key = Pki.KeyFingerprint(leaf);
+                    if (key == null || !string.Equals(key, HostKey, StringComparison.Ordinal))
+                        return Fail("the host's key is " + (key ?? "unreadable") + ", not " + HostKey
+                            + ": this is another machine, or the host was set up again with a new key");
+                    if (!string.Equals(Pki.SanUri(leaf), expectedUri, StringComparison.Ordinal))
+                        return Fail("the host does not name itself " + expectedUri);
+                    LastFailure = null;
+                    return true;
+                }
                 X509ChainElementCollection el = Pki.BuildChain(leaf, trustChain, rootFp, 3);
                 if (el == null) return Fail("the peer certificate does not chain to the configured root through exactly one class intermediate");
                 if (Pki.Fingerprint(el[1].Certificate) != issuerFp)

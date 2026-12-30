@@ -251,7 +251,7 @@ async fn one_shot(opts: &EnrollOptions, op: &str, body: Value) -> Result<OneShot
         },
         host_uri: opts.host_uri.clone(),
         host_pins: opts.host_pins.clone(),
-        trust: Arc::clone(&opts.trust),
+        trust: Arc::clone(&opts.trust).into(),
         credential: None,
     };
     let io = match transport::open(&ep).await {

@@ -31,6 +31,7 @@ use windows_service::service::{
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
+use crate::access::{AccessDoc, Network};
 use crate::config::{Config, Mode};
 use crate::win::accounts::{
     self, SE_BATCH_LOGON, SE_DENY_INTERACTIVE, SE_DENY_NETWORK, SE_DENY_REMOTE_INTERACTIVE,
@@ -80,6 +81,8 @@ const SERVICE_WAIT: Duration = Duration::from_secs(90);
 const DELETE_WAIT: Duration = Duration::from_secs(30);
 /// Time allowed after RUNNING for the `service_start` audit record to be visible.
 const AUDIT_WAIT: Duration = Duration::from_secs(15);
+/// Time allowed for the old executable to be released before it is replaced.
+const COPY_WAIT: Duration = Duration::from_secs(15);
 /// SCM polling interval.
 const POLL: Duration = Duration::from_millis(250);
 /// Length of generated account passwords.
@@ -167,6 +170,19 @@ pub struct InstallOptions {
     pub no_firewall: bool,
     /// Start the service and confirm `service_start` (16.13 step 9).
     pub start: bool,
+    /// What `wrapd setup` prepared (4.5, 5.12); `None` for a plain install.
+    pub setup: Option<SetupFiles>,
+}
+
+/// The material `wrapd setup` adds to an install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupFiles {
+    /// The complete `wrapd.toml` to write.
+    pub config: String,
+    /// The complete `access.toml` to write.
+    pub access: String,
+    /// The running executable, copied to [`InstallOptions::bin`] when it is another file.
+    pub exe: PathBuf,
 }
 
 /// Options of `wrapd uninstall`.
@@ -305,6 +321,8 @@ pub enum FileSource {
     Copy(PathBuf),
     /// Write this text only when no file is installed yet.
     Default(String),
+    /// Write this text, replacing what is installed.
+    Replace(String),
 }
 
 /// One unit of work. Every action is idempotent.
@@ -343,6 +361,8 @@ pub enum Action {
         aces: Vec<AceSpec>,
         required: Vec<PathBuf>,
     },
+    /// Put `wrapd.exe` and its Event Log manifest where the service runs them.
+    InstallBinary { src: PathBuf, dst: PathBuf },
     /// Create or reconfigure the service (auto start, profile account, command line).
     RegisterService {
         bin: PathBuf,
@@ -368,6 +388,7 @@ pub enum Action {
         program: PathBuf,
         port: u16,
         remote: String,
+        profiles: &'static str,
     },
     /// `HKLM\...\FileSystem\LongPathsEnabled = 1` (16.8).
     LongPaths,
@@ -447,6 +468,7 @@ impl fmt::Display for Action {
                         "install {} (default content, only if absent)",
                         path.display()
                     )?,
+                    FileSource::Replace(_) => write!(f, "write {}", path.display())?,
                 }
                 write!(f, " with protected DACL [{}]", show_aces(aces))
             }
@@ -469,6 +491,12 @@ impl fmt::Display for Action {
                 let names: Vec<String> = required.iter().map(|p| p.display().to_string()).collect();
                 f.write_str(&names.join(", "))
             }
+            Action::InstallBinary { src, dst } => write!(
+                f,
+                "copy {} to {} with its Event Log manifest",
+                src.display(),
+                dst.display()
+            ),
             Action::RegisterService {
                 bin,
                 config,
@@ -518,9 +546,10 @@ impl fmt::Display for Action {
                 program,
                 port,
                 remote,
+                profiles,
             } => write!(
                 f,
-                "firewall rule \"{FIREWALL_RULE}\": inbound TCP {port}, program {}, remoteip {remote}, profiles domain,private",
+                "firewall rule \"{FIREWALL_RULE}\": inbound TCP {port}, program {}, remoteip {remote}, profiles {profiles}",
                 program.display()
             ),
             Action::LongPaths => f.write_str("set HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\LongPathsEnabled = 1"),
@@ -650,7 +679,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-fn default_config(mode: Mode, data_dir: &Path) -> Result<String> {
+pub(crate) fn default_config(mode: Mode, data_dir: &Path) -> Result<String> {
     let template = Config::example(mode);
     let dir = data_dir.display().to_string();
     if dir.contains('\'') {
@@ -693,7 +722,9 @@ pub fn plan_install(o: &InstallOptions) -> Result<Vec<Step>> {
     let policy_dst = data.join(crate::app::POLICY_FILE);
 
     // wrapd.toml: given, installed, or the 16.14 template.
-    let (config_source, config_text) = if let Some(src) = &o.config {
+    let (config_source, config_text) = if let Some(s) = &o.setup {
+        (FileSource::Replace(s.config.clone()), s.config.clone())
+    } else if let Some(src) = &o.config {
         let text = fs::read_to_string(src).with_context(|| format!("reading {}", src.display()))?;
         (FileSource::Copy(src.clone()), text)
     } else if config_dst.exists() {
@@ -737,9 +768,47 @@ pub fn plan_install(o: &InstallOptions) -> Result<Vec<Step>> {
     };
     let facts = scan_policy(&policy_text)?;
 
+    // access.toml (4.5, 5.12): prepared by setup, installed, or one that admits nobody.
+    let access_dst = data.join(crate::access::ACCESS_FILE);
+    let access = if !cfg.access.enabled {
+        None
+    } else if let Some(s) = &o.setup {
+        Some((FileSource::Replace(s.access.clone()), s.access.clone()))
+    } else {
+        let text = if access_dst.exists() {
+            fs::read_to_string(&access_dst)
+                .with_context(|| format!("reading {}", access_dst.display()))?
+        } else {
+            AccessDoc::default().to_text().map_err(anyhow::Error::msg)?
+        };
+        Some((FileSource::Default(text.clone()), text))
+    };
+    let network = match &access {
+        Some((_, text)) => Some(
+            AccessDoc::parse(text)
+                .map_err(|e| anyhow!("access.toml: {e}"))?
+                .network,
+        ),
+        None => None,
+    };
+
     let virt = o.profile == Profile::Virtual;
     let ops = || Trustee::Account(AUDIT_OPERATORS.to_owned());
     let mut steps = Vec::new();
+
+    // 0. `wrapd setup`: the running service holds its executable and the old configuration.
+    if let Some(s) = &o.setup {
+        steps.push(step("0", Action::StopService));
+        if !same_dir(&s.exe, &o.bin) {
+            steps.push(step(
+                "0",
+                Action::InstallBinary {
+                    src: s.exe.clone(),
+                    dst: o.bin.clone(),
+                },
+            ));
+        }
+    }
 
     // 1. WrapRunner.
     steps.push(step(
@@ -889,7 +958,11 @@ pub fn plan_install(o: &InstallOptions) -> Result<Vec<Step>> {
         pki_aces.push(allow(Trustee::Service, READ, tree));
     }
     let t = &cfg.tls;
-    let mut required = vec![t.host_cert.clone(), t.host_key.clone(), t.agents_ca.clone()];
+    let mut required = vec![t.host_cert.clone(), t.host_key.clone()];
+    // With access keys the host can do without an Agents-CA (5.12).
+    if !cfg.access.enabled {
+        required.push(t.agents_ca.clone());
+    }
     if cfg.mode() == Mode::Relay {
         required.extend(t.relays_ca.iter().cloned());
         required.extend(t.root.iter().cloned());
@@ -924,9 +997,19 @@ pub fn plan_install(o: &InstallOptions) -> Result<Vec<Step>> {
         Action::File {
             path: config_dst.clone(),
             source: config_source,
-            aces: conf_aces,
+            aces: conf_aces.clone(),
         },
     ));
+    if let Some((source, _)) = access {
+        steps.push(step(
+            "4",
+            Action::File {
+                path: access_dst,
+                source,
+                aces: conf_aces,
+            },
+        ));
+    }
 
     // 5. Service registration.
     steps.push(step(
@@ -976,14 +1059,19 @@ pub fn plan_install(o: &InstallOptions) -> Result<Vec<Step>> {
 
     // 7. Firewall (listen mode) and long paths.
     match (&cfg.listen, o.no_firewall) {
-        (Some(l), false) => steps.push(step(
-            "7",
-            Action::Firewall {
-                program: o.bin.clone(),
-                port: l.bind.port(),
-                remote: o.firewall_remote.clone(),
-            },
-        )),
+        // The rule follows access.toml (4.5) when there is one, --firewall-remote otherwise.
+        (Some(l), false) => match &network {
+            Some(n) => steps.push(step("7", network_firewall(&o.bin, l.bind.port(), n))),
+            None => steps.push(step(
+                "7",
+                Action::Firewall {
+                    program: o.bin.clone(),
+                    port: l.bind.port(),
+                    remote: o.firewall_remote.clone(),
+                    profiles: "domain,private",
+                },
+            )),
+        },
         (Some(_), true) => steps.push(step(
             "7",
             Action::Note("firewall rule skipped (--no-firewall)".to_owned()),
@@ -1013,6 +1101,58 @@ pub fn plan_install(o: &InstallOptions) -> Result<Vec<Step>> {
         ));
     }
     Ok(steps)
+}
+
+/// The firewall step for a network gate (4.5): the same addresses, on every network profile
+/// (Windows often files the Tailscale adapter or an office Wi-Fi under "public"), or no rule at
+/// all when nobody is admitted.
+fn network_firewall(program: &Path, port: u16, network: &Network) -> Action {
+    match network.firewall_remote() {
+        Some(remote) => Action::Firewall {
+            program: program.to_path_buf(),
+            port,
+            remote,
+            profiles: "any",
+        },
+        None => Action::RemoveFirewall,
+    }
+}
+
+/// Brings the firewall rule of the installed service in line with `network` (`wrapd network`).
+/// Returns what was done.
+pub fn sync_firewall(port: u16, network: &Network) -> Result<String> {
+    let Some(program) = service_binary()? else {
+        return Ok("the service is not installed; no firewall rule was changed".to_owned());
+    };
+    let action = network_firewall(&program, port, network);
+    let outcome = run_action(&action, &mut Ctx::default())?;
+    Ok(format!("{action}: {outcome}"))
+}
+
+/// The executable the registered service runs; `None` when it is not registered.
+pub fn service_binary() -> Result<Option<PathBuf>> {
+    let Some(svc) = open_service(ServiceAccess::QUERY_CONFIG)? else {
+        return Ok(None);
+    };
+    let line = svc
+        .query_config()
+        .context("QueryServiceConfig")?
+        .executable_path;
+    let line = line.to_string_lossy();
+    let exe = match line.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => line.split(" service ").next().unwrap_or(&line),
+    };
+    Ok(Some(PathBuf::from(exe)))
+}
+
+/// Whether the service is registered and running: `(installed, running)`.
+pub fn service_state() -> Result<(bool, bool)> {
+    let Some(svc) = open_service(ServiceAccess::QUERY_STATUS)? else {
+        return Ok((false, false));
+    };
+    let st = svc.query_status().context("QueryServiceStatus")?;
+    Ok((true, st.current_state == ServiceState::Running))
 }
 
 /// Builds the uninstall plan: the reverse of [`plan_install`]. `host.data_dir` is kept unless
@@ -1313,7 +1453,9 @@ fn run_action(a: &Action, ctx: &mut Ctx) -> Result<Outcome> {
             program,
             port,
             remote,
-        } => firewall(program, *port, remote),
+            profiles,
+        } => firewall(program, *port, remote, profiles),
+        Action::InstallBinary { src, dst } => install_binary(src, dst),
         Action::LongPaths => long_paths(),
         Action::TimeSync => Ok(time_sync()),
         Action::StartService { audit_dir } => start_service(audit_dir),
@@ -1481,6 +1623,15 @@ fn install_file(path: &Path, source: &FileSource, aces: &[AceSpec]) -> Result<Ou
                 Outcome::Changed("written with default content".to_owned())
             }
         }
+        FileSource::Replace(text) => {
+            if current.as_deref() == Some(text.as_bytes()) {
+                Outcome::Unchanged("identical; DACL (re)applied".to_owned())
+            } else {
+                crate::access::replace_file(path, text)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                Outcome::Changed("written".to_owned())
+            }
+        }
     };
     acl::set_protected_dacl(path, None, &resolve(aces)?)
         .with_context(|| format!("setting the DACL of {}", path.display()))?;
@@ -1552,6 +1703,26 @@ fn open_service(access: ServiceAccess) -> Result<Option<windows_service::service
         Err(e) if is_missing_service(&e) => Ok(None),
         Err(e) => Err(e).context("OpenService"),
     }
+}
+
+/// The Event Log manifest, so a copied `wrapd.exe` needs no second file.
+const MANIFEST_TEXT: &[u8] = include_bytes!("../wrap.man");
+
+fn install_binary(src: &Path, dst: &Path) -> Result<Outcome> {
+    let dir = dst.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    // The stopped service's process can hold its image a moment longer than the SCM says.
+    let deadline = Instant::now() + COPY_WAIT;
+    while let Err(e) = fs::copy(src, dst) {
+        if Instant::now() >= deadline {
+            return Err(e)
+                .with_context(|| format!("copying {} to {}", src.display(), dst.display()));
+        }
+        std::thread::sleep(POLL);
+    }
+    let man = dir.join(MANIFEST_FILE);
+    fs::write(&man, MANIFEST_TEXT).with_context(|| format!("writing {}", man.display()))?;
+    Ok(Outcome::Changed(format!("{} installed", dst.display())))
 }
 
 fn register_service(bin: &Path, config: &Path, profile: Profile) -> Result<Outcome> {
@@ -1936,7 +2107,7 @@ fn firewall_rule_exists() -> Result<bool> {
     Ok(o.status.success())
 }
 
-fn firewall(program: &Path, port: u16, remote: &str) -> Result<Outcome> {
+fn firewall(program: &Path, port: u16, remote: &str, profiles: &str) -> Result<Outcome> {
     if remote.contains('"') || remote.contains(' ') {
         bail!("invalid firewall remote address list: {remote}");
     }
@@ -1962,7 +2133,7 @@ fn firewall(program: &Path, port: u16, remote: &str) -> Result<Outcome> {
         format!("localport={port}"),
         format!("program={}", quote(program)),
         format!("remoteip={remote}"),
-        "profile=domain,private".to_owned(),
+        format!("profile={profiles}"),
     ])?;
     if !o.status.success() {
         bail!("netsh add rule failed: {}", text(&o));
@@ -2137,6 +2308,7 @@ mod tests {
             firewall_remote: "localsubnet".to_owned(),
             no_firewall: false,
             start: true,
+            setup: None,
         }
     }
 

@@ -106,6 +106,8 @@ pub enum AuthFailReason {
     HandshakeTimeout,
     /// Pre-authentication limit breached (12.8).
     PreauthLimit,
+    /// The peer address is not admitted by `access.toml` (4.5).
+    Network,
     /// Direct-dial endpoint principal mismatch (4.2).
     EndpointPrincipal,
     /// A connection without a client certificate sent something other than one `enroll` /
@@ -377,6 +379,25 @@ pub struct PolicyLoad {
     pub error: Option<String>,
     /// Load-time warnings.
     pub warnings: Vec<String>,
+}
+
+/// `access_load` (15.5, 5.12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessLoad {
+    /// The load succeeded.
+    pub ok: bool,
+    /// What triggered the load.
+    pub trigger: LoadTrigger,
+    /// SHA-256 of `access.toml`, `null` on failure.
+    pub access_digest: Option<String>,
+    /// Number of access keys, `null` on failure.
+    pub keys: Option<u64>,
+    /// `network.tailscale`, `null` on failure.
+    pub tailscale: Option<bool>,
+    /// `network.allow`.
+    pub allow: Vec<String>,
+    /// The error, `null` on success.
+    pub error: Option<String>,
 }
 
 /// `crl_load` (15.5).
@@ -685,6 +706,8 @@ pub enum Record {
     PolicyLoad(PolicyLoad),
     /// `crl_load`.
     CrlLoad(CrlLoad),
+    /// `access_load`.
+    AccessLoad(AccessLoad),
     /// `auth_ok`.
     AuthOk(AuthOk),
     /// `auth_fail` (batched and coalesced by the log).
@@ -714,12 +737,13 @@ pub enum Record {
 }
 
 /// The closed set of record `type` values (15.2, schema `audit_record_type`).
-pub const RECORD_TYPES: [&str; 18] = [
+pub const RECORD_TYPES: [&str; 19] = [
     "service_start",
     "service_stop",
     "unclean_shutdown",
     "policy_load",
     "crl_load",
+    "access_load",
     "auth_ok",
     "auth_fail",
     "session_open",
@@ -760,6 +784,7 @@ impl Record {
             Record::UncleanShutdown(_) => "unclean_shutdown",
             Record::PolicyLoad(_) => "policy_load",
             Record::CrlLoad(_) => "crl_load",
+            Record::AccessLoad(_) => "access_load",
             Record::AuthOk(_) => "auth_ok",
             Record::AuthFail(_) => "auth_fail",
             Record::SessionOpen(_) => "session_open",
@@ -785,6 +810,7 @@ impl Record {
             Record::UncleanShutdown(r) => fields(r),
             Record::PolicyLoad(r) => fields(r),
             Record::CrlLoad(r) => fields(r),
+            Record::AccessLoad(r) => fields(r),
             Record::AuthOk(r) => fields(r),
             Record::AuthFail(r) => fields(r),
             Record::SessionOpen(r) => fields(r),

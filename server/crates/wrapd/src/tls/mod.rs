@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use wrap_proto::envelope::{ErrorCode, ErrorObject};
 use wrap_proto::uri::Class;
 
+use crate::access::AccessState;
 use crate::config::{RelayCfg, TlsCfg, TlsVersion};
 use crate::identity::{HostIdentity, Principal};
 use crate::policy::LoadTrigger;
@@ -153,6 +154,16 @@ pub struct PeerIdentity {
     pub cipher: String,
 }
 
+/// The single `wrap://<class>/` URI and the **key** fingerprint (5.12) of a certificate.
+pub fn certificate_identity(
+    der: &[u8],
+    class: Class,
+) -> Result<(wrap_proto::uri::WrapUri, String), String> {
+    let facts = x509::leaf_facts(der)?;
+    let uri = x509::single_wrap_uri(&facts, class)?;
+    Ok((uri, wrap_proto::keys::key_fp(&facts.spki)))
+}
+
 /// Host certificate chain, key and the identity taken from it.
 struct HostMaterial {
     chain: Vec<CertificateDer<'static>>,
@@ -172,6 +183,8 @@ pub struct TlsState {
     cfg: TlsCfg,
     /// `enroll.enabled` (5.10): the inner handshake completes without a client certificate.
     enroll: bool,
+    /// `access.enabled` (5.12): bare keys of `access.toml` authenticate too.
+    access: Option<Arc<AccessState>>,
     provider: Arc<CryptoProvider>,
     server: ArcSwap<ServerConfig>,
     host: ArcSwap<HostMaterial>,
@@ -244,7 +257,7 @@ impl TlsState {
     /// builds the inner `ServerConfig`. A configured CRL that fails to load is **not** a startup
     /// error: the host runs and refuses every handshake until a valid CRL loads (5.7).
     pub fn new(cfg: &TlsCfg, audit: Arc<dyn CrlAuditSink>) -> Result<Arc<TlsState>, TlsError> {
-        Self::with_enrollment(cfg, false, audit)
+        Self::with_access(cfg, false, None, audit)
     }
 
     /// [`TlsState::new`] with `enroll.enabled` (5.10): when `enroll` is true the inner handshake
@@ -256,19 +269,44 @@ impl TlsState {
         enroll: bool,
         audit: Arc<dyn CrlAuditSink>,
     ) -> Result<Arc<TlsState>, TlsError> {
+        Self::with_access(cfg, enroll, None, audit)
+    }
+
+    /// [`TlsState::with_enrollment`] with the access keys of 5.12. With `access` the Agents-CA
+    /// file may be absent: the host then accepts access keys only.
+    pub fn with_access(
+        cfg: &TlsCfg,
+        enroll: bool,
+        access: Option<Arc<AccessState>>,
+        audit: Arc<dyn CrlAuditSink>,
+    ) -> Result<Arc<TlsState>, TlsError> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let host = Self::load_host(cfg, &provider)?;
-        let agents_ca = read_certs(&cfg.agents_ca)?;
+        let agents_ca = if access.is_some() && !enroll && !cfg.agents_ca.exists() {
+            tracing::info!("no Agents-CA certificate: only access keys authenticate");
+            Vec::new()
+        } else {
+            read_certs(&cfg.agents_ca)?
+        };
         let deferred = Arc::new(DeferredSet::new(
             Duration::from_millis(cfg.handshake_timeout_ms) + DEFERRED_MARK_EXTRA,
         ));
         let (crl_events, _) = broadcast::channel(EVENT_CAPACITY);
         // Until a CRL loads, a configured CRL gates every handshake closed (5.7).
-        let initial =
-            Self::build_server(cfg, enroll, &provider, &host, &agents_ca, None, &deferred)?;
+        let initial = Self::build_server(
+            cfg,
+            enroll,
+            access.as_ref(),
+            &provider,
+            &host,
+            &agents_ca,
+            None,
+            &deferred,
+        )?;
         let state = Arc::new(TlsState {
             cfg: cfg.clone(),
             enroll,
+            access,
             provider,
             server: ArcSwap::from_pointee(initial),
             host: ArcSwap::from_pointee(host),
@@ -315,9 +353,11 @@ impl TlsState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_server(
         cfg: &TlsCfg,
         enroll: bool,
+        access: Option<&Arc<AccessState>>,
         provider: &Arc<CryptoProvider>,
         host: &HostMaterial,
         agents_ca: &[CertificateDer<'static>],
@@ -339,16 +379,24 @@ impl TlsState {
             None,
         ));
         // Default UnknownStatusPolicy::Deny and RevocationCheckDepth::Chain are kept (5.5).
-        let mut builder =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider));
-        if let Some(c) = loaded {
-            builder = builder.with_crls(vec![c.der.clone()]);
-        }
-        let inner = builder
-            .build()
-            .map_err(|e| TlsError::Verifier(e.to_string()))?;
+        let inner = if roots.is_empty() {
+            None
+        } else {
+            let mut builder =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider));
+            if let Some(c) = loaded {
+                builder = builder.with_crls(vec![c.der.clone()]);
+            }
+            Some(
+                builder
+                    .build()
+                    .map_err(|e| TlsError::Verifier(e.to_string()))?,
+            )
+        };
         let verifier = WrapClientVerifier::new(
             inner,
+            access.cloned(),
+            Arc::clone(provider),
             gate,
             VerifierSettings {
                 notbefore_tolerance_ms: cfg.notbefore_tolerance_ms,
@@ -372,6 +420,7 @@ impl TlsState {
         let config = Self::build_server(
             &self.cfg,
             self.enroll,
+            self.access.as_ref(),
             &self.provider,
             &self.host.load(),
             &self.agents_ca,
@@ -457,13 +506,36 @@ impl TlsState {
             .and_then(|c| c.first())
             .ok_or_else(|| no_san("no client certificate".to_owned()))?;
         let facts = x509::leaf_facts(leaf.as_ref()).map_err(no_san)?;
-        let uri = x509::single_wrap_uri(&facts, Class::Agent).map_err(no_san)?;
         let now = wrap_proto::time::now_ms();
+        // 5.12: a bare key's name and fingerprint come from access.toml, never from the
+        // certificate that carried it.
+        let known = match &self.access {
+            Some(a) if facts.self_issued => {
+                Some(a.current().key(&facts.spki, now).cloned().map_err(|_| {
+                    ErrorObject::new(
+                        ErrorCode::AuthFailed,
+                        "the access key was removed or has expired",
+                    )
+                    .with_details(serde_json::json!({ "reason": "access_key" }))
+                })?)
+            }
+            _ => None,
+        };
+        let is_key = known.is_some();
+        let (uri, fp) = match known {
+            Some(k) => (k.uri, k.fp),
+            None => (
+                x509::single_wrap_uri(&facts, Class::Agent).map_err(no_san)?,
+                facts.fp.clone(),
+            ),
+        };
         let tolerance = i64::try_from(self.cfg.notbefore_tolerance_ms).unwrap_or(i64::MAX);
         let out_of_window =
             facts.not_before_ms > now.saturating_add(tolerance) || now >= facts.not_after_ms;
-        let cert_time_invalid = self.deferred.contains(&facts.fp) || out_of_window;
-        self.remember(&facts);
+        let cert_time_invalid = !is_key && (self.deferred.contains(&facts.fp) || out_of_window);
+        if !is_key {
+            self.remember(&facts);
+        }
         let tls_version = match conn.protocol_version() {
             Some(rustls::ProtocolVersion::TLSv1_3) => "1.3".to_owned(),
             Some(rustls::ProtocolVersion::TLSv1_2) => "1.2".to_owned(),
@@ -477,7 +549,7 @@ impl TlsState {
         Ok(PeerIdentity {
             principal: Principal {
                 uri,
-                fp: facts.fp,
+                fp,
                 subject: facts.subject,
             },
             cert_time_invalid,
@@ -504,8 +576,19 @@ impl TlsState {
     }
 
     /// Whether the CRL in force lists `leaf_der` (5.5 step 9, 5.7 live-session scan). `false`
-    /// when no CRL is loaded or the leaf cannot be parsed.
+    /// when no CRL is loaded or the leaf cannot be parsed. A leaf that carried an access key
+    /// (5.12) is revoked once `access.toml` no longer accepts the key.
     pub fn is_revoked(&self, leaf_der: &[u8]) -> bool {
+        if let Some(a) = &self.access {
+            if let Ok(f) = x509::leaf_facts(leaf_der) {
+                if f.self_issued {
+                    return a
+                        .current()
+                        .key(&f.spki, wrap_proto::time::now_ms())
+                        .is_err();
+                }
+            }
+        }
         let Some(crl) = self.crl.load_full() else {
             return false;
         };

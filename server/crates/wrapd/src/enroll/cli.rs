@@ -186,7 +186,7 @@ const FP_TO_COME: &str = "<fp of the certificate about to be issued>";
 
 /// A `--run-as-user` value: an account name (`DOMAIN\name` allowed), without the `user:`
 /// prefix and without the characters Windows refuses in account names.
-fn check_run_as_user(u: &str) -> anyhow::Result<()> {
+pub(crate) fn check_run_as_user(u: &str) -> anyhow::Result<()> {
     let t = u.trim();
     if t.len() >= 5 && t[..5].eq_ignore_ascii_case("user:") {
         bail!("--run-as-user {u:?}: give the account name without \"user:\"");
@@ -202,7 +202,7 @@ fn check_run_as_user(u: &str) -> anyhow::Result<()> {
 
 /// `service.allow_service_run_as` of `<data_dir>\wrapd.toml` (the table-18 default when the
 /// file does not load).
-fn allow_service_run_as(data_dir: &Path) -> bool {
+pub(crate) fn allow_service_run_as(data_dir: &Path) -> bool {
     Config::load(&data_dir.join(CONFIG_FILE))
         .map(|c| c.service.allow_service_run_as)
         .unwrap_or(limits::ALLOW_SERVICE_RUN_AS)
@@ -544,7 +544,7 @@ pub fn prepare(token: &str, opts: &ApproveOptions) -> anyhow::Result<Plan> {
 /// Builds `merged` (the policy file with the new block) as the host would load it: under
 /// `--profile`, or under each profile the file as it stands loads under (the CLI cannot tell
 /// which one the service runs with). Returns the warnings about `principal`'s rule.
-fn check_policy_file(
+pub(crate) fn check_policy_file(
     opts: &ApproveOptions,
     path: &Path,
     existing: &str,

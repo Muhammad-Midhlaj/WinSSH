@@ -17,9 +17,10 @@ use tokio_util::sync::CancellationToken;
 use wrap_proto::frame::Caps;
 use wrap_proto::messages::{ExitReason, ServiceProfile};
 
+use crate::access::{AccessAuditSink, AccessLoadRecord, AccessState};
 use crate::audit::{
-    self, AuditLog, CrlClass, CrlLoad, EventLogEvent, EventLogSink, HostMode, Level, NoopSink,
-    PolicyLoad, PrevShutdown, Reconciled, Record, ServiceStart, ServiceStop, StopReason,
+    self, AccessLoad, AuditLog, CrlClass, CrlLoad, EventLogEvent, EventLogSink, HostMode, Level,
+    NoopSink, PolicyLoad, PrevShutdown, Reconciled, Record, ServiceStart, ServiceStop, StopReason,
     UncleanShutdown,
 };
 use crate::authz::WinRootResolver;
@@ -113,6 +114,8 @@ pub struct AppContext {
     pub hard_quota_ok: bool,
     /// The enrollment store (5.10); `Some` only with `enroll.enabled = true` (listen mode).
     pub enroll: Option<Arc<EnrollStore>>,
+    /// Access keys and the network gate (4.5, 5.12); `Some` only with `access.enabled = true`.
+    pub access: Option<Arc<AccessState>>,
     listener: Mutex<Option<TcpListener>>,
     local_addr: OnceLock<SocketAddr>,
 }
@@ -220,6 +223,20 @@ impl PolicyAuditSink for AuditHub {
             rules: rec.rules,
             error: rec.error.clone(),
             warnings: rec.warnings.clone(),
+        }));
+    }
+}
+
+impl AccessAuditSink for AuditHub {
+    fn access_load(&self, rec: &AccessLoadRecord) {
+        self.record(Record::AccessLoad(AccessLoad {
+            ok: rec.ok,
+            trigger: trigger(rec.trigger),
+            access_digest: rec.digest.clone(),
+            keys: rec.keys,
+            tailscale: rec.tailscale,
+            allow: rec.allow.clone(),
+            error: rec.error.clone(),
         }));
     }
 }
@@ -371,9 +388,24 @@ pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App> {
 
     // TLS first: the host identity comes from host.crt (16.14).
     let hub = Arc::new(AuditHub::default());
-    let tls = TlsState::with_enrollment(
+    // 4.5, 5.12: with access.enabled a missing or broken access.toml is a startup error.
+    let access = if config.access.enabled {
+        let state = AccessState::load(
+            &data_dir.join(crate::access::ACCESS_FILE),
+            Arc::clone(&hub) as Arc<dyn AccessAuditSink>,
+        )
+        .map_err(anyhow::Error::msg)
+        .context("access keys")?;
+        let now = state.current();
+        tracing::info!(keys = now.key_count(), network = %now.network.describe(), "access keys enabled");
+        Some(state)
+    } else {
+        None
+    };
+    let tls = TlsState::with_access(
         &config.tls,
         config.enroll.enabled,
+        access.clone(),
         Arc::clone(&hub) as Arc<dyn CrlAuditSink>,
     )
     .context("TLS material")?;
@@ -596,6 +628,7 @@ pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App> {
         started: Instant::now(),
         hard_quota_ok,
         enroll,
+        access,
         listener: Mutex::new(listener),
         local_addr: OnceLock::new(),
     });
@@ -654,6 +687,23 @@ pub async fn start(config_path: &Path, mode: RunMode) -> anyhow::Result<App> {
                     () = stop.cancelled() => break,
                     r = rx.recv() => match r {
                         Ok(CrlEvent::Loaded { .. }) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => c.sessions.on_crl_loaded(&c),
+                        Err(_) => break,
+                    },
+                }
+            }
+        });
+    }
+    if let Some(access) = &ctx.access {
+        access.start_watcher(background.clone());
+        let c = Arc::clone(&ctx);
+        let stop = background.clone();
+        let mut rx = access.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    r = rx.recv() => match r {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => c.sessions.on_access_changed(&c),
                         Err(_) => break,
                     },
                 }

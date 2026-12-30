@@ -261,6 +261,20 @@ confused-deputy bugs in remote-execution systems hide in path normalisation and 
 handling; the review added the never-overridable variable set, glob semantics that do not cross
 separators, and a refusal to allowlist programs under a writable root.
 
+## ADR-17: Access keys beside the PKI, and a network gate in the service
+
+**Context.** The PKI of section 5 needs an offline Root, three intermediates and an approval with a CA key for every agent, repeated at most every 30 days. For one person with a few machines on a tailnet that is more work than the machines are worth, and work people avoid ends in one long-lived certificate copied everywhere.
+
+**Decision.** A bare key pair is a second way to authenticate, in the shape of SSH: the host lists accepted public keys, the agent pins the host's key, and one file carries what the agent needs. The key rides in a self-issued certificate so that TLS, the session layer, policy and audit stay as they are. The service also checks source addresses itself, from the same table that generates the firewall rule.
+
+**Consequences.**
+- Revocation is deletion: no CRL and no expiry to wait for. In exchange a key without `--days` lives until someone removes it. `wrapd key list` shows them all.
+- A `.wrapkey` is a bearer secret. The host writes it once, with a private ACL, and keeps no copy. Bringing one's own public key avoids moving a secret at all.
+- The host holds no CA key, so a compromised host cannot mint agents for other hosts.
+- `100.64.0.0/10` is not only Tailscale's, so the gate also requires the local address to sit on the Tailscale adapter. Whoever can create adapters on the host is already its administrator.
+- Everyone on the tailnet reaches the port, though not past the handshake. Who is on the tailnet, and Tailscale's own ACLs, remain the operator's business.
+- Relay and direct-dial modes stay certificate-only: the relay authenticates both sides by class, which bare keys do not have.
+
 ## Open risks (acknowledged, not solved in v1)
 
 - Under the `system` profile, a bug in wrapd's control plane is a SYSTEM-level bug.

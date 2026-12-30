@@ -475,6 +475,31 @@ impl SessionManager {
         }
     }
 
+    /// 4.5, 5.12: after `access.toml` changed or a key expired, closes every session whose key is
+    /// no longer accepted or whose agent connects from an address no longer admitted.
+    pub(crate) fn on_access_changed(&self, ctx: &Arc<AppContext>) {
+        let Some(access) = &ctx.access else { return };
+        let network = access.current().network.clone();
+        for s in self.all() {
+            if !s.is_live() {
+                continue;
+            }
+            let leaf = s.leaf_der.lock().clone();
+            let key_gone = !leaf.is_empty() && ctx.tls.is_revoked(&leaf);
+            let peer = s
+                .conn
+                .lock()
+                .as_ref()
+                .and_then(|c| c.peer.ip.parse::<std::net::IpAddr>().ok());
+            let address_gone = peer.is_some_and(|ip| !network.still_covers(ip));
+            if key_gone || address_gone {
+                tracing::warn!(sid = %s.sid, key_gone, address_gone, "access withdrawn; closing the session");
+                let ctx = Arc::clone(ctx);
+                tokio::spawn(async move { s.close(&ctx, CloseCause::REVOKED).await });
+            }
+        }
+    }
+
     /// 5.7: after a successful CRL load, closes every session whose certificate is listed.
     pub(crate) fn on_crl_loaded(&self, ctx: &Arc<AppContext>) {
         for s in self.all() {

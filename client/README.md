@@ -35,6 +35,9 @@ The executable is not code-signed: SmartScreen asks before the first run of a do
 ```powershell
 Import-Module .\client\WrapClient\WrapClient.psd1
 
+# Given an access file by the host's operator (`wrapd key new`)? That is all you need.
+$s = Connect-WrapSession -AccessFile .\my-agent.wrapkey
+
 # No agent certificate yet? Pair with the host (PROTOCOL.md 5.10): a new, non-exportable key in
 # your user key store, a token to give the host's administrator (who runs
 # `wrapd pair approve <token>` there), and the issued certificate in Cert:\CurrentUser\My.
@@ -72,7 +75,7 @@ When the address's host part is not the host's name (an IP address, say), add `-
 | Cmdlet | Does |
 |---|---|
 | `Request-WrapEnrollment` | Pairs this machine with a listen-mode host (5.10): makes an ECDSA P-256 key in the user key store (persisted, not exportable; `-KeyAlgorithm RSA` for RSA-2048), sends a certificate request over host-verified TLS without a client certificate, shows a one-time pairing token (`-OnToken` to show it your own way) and polls every `-PollSeconds` until the host's administrator has run `wrapd pair approve <token>`, then puts the issued certificate in `Cert:\CurrentUser\My`. `-Name` (default: the computer name, lower case), `-TimeoutSec` (default 900), `-PassThru` returns `Thumbprint`, `Principal`, `NotAfter`, `Certificate`. A denied request throws `WrapPolicyException` (`policy_denied`), an expired one `WrapProtocolException` (`not_found`), running out of time `WrapRetryableException` (`timeout`); the key is deleted on any failure. |
-| `Connect-WrapSession` | Opens a session (any mode) and makes it the default. |
+| `Connect-WrapSession` | Opens a session (any mode) and makes it the default. `-AccessFile <file>` connects with an access key (PROTOCOL.md 5.12); keys must be ECDSA or RSA here, since Windows' TLS does not sign with Ed25519 (`wrap-client` does). |
 | `Disconnect-WrapSession` | `goodbye`, TLS close_notify, close. |
 | `Invoke-RemoteExecute` | Runs a program (`-Program`/`-ArgumentList`) or a shell command (`-Shell cmd\|powershell\|pwsh -Command`). Returns `ExitCode`, `StdOut`, `StdErr`, `Reason`, `Truncated`, `Gap`, `DurationMs`, `JobId`, `Pid`. `-Stream` sees chunks live; `-NoWait` returns a job handle; `-Stdin` feeds input inline; `-StdinStream` keeps stdin open. |
 | `Wait-RemoteJob` | Collects a `-NoWait` job's output and result. |

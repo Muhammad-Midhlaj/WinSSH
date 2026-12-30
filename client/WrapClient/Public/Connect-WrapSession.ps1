@@ -26,22 +26,36 @@ function Connect-WrapSession {
         UserKeySet, never EphemeralKeySet, 5.9) or a thumbprint in Cert:\CurrentUser\My or
         Cert:\LocalMachine\My.
 
+    .PARAMETER AccessFile
+        The access file the host's operator handed out (`wrapd key new`, *.wrapkey): it holds the
+        host's addresses, the host's key and the agent's private key, and needs nothing else. With
+        a *.wraphost file (`wrapd key add`) also pass -Certificate, whose key the host accepted.
+
     .PARAMETER TrustRoot
         A directory with root.crt, hosts-ca.crt and (relay mode) relays-ca.crt, one PEM
         certificate per file (17.6). -Root, -HostsCA and -RelaysCA may be given instead.
+
+    .EXAMPLE
+        $s = Connect-WrapSession -AccessFile .\my-agent.wrapkey
 
     .EXAMPLE
         $s = Connect-WrapSession -Host build-07:9727 -Certificate .\ci-07.pfx -TrustRoot .\trust
     #>
     [CmdletBinding(DefaultParameterSetName = 'TrustRoot')]
     param(
-        [Parameter(Mandatory, Position = 0)][Alias('Host')][string]$Target,
+        [Parameter(Mandatory, Position = 0, ParameterSetName = 'TrustRoot')]
+        [Parameter(Mandatory, Position = 0, ParameterSetName = 'Explicit')]
+        [Alias('Host')][string]$Target,
+        [Parameter(Mandatory, ParameterSetName = 'Access')][string]$AccessFile,
         [ValidateSet('Listen', 'Relay', 'Wait')][string]$Mode = 'Listen',
         [string]$HostUri,
         [string]$Relay,
         [string]$RelayUri,
         [int]$ListenPort = 0,
-        [Parameter(Mandatory)]$Certificate,
+        [Parameter(Mandatory, ParameterSetName = 'TrustRoot')]
+        [Parameter(Mandatory, ParameterSetName = 'Explicit')]
+        [Parameter(ParameterSetName = 'Access')]
+        $Certificate,
         [System.Security.SecureString]$CertificatePassword,
         [Parameter(Mandatory, ParameterSetName = 'TrustRoot')][string]$TrustRoot,
         [Parameter(Mandatory, ParameterSetName = 'Explicit')]$Root,
@@ -53,6 +67,38 @@ function Connect-WrapSession {
         [string]$Label = '',
         [int]$TimeoutSec = 60
     )
+    if ($PSCmdlet.ParameterSetName -eq 'Access') {
+        if ($Mode -ne 'Listen') { throw "wrap: an access file reaches the host directly; -Mode $Mode needs certificates" }
+        $access = Import-WrapAccessFile -Path $AccessFile
+        $cert = $access.Certificate
+        if ($Certificate) { $cert = Import-WrapClientCertificate -Certificate $Certificate -CertificatePassword $CertificatePassword }
+        if (-not $cert) { throw "wrap: '$AccessFile' holds no private key; pass -Certificate, whose key the host accepted" }
+        if (-not $cert.HasPrivateKey) { throw 'wrap: the agent certificate has no private key' }
+        $trust = @{ RootFp = ''; HostsIssuerFp = ''; HostTrustChain = @(); HostKey = $access.HostKey }
+        $first = $null
+        foreach ($address in $access.Addresses) {
+            $session = New-WrapSessionObject -Mode Listen -ExpectedHostUri $access.HostUri -ClientCertificate $cert -Trust $trust `
+                -MaxRetries $MaxRetries -Label $Label
+            $session.AcceptTimeoutMs = $TimeoutSec * 1000
+            $session.DialAddress = ConvertTo-WrapAddress -Value $address -DefaultPort 9727
+            try {
+                $hello = Open-WrapConnection -Session $session
+            } catch {
+                Close-WrapSockets -Session $session
+                # The host answered and refused: no other address will say anything else.
+                if ($_.Exception -is [WrapClient.WrapException]) { throw }
+                # Another address of the file may be the one that is reachable from here.
+                Write-Verbose "wrap: ${address}: $($_.Exception.Message)"
+                if (-not $first) { $first = $_ }
+                continue
+            }
+            $session.LastResumed = [bool]$hello.Resumed
+            $script:WrapDefaultSession = $session
+            return (Get-WrapSessionView -Session $session)
+        }
+        throw $first
+    }
+
     $isRelay = $Mode -eq 'Relay'
     # All local checks happen before any socket is opened (17.6).
     $trust = Resolve-WrapTrustMaterial -TrustRoot $TrustRoot -Root $Root -HostsCA $HostsCA -RelaysCA $RelaysCA -RequireRelay:$isRelay

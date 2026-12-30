@@ -16,8 +16,10 @@ function New-WrapPeerValidator {
     param([Parameter(Mandatory)][hashtable]$Config)
     $chain = [System.Security.Cryptography.X509Certificates.X509Certificate2[]]@($Config.TrustChain)
     $pins = [string[]]@($Config.Pins | Where-Object { $_ } | ForEach-Object { ([string]$_).ToLowerInvariant() })
-    return [WrapClient.PeerValidator]::new($chain, [string]$Config.RootFp, [string]$Config.IssuerFp,
+    $validator = [WrapClient.PeerValidator]::new($chain, [string]$Config.RootFp, [string]$Config.IssuerFp,
         [string]$Config.ExpectedUri, $pins)
+    if ($Config['HostKey']) { $validator.HostKey = [string]$Config['HostKey'] }
+    return $validator
 }
 
 function New-WrapValidationCallback {

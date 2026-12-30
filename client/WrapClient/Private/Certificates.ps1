@@ -157,6 +157,67 @@ function Import-WrapClientCertificate {
     throw "wrap: -Certificate '$value' is not a file and no certificate with that thumbprint was found"
 }
 
+function Import-WrapAccessFile {
+    <#
+        Reads an access file of `wrapd key new` / `wrapd key add` (5.12). Returns a hashtable with
+        Name, HostUri, HostKey, Addresses and, for a .wrapkey file, Certificate (with its private
+        key, usable by SChannel); Certificate is $null when the file holds no key.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "wrap: access file '$Path' does not exist" }
+    if ((Get-Item -LiteralPath $Path).Length -gt 65536) { throw "wrap: '$Path' is too large to be an access file" }
+    $full = (Resolve-Path -LiteralPath $Path).ProviderPath
+    try { $f = [WrapClient.Json]::Parse([IO.File]::ReadAllText($full)) }
+    catch { throw "wrap: '$Path' is not a WRAP access file: $($_.Exception.Message)" }
+    if ($f -isnot [hashtable] -or $f['wrap_access'] -ne 1 -or $f['host'] -isnot [hashtable]) {
+        throw "wrap: '$Path' is not a WRAP access file this module understands"
+    }
+    $h = $f['host']
+    if ([string]$h['uri'] -cnotmatch '^wrap://host/[A-Za-z0-9._-]+$') { throw "wrap: '$Path' names no valid host" }
+    if ([string]$h['key'] -cnotmatch '^[0-9a-f]{64}$') { throw "wrap: '$Path' holds no valid host key" }
+    $addresses = [string[]]@($h['addresses'] | Where-Object { $_ })
+    if ($addresses.Count -eq 0) { throw "wrap: '$Path' names no host address" }
+    $cert = $null
+    if ($f['private_key'] -and $f['certificate']) {
+        $cert = ConvertTo-WrapKeyCertificate -CertificatePem $f['certificate'] -KeyPem $f['private_key']
+    }
+    return @{
+        Name = [string]$f['name']; HostUri = [string]$h['uri']; HostKey = [string]$h['key']
+        Addresses = $addresses; Certificate = $cert
+    }
+}
+
+function ConvertTo-WrapKeyCertificate {
+    <#
+        A certificate and its PKCS#8 ECDSA key (PEM) as an X509Certificate2 SChannel can sign with.
+        SChannel needs a key in a key container, so the pair goes through an in-memory PFX; the
+        container is temporary and goes away with the certificate object.
+    #>
+    param([Parameter(Mandatory)][string]$CertificatePem, [Parameter(Mandatory)][string]$KeyPem)
+    $body = {
+        param($pem, $label)
+        $m = [regex]::Match($pem, "-----BEGIN $label-----(.*?)-----END $label-----", 'Singleline')
+        if (-not $m.Success) { throw "wrap: the access file holds no $label" }
+        return , [Convert]::FromBase64String(($m.Groups[1].Value -replace '\s', ''))
+    }
+    $leaf = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (, (& $body $CertificatePem 'CERTIFICATE'))
+    $key = $null; $alg = $null; $joined = $null
+    try {
+        $key = [System.Security.Cryptography.CngKey]::Import((& $body $KeyPem 'PRIVATE KEY'), [System.Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob)
+        # NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG, for the PFX step only.
+        $key.SetProperty((New-Object System.Security.Cryptography.CngProperty('Export Policy', [BitConverter]::GetBytes(3), [System.Security.Cryptography.CngPropertyOptions]::None)))
+        $alg = New-Object System.Security.Cryptography.ECDsaCng($key)
+        $joined = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::CopyWithPrivateKey($leaf, [System.Security.Cryptography.ECDsa]$alg)
+        $password = [guid]::NewGuid().ToString('N')
+        $pfx = $joined.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $password)
+        return (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $pfx, $password, ([System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet))
+    } catch {
+        throw "wrap: the access file's key cannot be used: $($_.Exception.Message)"
+    } finally {
+        foreach ($o in $joined, $alg, $key, $leaf) { if ($o) { $o.Dispose() } }
+    }
+}
+
 function New-WrapCertSelectionCallback {
     <#
         A LocalCertificateSelectionCallback that always returns the configured leaf

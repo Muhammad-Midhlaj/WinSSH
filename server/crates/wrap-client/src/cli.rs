@@ -12,13 +12,13 @@ use serde_json::{json, Value};
 use wrap_client::body::{Command, ExecSpec, Shell, Stdin};
 use wrap_client::client::{BufferSink, Client, ClientOptions, ExecResult, OutputSink};
 use wrap_client::codepage::{self, StreamDecoder};
-use wrap_client::creds::{Credential, CredentialSource};
+use wrap_client::creds::{read_access, Credential, CredentialSource};
 use wrap_client::enroll::{self, EnrollOptions, KeyAlgorithm, KeyStore, TokenInfo};
 use wrap_client::error::{ErrorKind, Result, WrapError};
 use wrap_client::profile::{self, Profile};
 use wrap_client::session_file::SessionFile;
 use wrap_client::transport::{split_addr, uri_name, Endpoint, Mode};
-use wrap_client::trust::TrustMaterial;
+use wrap_client::trust::{HostTrust, TrustMaterial};
 
 /// WRAP agent client: the wire protocol, mTLS and enrollment contract of the WrapClient module,
 /// without PowerShell.
@@ -92,6 +92,17 @@ struct Global {
     /// Agent PKCS#8 private key PEM (with --cert).
     #[arg(long, global = true, requires = "cert")]
     key: Option<PathBuf>,
+    /// Access file from the host (`wrapd key new` / `wrapd key add`): address, host key and,
+    /// in a .wrapkey file, the private key. Also read from WRAP_ACCESS.
+    #[arg(long, global = true, conflicts_with_all = ["cert", "cert_thumbprint", "trust_root", "root", "hosts_ca", "connection"])]
+    access: Option<PathBuf>,
+    /// The agent's own private key, whose public half the host accepted (`wrapd key add`): an
+    /// OpenSSH (~/.ssh/id_ed25519) or PKCS#8 file. Also read from WRAP_IDENTITY.
+    #[arg(long, global = true, conflicts_with_all = ["cert", "cert_thumbprint"])]
+    identity: Option<PathBuf>,
+    /// The host's key fingerprint (`wrapd status` on the host), when there is no access file.
+    #[arg(long, global = true, conflicts_with_all = ["trust_root", "root", "hosts_ca"])]
+    host_key: Option<String>,
     /// Connection profile to read (default %LOCALAPPDATA%\WRAP\connection.json when no --host).
     #[arg(long, global = true)]
     connection: Option<PathBuf>,
@@ -123,6 +134,12 @@ struct Global {
 enum Cmd {
     /// Pair this agent with a host (5.10): prints the token for `wrapd pair approve`.
     Enroll(EnrollArgs),
+    /// Make a key pair for `--identity`: writes <file> (private, keep it here) and <file>.pub
+    /// (give it to the host: `wrapd key add <name> --public-key <file>.pub`).
+    Keygen {
+        /// The private key file to create.
+        file: PathBuf,
+    },
     /// Open a session and print the hello result.
     Hello,
     /// Run a program on the host (execute).
@@ -534,7 +551,7 @@ fn is_ip(s: &str) -> bool {
 struct Settings {
     mode: Mode,
     host_uri: String,
-    trust: Arc<TrustMaterial>,
+    trust: HostTrust,
     cred: Option<CredentialSource>,
     profile: Option<Profile>,
 }
@@ -555,7 +572,138 @@ fn load_profile(g: &Global) -> Result<Option<Profile>> {
     Ok(None)
 }
 
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The settings of an access-key connection (5.12), when the options ask for one. The
+/// environment counts only when the command line names no other way to connect.
+fn access_settings(g: &Global) -> Result<Option<Settings>> {
+    let other_way = g.connection.is_some()
+        || g.cert.is_some()
+        || g.cert_thumbprint.is_some()
+        || g.trust_root.is_some()
+        || g.root.is_some()
+        || g.hosts_ca.is_some();
+    let from_env = |name| if other_way { None } else { env_path(name) };
+    let asked = g.access.is_some() || g.identity.is_some() || g.host_key.is_some();
+    // With --host and no access option this is the certificate way, whatever is in WRAP_ACCESS.
+    let access_path = g.access.clone().or_else(|| {
+        (g.host.is_none())
+            .then(|| from_env("WRAP_ACCESS"))
+            .flatten()
+    });
+    if access_path.is_none() && !asked {
+        return Ok(None);
+    }
+    if g.mode.is_some_and(|m| m != ModeArg::Listen) || g.relay.is_some() {
+        return Err(WrapError::usage(
+            "wrap: access keys reach the host directly (--mode listen); relay and wait mode need certificates",
+        ));
+    }
+    let identity = g.identity.clone().or_else(|| from_env("WRAP_IDENTITY"));
+    let file = access_path.as_deref().map(read_access).transpose()?;
+    let host_key = match (&g.host_key, &file) {
+        (Some(k), _) => {
+            let k = k.trim().to_ascii_lowercase();
+            if !wrap_proto::keys::is_key_fp(&k) {
+                return Err(WrapError::usage(
+                    "wrap: --host-key is the 64-digit key fingerprint `wrapd status` prints on the host",
+                ));
+            }
+            k
+        }
+        (None, Some(f)) => f.host.key.clone(),
+        (None, None) => String::new(),
+    };
+    let named = match (&g.host_uri, &g.host_name) {
+        (Some(u), _) => {
+            uri_name(u)?;
+            Some(u.clone())
+        }
+        (None, Some(n)) => Some(host_uri_from_name(n)?),
+        (None, None) => file.as_ref().map(|f| f.host.uri.clone()),
+    };
+    let mode = match (&g.host, &file) {
+        (Some(h), _) => Mode::Listen { addr: h.clone() },
+        (None, Some(f)) => Mode::AnyOf {
+            addrs: f.host.addresses.clone(),
+        },
+        (None, None) => {
+            return Err(WrapError::usage(
+                "wrap: no host: pass --access <file>, or --host <addr:port>",
+            ))
+        }
+    };
+    let check_uri = named.is_some();
+    let host_uri = match (named, &mode) {
+        (Some(u), _) => u,
+        // The key says who the host is; this is only a label for the session file.
+        (None, Mode::Listen { addr }) => {
+            let (h, _) = split_addr(addr, 9727)?;
+            host_uri_from_name(&h.replace(':', "-"))?
+        }
+        (None, _) => return Err(WrapError::usage("wrap: no host")),
+    };
+    let cred =
+        match (identity, access_path, &file) {
+            (Some(k), _, _) => Some(CredentialSource::Identity(k)),
+            (None, Some(p), Some(_)) => Some(CredentialSource::AccessFile(p)),
+            _ => return Err(WrapError::usage(
+                "wrap: no private key: pass --identity <file>, or an access file that holds one",
+            )),
+        };
+    Ok(Some(Settings {
+        mode,
+        host_uri,
+        trust: HostTrust::Key {
+            fp: host_key,
+            check_uri,
+        },
+        cred,
+        profile: None,
+    }))
+}
+
+fn run_keygen(file: &Path) -> Result<Outcome> {
+    let mut public_name = file.as_os_str().to_owned();
+    public_name.push(".pub");
+    let public_path = PathBuf::from(public_name);
+    if file.exists() || public_path.exists() {
+        return Err(WrapError::usage(format!(
+            "wrap: {} or its .pub already exists; nothing was written",
+            file.display()
+        )));
+    }
+    let failed = |e: String| WrapError::usage(format!("wrap: cannot make the key: {e}"));
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| failed(e.to_string()))?;
+    let public = wrap_proto::keys::PublicKey::from_spki(&key.public_key_der()).map_err(failed)?;
+    enroll::write_private_file(file, key.serialize_pem().as_bytes())?;
+    std::fs::write(&public_path, public.to_pem())
+        .map_err(|e| failed(format!("{}: {e}", public_path.display())))?;
+    Ok(Outcome::ok(
+        json!({"ok": true, "private_key": file, "public_key": public_path, "fp": public.fp()}),
+        format!(
+            "private key: {} (keep it on this machine)\npublic key:  {}\n\nOn the host: wrapd key add <name> --public-key <the .pub file>",
+            file.display(),
+            public_path.display()
+        ),
+    ))
+}
+
 fn settings(g: &Global, for_enroll: bool) -> Result<Settings> {
+    if !for_enroll {
+        if let Some(s) = access_settings(g)? {
+            return Ok(s);
+        }
+    } else if g.access.is_some() || g.identity.is_some() || g.host_key.is_some() {
+        return Err(WrapError::usage(
+            "wrap: enroll pairs a certificate; with an access key there is nothing to enroll",
+        ));
+    }
     let profile = load_profile(g)?;
     let p = profile.clone().unwrap_or_default();
     let mode_arg = g.mode.unwrap_or(
@@ -712,7 +860,7 @@ fn settings(g: &Global, for_enroll: bool) -> Result<Settings> {
     Ok(Settings {
         mode,
         host_uri,
-        trust: Arc::new(trust),
+        trust: Arc::new(trust).into(),
         cred,
         profile,
     })
@@ -733,6 +881,9 @@ async fn run(cli: &Cli) -> Result<Outcome> {
     let g = &cli.g;
     if let Cmd::Enroll(a) = &cli.cmd {
         return run_enroll(g, a).await;
+    }
+    if let Cmd::Keygen { file } = &cli.cmd {
+        return run_keygen(file);
     }
     if let Cmd::Exec(a) = &cli.cmd {
         if a.dry_run {
@@ -767,7 +918,9 @@ async fn run(cli: &Cli) -> Result<Outcome> {
     };
     let s = settings(g, false)?;
     let source = s.cred.clone().ok_or_else(|| {
-        WrapError::usage("wrap: no agent certificate: pass --cert-thumbprint or --cert/--key")
+        WrapError::usage(
+            "wrap: no agent credential: pass --access <file>, or --cert-thumbprint or --cert/--key",
+        )
     })?;
     let credential = Credential::load(&source)?;
     let mut session = match &g.session {
@@ -784,7 +937,7 @@ async fn run(cli: &Cli) -> Result<Outcome> {
             mode: s.mode.clone(),
             host_uri: s.host_uri.clone(),
             host_pins: g.host_pin.clone(),
-            trust: Arc::clone(&s.trust),
+            trust: s.trust.clone(),
             credential: Some(credential),
         },
         client_id: wrap_client::client_id(),
@@ -993,7 +1146,7 @@ async fn end_one_shot(client: &mut Client, cut: bool) {
 async fn verb(cli: &Cli, spec: Option<&ExecSpec>, client: &mut Client) -> Result<Outcome> {
     let g = &cli.g;
     match &cli.cmd {
-        Cmd::Enroll(_) => unreachable!("handled before connecting"),
+        Cmd::Enroll(_) | Cmd::Keygen { .. } => unreachable!("handled before connecting"),
         Cmd::Hello => {
             let h = client.hello().cloned().expect("connected");
             let mut v = h.body.clone();
@@ -1538,10 +1691,13 @@ async fn run_enroll(g: &Global, a: &EnrollArgs) -> Result<Outcome> {
         }
         None => None,
     };
+    let HostTrust::Pki(trust) = &s.trust else {
+        return Err(WrapError::usage("wrap: enroll needs trust material"));
+    };
     let opts = EnrollOptions {
         host_addr: addr.clone(),
         host_uri: s.host_uri.clone(),
-        trust: Arc::clone(&s.trust),
+        trust: Arc::clone(trust),
         host_pins: g.host_pin.clone(),
         name,
         timeout: Duration::from_secs(g.timeout.unwrap_or(900).max(1)),

@@ -333,7 +333,9 @@ fn verifier_for(
     }
     let deferred = Arc::new(DeferredSet::new(Duration::from_secs(60)));
     let v = WrapClientVerifier::new(
-        b.build().unwrap(),
+        Some(b.build().unwrap()),
+        None,
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         gate,
         VerifierSettings {
             notbefore_tolerance_ms: 300_000,

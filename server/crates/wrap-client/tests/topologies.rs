@@ -22,7 +22,7 @@ fn options(pki: &TestPki, mode: Mode, relay: bool) -> ClientOptions {
             mode,
             host_uri: pki.host.uri.as_ref().expect("uri").to_string(),
             host_pins: Vec::new(),
-            trust: Arc::new(TrustMaterial::from_dir(&pki.dir, relay).expect("trust")),
+            trust: Arc::new(TrustMaterial::from_dir(&pki.dir, relay).expect("trust")).into(),
             credential: Some(
                 Credential::from_files(&pki.agent.cert_path, &pki.agent.key_path).expect("cred"),
             ),

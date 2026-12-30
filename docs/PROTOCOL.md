@@ -219,6 +219,25 @@ Both parties dial the relay. Each opens an outer mTLS connection to the relay (r
 - The agent names the host it wants by host URI (`wrap://host/<name>`), never by DNS name or IP. The host's certificate is verified against that URI (section 5.6).
 - A session (`sid`) survives a change of transport: a client may lose its relay data path and resume the same session over a fresh pairing, or even over listen mode, as long as it presents the same principal within the grace period.
 
+### 4.5 The network gate (listen mode)
+
+With `access.enabled = true` (16.14) the host decides **before the TLS handshake** whether the source address of a connection may talk to it at all. The decision comes from the `[network]` table of `<data_dir>\access.toml`:
+
+```toml
+[network]
+tailscale = true                 # admit every machine of the tailnet
+allow     = ["192.168.1.20"]     # and these addresses or ranges
+```
+
+- A connection is admitted when its source is loopback, or lies in an `allow` entry, or, with `tailscale = true`, when source **and** local address both lie in Tailscale's ranges (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) **and** the local address belongs to an adapter of this machine named or described as Tailscale's. The range alone is not proof: `100.64.0.0/10` is shared address space that carriers and hotspots also hand out.
+- `allow` takes IPv4 and IPv6 addresses and CIDR ranges. A range wider than /8 (IPv4) or /16 (IPv6), an unspecified or a multicast address makes the file invalid: "everyone" cannot be written.
+- A refused connection is closed without a byte being read or sent and audited as `auth_fail` with reason `network`.
+- The firewall rule of 16.9 is generated from the same table.
+- Being admitted authenticates nobody. The peer still proves its identity as in 5.5 or 5.12.
+- The table is hot-reloaded with the rest of `access.toml` (5.12). A live session whose agent connects from an address no longer admitted is closed (`goodbye` `revoked`).
+
+With `access.enabled = false` (the default) there is no gate in the service and only the firewall rule scopes the port.
+
 ## 5. Identity and PKI
 
 ### 5.1 CA layout
@@ -645,6 +664,37 @@ Frame bytes (175 = 12 + 163 + 0):
 ```
 
 Bytes 0–2 are the magic, byte 3 the frame version, bytes 4–7 `0x000000a3` = 163 (`hdr_len`), bytes 8–11 zero (`pay_len`). A frame with a payload continues immediately after the closing `}` with `pay_len` raw bytes.
+
+### 5.12 Access keys
+
+An agent may authenticate with a bare key pair instead of a certificate issued by Agents-CA, as SSH does with `authorized_keys`. This needs `access.enabled = true` (16.14, listen mode only). It exists for deployments without a CA: a host set up by `wrapd setup` (16.15) has none, and `tls.agents_ca` may then be absent. Where Agents-CA is configured both ways work side by side.
+
+**The host's list.** `<data_dir>\access.toml` holds one `[[key]]` per accepted key: `name`, `public_key` (base64 of the SubjectPublicKeyInfo DER), `source` (`generated` | `uploaded`), `role` and `comment` (information only), `created_ms` and the optional `expires_ms`. It holds **public** keys only and carries the ACL of `policy.toml`. Accepted algorithms: Ed25519, ECDSA P-256, ECDSA P-384, RSA of 2 048 to 8 192 bits. Two entries with one name (ignoring case) or one key make the file invalid.
+
+**The fingerprint of a key** is the lowercase hex SHA-256 of its SubjectPublicKeyInfo DER. It is not the certificate fingerprint of 5.4.
+
+**Agent authentication.** The key travels in a certificate because TLS needs one, but the certificate is only an envelope:
+
+1. The agent presents a certificate whose issuer and subject are the same name (self-issued), carrying its public key.
+2. The host looks the SubjectPublicKeyInfo up in `access.toml`. Nothing else in the certificate counts: not its names, its dates or its extensions. An unknown key fails the handshake (`auth_fail` `chain`), an expired one with `cert_time`. The CRL (5.7) does not apply.
+3. The handshake signature proves possession of the private key, as for any client certificate.
+4. The principal is `wrap://agent/<name>` with `name` **from `access.toml`**, and its `fp` is the key fingerprint. Policy (13) applies to it like to any other principal; the rule `wrapd key` writes pins that `fp`, so an Agents-CA certificate for the same name does not match it.
+
+A certificate that is not self-issued takes the path of 5.5 unchanged. With access keys enabled the host sends no acceptable-issuer hints.
+
+**Host authentication.** The access file names the host's key fingerprint and its URI. The agent accepts the host if and only if the host's certificate carries exactly that key (and the handshake signature verifies) and names itself with that URI. Issuer and dates do not count. An agent that knows no host key MUST NOT connect; it MAY show the fingerprint the host presented so that a person can compare it with `wrapd status`.
+
+**The access file** is one JSON object: `wrap_access` (1), `name`, `host` = `{uri, key, addresses}` (`addresses`: `host:port` in the order to try), and, only when the host generated the pair, `certificate` and `private_key` (PEM; PKCS#8).
+
+| Command | What it does |
+|---|---|
+| `wrapd key new <name>` | generates an ECDSA P-256 pair, keeps the public half and writes `<name>.wrapkey` with the private one. The host keeps no copy. The file is created readable by the current user, Administrators and `SYSTEM` only |
+| `wrapd key add <name> --public-key <file or text>` | accepts an OpenSSH public key line or a PEM `PUBLIC KEY` block and writes `<name>.wraphost`, which holds no secret. Text that contains a private key is refused |
+| `wrapd key list`, `wrapd key remove <name>` | list; stop accepting a key and remove its rule |
+
+`key new` and `key add` write the key's `[[rule]]` between the markers of 5.10: `--role standard` (default) is the starting rule of `pair approve`, `--role full` its full preset, both with `pin` set to the key fingerprint. With `--existing-rule` they write no rule and the first rule that already matches the name decides; it must exist and must not be pinned to other credentials, and `key remove` leaves it in place. Otherwise they refuse a name that has a rule block or that an earlier rule's glob matches, and write nothing when any check fails.
+
+**Reload.** The service watches `access.toml` and re-reads it at least every 30 s. Every load writes an `access_load` record. A file that does not load leaves the last good version in force; at start it is a startup error. After a change, and when a key expires, sessions of keys no longer accepted are closed (`goodbye` `revoked`).
 
 ---
 
@@ -1242,7 +1292,7 @@ All chunks of one `write_id` MUST carry the same `path` and `mode`; a mismatch i
 
 - *Temporary file.* Created in the **target's canonical parent directory** as `<name>.<write_id>.wrap-part` with the hidden attribute, `CREATE_NEW`, `GENERIC_READ | GENERIC_WRITE | DELETE`, and **share mode 0**. The host keeps this handle open for the life of the transfer; because nothing else can open, rename or delete the file while the handle is held, a child process in this or any other session cannot alter the bytes between chunks even though the directory is under a write root. The temporary file lives on the target's volume so the commit is always a same-volume, atomic rename (a temporary file under `%ProgramData%` would make every cross-volume commit fail with `ERROR_NOT_SAME_DEVICE`, 17, and `MOVEFILE_COPY_ALLOWED` would silently turn the commit into a non-atomic copy; it is never set). In-flight bytes are still metered against the scratch quota (advisory, 12.6) although the file is not in the scratch directory. Chunks are written to the temporary file only.
 - *On `final`.* The host re-reads the whole temporary file **through its own open handle**, recomputes SHA-256, and requires that value to equal both the running hash and the request's `sha256`; any mismatch is `bad_request` and the transfer is discarded. Then:
-  - `create_new`/`overwrite`: the temporary file is renamed onto the target with `SetFileInformationByHandle(h, FileRenameInfoEx, FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS)` on the already-open handle, so the rename does not re-resolve any path component (no junction race between canonicalisation and commit); where `FileRenameInfoEx` is unavailable the host falls back to `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on the `\\?\` canonical path. For `create_new` the host first creates the target with `CREATE_NEW` as an exclusive claim and fails with `exists` if that fails; an existing target that is a reparse point is `path_denied` (13.4). The handle is flushed (`FlushFileBuffers`) before the rename.
+  - `create_new`/`overwrite`: the temporary file is renamed onto the target with `SetFileInformationByHandle(h, FileRenameInfoEx, FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS)` on the already-open handle, so the rename does not re-resolve any path component (no junction race between canonicalisation and commit); where `FileRenameInfoEx` is unavailable the host falls back to `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on the `\\?\` canonical path. For `create_new` the host first creates the target with `CREATE_NEW` as an exclusive claim and fails with `exists` if that fails; an existing target that is a reparse point is `path_denied` (13.4). The handle is flushed (`FlushFileBuffers`) and the hidden attribute of the temporary file is cleared before the rename, so the target is an ordinary visible file.
   - `append`: the target is opened with `GENERIC_WRITE`, `FILE_FLAG_OPEN_REPARSE_POINT` (a reparse point is `path_denied`) and **no sharing**, the temporary content is appended at the current end of file in one write, the handle is flushed, and the temporary file is deleted. The append lands at the commit-time end of file under that exclusive open; there is no stored target offset (the ledgered `final` is what makes a retry append nothing a second time).
 - *Cleanup.* The temporary file is deleted after commit or discard. Temporary files of transfers that were in flight when a session closed, when a transfer expired, or when `wrapd` crashed are deleted at session close and during startup reconciliation (10.7); the temporary path is recorded in the first chunk's ledger entry so the startup pass can find it.
 
@@ -2109,6 +2159,7 @@ The closed set of host record types (schema `audit_record_type`; a record whose 
 | `unclean_shutdown` | at start, right after `service_start`, when the previous run left no final seal | yes |
 | `policy_load` | policy loaded or reload attempted | yes |
 | `crl_load` | CRL loaded or reload attempted | yes |
+| `access_load` | `access.toml` loaded or reload attempted (4.5, 5.12) | yes |
 | `auth_ok` | agent authenticated at `hello` | yes (it immediately precedes the fsync'd `session_open`) |
 | `auth_fail` | handshake or `hello` rejected; also pre-auth limit breaches (12.8) | batched, flushed within 1 s; failures from one source address within 60 000 ms are coalesced into one record (`count`, `reasons`) |
 | `session_open` | session created | yes |
@@ -2161,9 +2212,10 @@ Secrets never appear: environment values are never logged (names only); file con
 | `service_stop` | `reason` (`stop` \| `preshutdown` \| `shutdown`), `sessions_closed`, `jobs_terminated`, `duration_ms` (stop sequence) |
 | `unclean_shutdown` | `last_seal_seq` (int \| null), `last_record_seq` (last record found in the previous run), `reconciled {running, received, write_ids}` (counts of ledger entries reconciled, 10.7) |
 | `policy_load` | `ok`, `trigger` (`start` \| `change` \| `periodic`), `policy_digest` (64 hex \| null), `rules` (int \| null), `error` (string \| null), `warnings` (array<string>; the load-time warnings of 13.3/13.5/16.3) |
+| `access_load` | `ok`, `trigger`, `access_digest` (SHA-256 of the file \| null), `keys` (int \| null), `tailscale` (bool \| null), `allow` (array of strings), `error` (string \| null) |
 | `crl_load` | `ok`, `trigger`, `class` (`agents` \| `hosts`), `path`, `this_update` (int \| null), `next_update` (int \| null), `revoked_count` (int \| null), `error` (string \| null) |
 | `auth_ok` | `conn_id`, `principal`, `peer`, `client` (the untrusted `hello.client`), `tls {version, cipher}` |
-| `auth_fail` | `conn_id` (string \| null), `peer`, `reason` (first reason in the window), `count`, `reasons` (array of distinct reasons), `window_ms`, `principal` (object \| null, when a certificate was presented). `reason` enum: `chain`, `no_san`, `pin_mismatch`, `cert_time`, `lifetime`, `crl_stale`, `revoked`, `skew`, `no_rule`, `unsupported_version`, `hello_timeout`, `handshake_timeout`, `preauth_limit`, `endpoint_principal` (direct-dial, 4.2), `enroll_only` (a connection without a client certificate sent something other than one `enroll` / `enroll_poll`, 5.10). Every `hello` rejection writes one, not only handshake failures. |
+| `auth_fail` | `conn_id` (string \| null), `peer`, `reason` (first reason in the window), `count`, `reasons` (array of distinct reasons), `window_ms`, `principal` (object \| null, when a certificate was presented). `reason` enum: `chain`, `no_san`, `pin_mismatch`, `cert_time`, `lifetime`, `crl_stale`, `revoked`, `skew`, `no_rule`, `unsupported_version`, `hello_timeout`, `handshake_timeout`, `preauth_limit`, `network` (the source address is not admitted, 4.5), `endpoint_principal` (direct-dial, 4.2), `enroll_only` (a connection without a client certificate sent something other than one `enroll` / `enroll_poll`, 5.10). Every `hello` rejection writes one, not only handshake failures. |
 | `session_open` | `sid`, `conn_id`, `principal`, `peer`, `label`, `rule` (the matched principal glob), `policy_digest`, `scratch_dir`, `file_identity_sid` (the logon SID of the session file identity, 13.4) |
 | `session_resume` | `sid`, `conn_id`, `prev_conn_id` (string \| null), `principal`, `peer`, `jobs` (number of `resume_streams` entries) |
 | `session_takeover` | `sid`, `principal`, `old_conn_id`, `new_conn_id`, `old_peer`, `new_peer`, `count` (takeovers of this `sid` in the current 600 000 ms window, 8.3) |
@@ -2447,6 +2499,8 @@ netsh advfirewall firewall delete rule name="WRAP wrapd"
 ```
 Relay and direct-dial modes create **no** inbound rule (outbound 9728/443 is normally already allowed). The rule is scoped by program and remote address; it is never opened to the Public profile by default.
 
+With `access.enabled = true` the rule follows the network gate (4.5) instead of `--firewall-remote`: `remoteip` is Tailscale's two ranges when `tailscale = true` plus the `allow` list, on **every** profile, since the scope is explicit and Windows often files a Tailscale adapter or an office Wi-Fi under Public. When the gate admits nobody there is no rule. `wrapd network` updates the rule together with `access.toml`.
+
 ### 16.10 Shutdown sequences and budgets
 
 The installer MUST call `ChangeServiceConfig2(SERVICE_CONFIG_PRESHUTDOWN_INFO)` to set the preshutdown timeout to 30 000 ms. This is mandatory because since Windows 10 version 1703 (build 15063) the OS default dropped to 10 000 ms (it was 180 000 ms before), and the value is read only at service start; without this call there is too little time to drain. `wrapd` reads the effective value at start and budgets accordingly.
@@ -2585,9 +2639,12 @@ enabled        = false                      # true: a connection without a clien
 max_pending    = 16                         # pending requests kept at once
 pending_ttl_ms = 900000                     # a request waits this long for `wrapd pair approve`
 pickup_ttl_ms  = 3600000                    # an issued certificate waits this long to be picked up
+
+[access]                                    # access keys and the network gate (4.5, 5.12); listen mode only
+enabled        = false                      # true: access.toml says which keys authenticate and who may connect
 ```
 
-`[enroll]` is honoured in listen mode only: `enabled = true` under `host.mode = "relay"` or `"direct_dial"` is a startup error (5.10). The service identity profile (`system` / `virtual`, 16.2) is not in the file: it is the account the installer registered the service under, which `wrapd` reads from its own token at start and reports in `hello.service_profile`.
+`[enroll]` and `[access]` are honoured in listen mode only: `enabled = true` under `host.mode = "relay"` or `"direct_dial"` is a startup error (4.5, 5.10). The service identity profile (`system` / `virtual`, 16.2) is not in the file: it is the account the installer registered the service under, which `wrapd` reads from its own token at start and reports in `hello.service_profile`.
 
 **`wrap-relay.toml` — complete example:**
 
@@ -2628,6 +2685,17 @@ retention_days = 90
 The relay's audit directory follows 15.1 in spirit (append-only for the relay's own identity, deletion by another actor); on Linux that is a matter of file-system ownership and mode in the deployment, which this document does not prescribe.
 
 Appendix A documents both files in the schema as `config_file` and `relay_config_file` (documentation models, like `policy_file`); the test harness (`test/host.Dockerfile`, `test/vm.ps1`) writes them from the templates above (20.1).
+
+### 16.15 `wrapd setup`
+
+`wrapd setup`, run elevated, turns a machine into a host that agents reach with access keys (5.12). It
+
+1. chooses the network gate (4.5): `--network auto` (default) admits the tailnet when this machine has a Tailscale address and the `--allow` list otherwise; `tailscale` and `direct` force one. `direct`, or `auto` without Tailscale, with no `--allow` is an error, never an open port;
+2. generates the host key when the host has none (ECDSA P-256, self-signed, `wrap://host/<name>`, `--name` or the computer name);
+3. writes `wrapd.toml` with `[access] enabled = true` (an existing file keeps every other setting and its comments) and `access.toml`;
+4. stops the service, copies `wrapd.exe` and its Event Log manifest to `%ProgramFiles%\WRAP`, runs the checklist of 16.13 and starts the service.
+
+Run again it keeps the host key, the access keys, the policy and, unless `--network` or `--allow` is given, the network gate. `--dry-run` prints the plan. `wrap-host.exe` (`host-app/`) is a window over `setup`, `key`, `network` and `status`.
 
 ---
 
@@ -2786,6 +2854,7 @@ The background reader of 17.1 rule 11 is one specific layout; a module built thi
 - **TLS stack.** tokio + tokio-rustls with the versions and suites of 5.11, not `SslStream`. Rule 8's synchronous-API constraint and 17.8 exist because of PowerShell runspaces and do not apply; their purpose does: one background reader task per connection owns every read for the life of the connection, answers host `heartbeat` requests itself at any time, and queues everything else for the caller, whose read and write timeouts are 3 × `heartbeat_ms` (60 000 ms before `hello`) as in rule 9. Rules 5 and 6 are met by `wrap-proto`'s framing and JSON types (exact reads, magic and version checked, strings stay strings). Rule 12 holds: `close_notify` on every orderly disconnect, nothing on a dead connection.
 - **Host validation.** The recipe of 5.6 implemented as a rustls server-certificate verifier, built per connection from the trust material: the chain is exactly {leaf, the class intermediate of the right trust file, `root.crt`}, `RootFp` and `IssuerFp` are checked, exactly one `wrap://` SAN URI equal to the expected URI, serverAuth exactly as `Test-WrapEku` checks it (the leaf's extendedKeyUsage extension must be present and name it; webpki's own usage check, which passes a leaf without the extension because the intermediates have none, is not enough), the optional pin set, and the certificate validity of 5.6 (strict: the tolerances of 5.8 are for the host's checks of agents). The trust directory rules of 17.6 (`root.crt`, `hosts-ca.crt`, `relays-ca.crt`, one certificate per file, class by file name only, intermediates issued by `root.crt`) are enforced before a socket is opened. In relay mode the inner handshake runs over the outer TLS stream (14.10), each with its own verifier.
 - **Credentials.** The `wrap-client` forms of 5.9: a store certificate whose CNG key signs through `NCryptSignHash`, or a PEM certificate and PKCS#8 key file. The configured leaf is always presented (17.2's selection callback, by construction).
+- **Access keys.** `--access <file>` (or `WRAP_ACCESS`) connects with an access file (5.12) and tries its addresses in order; `--identity <file>` (or `WRAP_IDENTITY`) supplies the agent's own private key (OpenSSH Ed25519 or ECDSA without a passphrase, or PKCS#8 PEM); `--host-key <fp>` replaces the file's host key. `wrap-client keygen <file>` makes a pair. The module's form is `Connect-WrapSession -AccessFile`, for ECDSA keys: SChannel does not sign with Ed25519.
 - **Enrollment.** `wrap-client enroll` is `Request-WrapEnrollment` (5.10, 17.6): a certificate-less connection with the host validation of 5.6, `enroll`, `enroll_poll` until `issued`, `denied`, `not_found` or the timeout; by default a persisted non-exportable key in the user's Microsoft Software Key Storage Provider and the certificate installed in `Cert:\CurrentUser\My`, exactly as the module does, or (`--key-store file`) the files of 5.9. The display token is printed as soon as the host answers `pending`, never written to a file or a log; the key is deleted on every failure and on interruption; a host that drops the certificate-less connection is `auth_failed` naming `[enroll] enabled = true`.
 - **Wire behaviour.** 17.1 rules 1–4 and 17.5 as written (ids minted as in 7.3, retries with the same `op`, `id`, body and payload and fresh `seq`/`ts`, the 17.4 retry set, never reissuing an `execute` whose reason is `session_closed`, `service_stop` or `unknown`, the goodbye drain and the takeover rule of step 0). Every request body is byte-identical, in the sense of the argument digest of 10.2, to the module's for the same call (17.7): the bare shell names, the UTF-8 prelude, the `cmd` raw command line and its caret escaping, verbatim `program`/`args`, an explicit `codepage`, stdin text encoded with the declared code page, the `write_file` chunking, the `read_file` `.wrap-part` verification and the `start_ft` lookup before a kill by pid. Test 64 checks this against the module. An `output` event of one of the session's jobs that arrives while another call is waiting (after a resume the host replays every resumed job at once, 11.3) is kept in order, without advancing the cursor, and delivered before that job's next `stream_output` or `execute` retry is sent, which then asks only for what follows; it is never persisted, so a chunk the process did not deliver is asked for again. After `goodbye` `policy`/`revoked`/`limit` a call whose terminal frame arrived during the drain (the `exit` event of a job the host terminated, a success response) returns its result, an `execute` with reason `session_closed` (outcome unknown); only a call still in flight after the drain raises the session-closed error (17.4; the module's `Invoke-WrapGoodbyeDrain` raises in both cases, a deviation from 17.4 that the Rust client does not copy). A drain whose connection dies sends no `close_notify` (rule 12). A request that cannot be framed (over `max_header` or `max_payload`; inline stdin over 1 048 576 bytes) is a usage error before anything is written, never a lost connection. A `write_file` chunk answered `not_found` restarts the transfer with a new `write_id` (9.6, 17.5 step 5) also at offset 0 when that chunk had been re-sent after a reconnect. Output that never reached the client is reported as a gap (8.4 rule 7) by `execute` too: a replay that starts after the cursor, or an `exit` whose `last_*_seq` is beyond it (an `output_evicted` retry included).
 - **Sessions across processes.** One process per command cannot keep a connection, so a session outlives the process through a session file (`--session <file>`): the host URI, `sid`, label, `grace_ms`, the per-job cursors and code pages, and the jobs whose stdin is open. The file is locked exclusively for the whole command (two processes resuming one `sid` would fight a takeover, 8.3). A command with a session file resumes it (`hello.resume_sid`, `resume_streams` from the stored cursors), runs, and closes with `close_notify` **without** `goodbye`, so the session detaches and survives `grace_ms` until the next command; `goodbye` ends it and deletes the file. A resume answered `resumed:false` is reported (`lost_session`): the session and its jobs are gone, ledgered ids still answer (17.5 step 5). A command that fails — cut short by its time limit or an interrupt, or failing on its own, such as a connection lost beyond the retry budget — still rewrites the file and detaches; it does not advance a cursor past output it did not print, and it keeps and names (`job_ids`) a job whose `execute` reached the host and was not refused, since that job may be running. Without a session file every command is one connection: `hello`, the verb, `goodbye`, `close_notify` — its jobs end with that session, also when the command is cut short or its connection died (the `goodbye` then goes out on the open connection, or on a new one that resumes the session, within 5 s), so the commands that start work for later (`exec --no-wait`, `exec --stdin-stream`, `output`, `stdin`, `kill --job`) require a session file.
@@ -2888,6 +2957,8 @@ This is the authoritative table. Every number elsewhere in this document matches
 | relay first-frame deadline after handshake | 5 000 | relay config | `limits.first_frame_ms` | 1 000 / 30 000 |
 | relay `relay_idle_ms` | 1 800 000 | relay config | `relay.relay_idle_ms` | 60 000 / — |
 | command line length | — | fixed | — | / 32 767 UTF-16 units |
+| access keys and network gate enabled (4.5, 5.12) | `false` | host config | `access.enabled` | — (listen mode only) |
+| `access.toml` re-read and expiry sweep (5.12) | 30 000 | fixed | — | — |
 | enrollment enabled (5.10) | `false` | host config | `enroll.enabled` | — (listen mode only) |
 | enrollment pending requests | 16 | host config | `enroll.max_pending` | 1 / — |
 | enrollment pending TTL | 900 000 (15 min) | host config | `enroll.pending_ttl_ms` | 10 000 / — |
@@ -3029,7 +3100,7 @@ Tests 64–69 cover `wrap-client` (17.9). 64 and 65 run against the dev hosts of
 | relay control-plane heartbeat and goodbye (req + res; same bodies as 9.9/9.10, no `sid`) | `relay_req_heartbeat` `relay_res_heartbeat` `relay_req_goodbye` `relay_res_goodbye` | 14.3 |
 | hello sub-objects | `hello_policy` `hello_limits` `hello_job` | 9.1 |
 | audit sub-objects and type enum | `audit_principal` `audit_peer` `audit_args` `audit_record_type` | 15 |
-| host audit records (one per type) | `audit_record_service_start` `audit_record_service_stop` `audit_record_unclean_shutdown` `audit_record_policy_load` `audit_record_crl_load` `audit_record_auth_ok` `audit_record_auth_fail` `audit_record_session_open` `audit_record_session_resume` `audit_record_session_takeover` `audit_record_session_close` `audit_record_request` `audit_record_result` `audit_record_seal` `audit_record_countersign` `audit_record_rotate` `audit_record_scratch_tamper` `audit_record_enroll` | 15 |
+| host audit records (one per type) | `audit_record_service_start` `audit_record_service_stop` `audit_record_unclean_shutdown` `audit_record_policy_load` `audit_record_crl_load` `audit_record_access_load` `audit_record_auth_ok` `audit_record_auth_fail` `audit_record_session_open` `audit_record_session_resume` `audit_record_session_takeover` `audit_record_session_close` `audit_record_request` `audit_record_result` `audit_record_seal` `audit_record_countersign` `audit_record_rotate` `audit_record_scratch_tamper` `audit_record_enroll` | 15 |
 | relay audit records | `relay_audit_record_register` `relay_audit_record_connect` `relay_audit_record_pair` `relay_audit_record_close` `relay_audit_record_countersign` | 14.7 |
 | policy file model (documentation) | `policy_file` | 13 |
 | host and relay configuration file models (documentation; `additionalProperties:false`, because an unknown key is a startup error) | `config_file` `relay_config_file` | 16.14 |

@@ -498,6 +498,22 @@ pub fn insert_rule_block(existing: &str, principal: &str, body: &str) -> Result<
     })
 }
 
+/// Removes the marked block for `principal`; `None` when there is none.
+pub fn remove_rule_block(existing: &str, principal: &str) -> Option<String> {
+    let bi = existing.find(&begin_marker(principal))?;
+    let end = end_marker(principal);
+    let mut ei = bi + existing[bi..].find(&end)? + end.len();
+    if existing[ei..].starts_with("\r\n") {
+        ei += 2;
+    } else if existing[ei..].starts_with('\n') {
+        ei += 1;
+    }
+    let before = existing[..bi].trim_end_matches(['\r', '\n']);
+    let after = &existing[ei..];
+    let sep = if before.is_empty() { "" } else { "\n" };
+    Some(format!("{before}{sep}{after}"))
+}
+
 /// Reads `policy_path`; an absent file is an empty policy.
 pub fn read_policy(policy_path: &Path) -> Result<String, String> {
     match std::fs::read_to_string(policy_path) {
@@ -518,9 +534,6 @@ pub fn replace_policy(policy_path: &Path, expected: &str, text: &str) -> Result<
             policy_path.display()
         ));
     }
-    let tmp = policy_path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text.as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, policy_path)
+    crate::access::replace_file(policy_path, text)
         .map_err(|e| format!("cannot replace {}: {e}", policy_path.display()))
 }

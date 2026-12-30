@@ -30,9 +30,9 @@ use crate::cert;
 
 pub use rule::{
     begin_marker, body_from_rule_file, check_body, default_rule_body, end_marker, existing_block,
-    existing_block_pins, full_rule_body, insert_rule_block, read_policy, repin_body,
-    replace_policy, rule_block, windows_dir, HostLayout, Placement, Preset, FULL_PRESET_MARK,
-    PIN_PLACEHOLDER,
+    existing_block_pins, full_rule_body, insert_rule_block, read_policy, remove_rule_block,
+    repin_body, replace_policy, rule_block, windows_dir, HostLayout, Placement, Preset,
+    FULL_PRESET_MARK, PIN_PLACEHOLDER,
 };
 #[cfg(windows)]
 pub use serve::{prune_and_audit, serve};
