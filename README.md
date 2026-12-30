@@ -91,13 +91,13 @@ These are real gaps, not busywork. Open an issue to say you're taking one, or ju
 
 | If you like | Build this | Start here | Size |
 |---|---|---|---|
-| **Linux or macOS** | Get `wrap-client` building and tested there. The code was written with it in mind, but that build is unverified. | [`server/crates/wrap-client`](server/crates/wrap-client) | Small |
-| **Testing** | Turn an uncovered case into a test: a revoked certificate, a certificate from the wrong issuer, a full disk quota. | [What isn't verified yet](docs/TESTING.md#status) | Small |
-| **AI agents** | An MCP server, so assistants can use WinSSH as a tool. | [`wrap-client --json`](server/crates/wrap-client/README.md) | Medium |
+| **Linux or macOS** | Get `wrap-client` building and tested there. The code was written with it in mind, but that build is unverified. | [The Rust client](server/crates/wrap-client) | Small |
+| **Testing** | Turn an uncovered case into a test: a revoked certificate, a certificate from the wrong issuer, a full disk quota. | [What's untested](docs/TESTING.md#status) | Small |
+| **AI agents** | An MCP server, so assistants can use WinSSH as a tool. | [JSON output](server/crates/wrap-client/README.md) | Medium |
 | **Python, Go or TypeScript** | A native client for your language. | [Protocol](docs/PROTOCOL.md) and [schema](schema/wrap-v1.schema.json) | Medium |
-| **Windows internals** | Review the Job Object, token and impersonation code. | [`server/crates/wrapd/src/win`](server/crates/wrapd/src/win) | Medium |
+| **Windows internals** | Review the Job Object, token and impersonation code. | [The Windows code](server/crates/wrapd/src/win) | Medium |
 | **Breaking things** | Attack the threat model and tell us privately what gave way. | [Security policy](SECURITY.md) | Open-ended |
-| **Packaging** | Signed releases and a `winget` package. | [`host-app`](host-app) | Medium |
+| **Packaging** | Signed releases and a `winget` package. | [The host app](host-app) | Medium |
 
 You don't need a server or administrator rights to work on it: the tests start their own hosts on your machine. [CONTRIBUTING.md](CONTRIBUTING.md) takes you from clone to first pull request.
 
