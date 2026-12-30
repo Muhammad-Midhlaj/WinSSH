@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 430" role="img" aria-labelledby="t d">
+<title id="t">What happens when the connection drops in the middle of a command</title>
+<desc id="d">Four steps. One: the agent sends request 8f3c. Two: the connection drops, the job keeps running on the host. Three: the agent reconnects and sends the same id again. Four: the host finds 8f3c in its ledger and returns the stored result instead of running the command a second time.</desc>
+<style>
+.s{font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif}
+.m{font-family:"Cascadia Code",Consolas,"SF Mono",Menlo,"DejaVu Sans Mono",monospace}
+.a{animation-duration:14s;animation-iteration-count:infinite;animation-timing-function:ease-in-out}
+#p1{animation-name:p1}#p2{animation-name:p2}#p3{animation-name:p3}#line{animation-name:line}#cut{animation-name:cut}#bar{animation-name:bar;transform-origin:914px 0}#row{animation-name:row}
+#c1{animation-name:c1}#c2{animation-name:c2}#c3{animation-name:c3}#c4{animation-name:c4}
+@keyframes p1{0%,3%{transform:translateX(0);opacity:1}18%{transform:translateX(480px);opacity:1}21%,100%{transform:translateX(480px);opacity:0}}
+@keyframes line{0%,27%{opacity:1}29%,49%{opacity:0}51%,100%{opacity:1}}
+@keyframes cut{0%,27%{opacity:0}29%,49%{opacity:1}51%,100%{opacity:0}}
+@keyframes bar{0%,20%{transform:scaleX(0)}46%,100%{transform:scaleX(1)}}
+@keyframes p2{0%,52%{transform:translateX(0);opacity:0}54%{transform:translateX(0);opacity:1}67%{transform:translateX(480px);opacity:1}70%,100%{transform:translateX(480px);opacity:0}}
+@keyframes row{0%,67%{opacity:0}70%,97%{opacity:1}100%{opacity:0}}
+@keyframes p3{0%,74%{transform:translateX(0);opacity:0}76%{transform:translateX(0);opacity:1}89%,97%{transform:translateX(-480px);opacity:1}100%{transform:translateX(-480px);opacity:0}}
+@keyframes c1{0%,24%{opacity:1}27%,97%{opacity:.68}100%{opacity:1}}
+@keyframes c2{0%,25%{opacity:.68}28%,48%{opacity:1}51%,100%{opacity:.68}}
+@keyframes c3{0%,49%{opacity:.68}52%,68%{opacity:1}71%,100%{opacity:.68}}
+@keyframes c4{0%,69%{opacity:.68}72%,97%{opacity:1}100%{opacity:.68}}
+@media (prefers-reduced-motion:reduce){.a{animation:none}#p2,#p1,#cut{opacity:0}#p3{transform:translateX(-480px)}}
+</style>
+<rect width="1280" height="430" rx="20" fill="#152033"/>
+<path id="line" class="a" d="M322 152H888" stroke="#5E7393" stroke-width="5" stroke-dasharray="3 13" stroke-linecap="round"/>
+<g id="cut" class="a"><path d="M322 152H560M650 152H888" stroke="#C4372A" stroke-width="5" stroke-dasharray="3 13" stroke-linecap="round"/><path d="M588 135l34 34M622 135l-34 34" stroke="#F0705F" stroke-width="7" stroke-linecap="round"/></g>
+<g><rect x="72" y="64" width="240" height="176" rx="12" fill="#22314B"/><text class="s" x="96" y="104" font-size="25" font-weight="700" fill="#FBF6EA">Agent</text><text class="m" x="96" y="138" font-size="16" fill="#B9C6DA">execute</text><text class="m" x="96" y="162" font-size="16" fill="#B9C6DA">id 8f3c</text></g>
+<g><rect x="890" y="64" width="318" height="176" rx="12" fill="#22314B"/><text class="s" x="914" y="104" font-size="25" font-weight="700" fill="#FBF6EA">Windows host</text><text class="m" x="914" y="138" font-size="16" fill="#B9C6DA">Restart-Service web</text>
+<rect x="914" y="154" width="270" height="12" rx="6" fill="#152033"/><rect id="bar" class="a" x="914" y="154" width="270" height="12" rx="6" fill="#E2B878"/>
+<g id="row" class="a"><rect x="914" y="184" width="270" height="36" rx="6" fill="#FBF6EA"/><text class="m" x="926" y="208" font-size="16" fill="#152033">8f3c already ran: exit 0</text></g></g>
+<g id="p1" class="a"><rect x="332" y="122" width="78" height="60" rx="6" fill="#C6985B"/><rect x="388" y="122" width="11" height="60" fill="#E9D3A6"/><rect x="339" y="138" width="44" height="28" rx="2" fill="#FBF6EA"/><text class="m" x="361" y="157" text-anchor="middle" font-size="14" fill="#152033">8f3c</text></g>
+<g id="p2" class="a"><rect x="332" y="122" width="78" height="60" rx="6" fill="#C6985B"/><rect x="388" y="122" width="11" height="60" fill="#E9D3A6"/><rect x="339" y="138" width="44" height="28" rx="2" fill="#FBF6EA"/><text class="m" x="361" y="157" text-anchor="middle" font-size="14" fill="#152033">8f3c</text></g>
+<g id="p3" class="a"><rect x="808" y="126" width="78" height="52" rx="6" fill="#FBF6EA" stroke="#C4372A" stroke-width="4"/><text class="m" x="847" y="158" text-anchor="middle" font-size="16" font-weight="700" fill="#C4372A">exit 0</text></g>
+<g class="s" fill="#FBF6EA">
+<g id="c1" class="a"><text x="72" y="304" font-size="22" font-weight="700">1. Send</text><text x="72" y="334" font-size="18">The agent sends the</text><text x="72" y="358" font-size="18">command with an id.</text></g>
+<g id="c2" class="a"><text x="372" y="304" font-size="22" font-weight="700">2. The line drops</text><text x="372" y="334" font-size="18">The job keeps running.</text><text x="372" y="358" font-size="18">The agent can't tell.</text></g>
+<g id="c3" class="a"><text x="672" y="304" font-size="22" font-weight="700">3. Send it again</text><text x="672" y="334" font-size="18">Same id, so asking</text><text x="672" y="358" font-size="18">twice is harmless.</text></g>
+<g id="c4" class="a"><text x="972" y="304" font-size="22" font-weight="700">4. Get the answer</text><text x="972" y="334" font-size="18">The host returns the stored</text><text x="972" y="358" font-size="18">result. Nothing reruns.</text></g>
+</g>
+</svg>
