@@ -541,6 +541,10 @@ async fn commit(
             paths::flush(h.as_win32())?;
             match mode {
                 WriteMode::CreateNew | WriteMode::Overwrite => {
+                    // The rename keeps the attributes of the temporary file.
+                    if let Err(e) = paths::clear_hidden(h.as_win32()) {
+                        return Ok(Err((io_error(&e, "file attributes"), h)));
+                    }
                     if mode == WriteMode::CreateNew {
                         // Exclusive claim of the target (9.6).
                         match paths::create_file(

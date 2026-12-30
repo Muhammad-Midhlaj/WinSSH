@@ -193,6 +193,12 @@ async fn every_verb_through_the_binary() {
         v["sha256"],
         json!(wrap_proto::canonical::sha256_hex(b"cli content"))
     );
+    // The hidden attribute of the temporary file does not stay on the target (9.6).
+    let hidden = |p: &str| {
+        use std::os::windows::fs::MetadataExt;
+        std::fs::metadata(p).expect("remote").file_attributes() & 0x2 != 0
+    };
+    assert!(!hidden(&remote), "create_new left the target hidden");
     let r = run(with(&h, &["--json", "put", &local_s, &remote])).await;
     assert_err(&r, 5, "exists", "exists");
     let r = run(with(
@@ -219,6 +225,7 @@ async fn every_verb_through_the_binary() {
     .await;
     assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
     assert_eq!(std::fs::read(&remote).expect("remote"), b"cli content");
+    assert!(!hidden(&remote), "overwrite left the target hidden");
     // An empty file is one final chunk.
     let empty = h.dir.path().join("empty.txt");
     std::fs::write(&empty, b"").expect("empty");

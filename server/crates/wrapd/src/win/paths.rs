@@ -32,14 +32,15 @@ use windows::Win32::Storage::FileSystem::{
     FileStandardInfo, FlushFileBuffers, GetDriveTypeW, GetFileAttributesW,
     GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW, MoveFileExW,
     SetFileInformationByHandle, DELETE, FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-    FILE_CREATION_DISPOSITION, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_GENERIC_READ,
-    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    FILE_TYPE_DISK, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    MOVE_FILE_FLAGS, OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_DOS,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_CREATION_DISPOSITION,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+    FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_INFO_BY_HANDLE_CLASS,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TYPE_DISK,
+    INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MOVE_FILE_FLAGS,
+    OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_DOS,
 };
 use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
@@ -248,6 +249,35 @@ pub fn file_info(h: HANDLE) -> io::Result<FileInfo> {
         attributes: basic.FileAttributes,
         is_dir: std_info.Directory,
     })
+}
+
+/// Clears the hidden attribute of the file behind `h` and keeps the others (9.6: the temporary
+/// file is hidden, the committed target is not). The handle needs `FILE_WRITE_ATTRIBUTES`.
+pub fn clear_hidden(h: HANDLE) -> io::Result<()> {
+    let attributes = file_info(h)?.attributes;
+    let mut kept = attributes & !FILE_ATTRIBUTE_HIDDEN.0;
+    if kept == attributes {
+        return Ok(());
+    }
+    if kept == 0 {
+        // 0 means "leave the attributes as they are".
+        kept = FILE_ATTRIBUTE_NORMAL.0;
+    }
+    // A zero time leaves that timestamp unchanged.
+    let basic = FILE_BASIC_INFO {
+        FileAttributes: kept,
+        ..Default::default()
+    };
+    // SAFETY: `basic` is a valid struct of the declared size for the call.
+    unsafe {
+        SetFileInformationByHandle(
+            h,
+            FileBasicInfo,
+            (&basic as *const FILE_BASIC_INFO).cast::<c_void>(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }
+    .map_err(to_io)
 }
 
 /// How [`open_relative`] opens an entry (the `flags` of INTERFACES.md `open_relative`).
