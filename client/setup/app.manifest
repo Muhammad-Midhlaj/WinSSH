@@ -2,7 +2,7 @@
 <!-- wrap-client-setup.exe: runs as the invoking user (it elevates only a child for all-users
      work), so Windows' installer detection must not elevate it because of "setup" in its name. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="WattleFox.WRAP.ClientSetup" type="win32"/>
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="WRAP.ClientSetup" type="win32"/>
   <description>WRAP Client Setup</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>

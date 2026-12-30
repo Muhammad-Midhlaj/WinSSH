@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <!-- wrap-host.exe installs and manages a Windows service, so it runs elevated. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="WattleFox.WRAP.Host" type="win32"/>
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="WRAP.Host" type="win32"/>
   <description>WRAP Host</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>

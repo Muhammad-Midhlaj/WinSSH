@@ -313,3 +313,15 @@ WRAP v1 is implemented end to end.
 - **`-Shell pwsh` natively.** That machine had only the Store/winget PowerShell 7, which no job account can execute: Program Files\WindowsApps grants execute only to tokens carrying the package's app id. Hosts that offer pwsh to agents need the MSI or zip install; the container suite covers the leg with one.
 - **The VM suite** (Event Log forwarding, firewall enforcement from another machine) has not run; it needs a Hyper-V host and a Windows Server ISO.
 - The suites cover a large part of the conformance matrix in spec section 20.2, but not all 69 tests as named cases. Notably missing: the wrong-issuer certificates of tests 14b/25b, the VHDX hard-quota variant, and the CRL, takeover-cap and admission-limit scenarios as end-to-end tests.
+
+## Contributing
+
+Issues and pull requests are welcome. Before you send a change, run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` in `server/`, and the module suites in `client/tests` when you touch the client. A change to the wire format or to host behaviour also changes [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
+
+## License
+
+Copyright (C) 2026 Muhammad Midhlaj.
+
+WRAP (WinSSH) is free software: you can redistribute it and modify it under the terms of the GNU General Public License, version 3 only ([LICENSE](LICENSE), SPDX `GPL-3.0-only`). It comes without any warranty. The libraries it uses keep their own licenses.
