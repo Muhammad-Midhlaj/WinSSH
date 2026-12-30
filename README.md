@@ -87,17 +87,17 @@ Agents use a small set of verbs, such as `execute`, `read_file`, `write_file` an
 
 ## Pick something to build
 
-These are real gaps, not busywork. Open an issue to say you're taking one, or just ask where to start.
+These are real gaps, not busywork. Each one has an issue with pointers and a finish line. Comment there to take it, or just to ask.
 
-| If you like | Build this | Start here | Size |
+| If you like | Build this | Issue | Size |
 |---|---|---|---|
-| **Linux or macOS** | Get `wrap-client` building and tested there. The code was written with it in mind, but that build is unverified. | [The Rust client](server/crates/wrap-client) | Small |
-| **Testing** | Turn an uncovered case into a test: a revoked certificate, a certificate from the wrong issuer, a full disk quota. | [What's untested](docs/TESTING.md#status) | Small |
-| **AI agents** | An MCP server, so assistants can use WinSSH as a tool. | [JSON output](server/crates/wrap-client/README.md) | Medium |
-| **Python, Go or TypeScript** | A native client for your language. | [Protocol](docs/PROTOCOL.md) and [schema](schema/wrap-v1.schema.json) | Medium |
-| **Windows internals** | Review the Job Object, token and impersonation code. | [The Windows code](server/crates/wrapd/src/win) | Medium |
-| **Breaking things** | Attack the threat model and tell us privately what gave way. | [Security policy](SECURITY.md) | Open-ended |
-| **Packaging** | Signed releases and a `winget` package. | [The host app](host-app) | Medium |
+| **Linux or macOS** | Get `wrap-client` building and tested there. The code was written with it in mind, but that build is unverified. | [Issue 1](https://github.com/Muhammad-Midhlaj/WinSSH/issues/1) | Small |
+| **Testing** | Turn an uncovered case into a test: a revoked certificate, a certificate from the wrong issuer, a full disk quota. | [Issue 2](https://github.com/Muhammad-Midhlaj/WinSSH/issues/2) | Small |
+| **AI agents** | An MCP server, so assistants can use WinSSH as a tool. | [Issue 3](https://github.com/Muhammad-Midhlaj/WinSSH/issues/3) | Medium |
+| **Python, Go or TypeScript** | A native client for your language. | [Issue 4](https://github.com/Muhammad-Midhlaj/WinSSH/issues/4) | Medium |
+| **Windows internals** | Review the Job Object, token and impersonation code. | [Issue 5](https://github.com/Muhammad-Midhlaj/WinSSH/issues/5) | Medium |
+| **Breaking things** | Attack the threat model and tell us privately what gave way. | [Issue 6](https://github.com/Muhammad-Midhlaj/WinSSH/issues/6) | Open-ended |
+| **Packaging** | Signed releases and a `winget` package. | [Issue 7](https://github.com/Muhammad-Midhlaj/WinSSH/issues/7) | Medium |
 
 You don't need a server or administrator rights to work on it: the tests start their own hosts on your machine. [CONTRIBUTING.md](CONTRIBUTING.md) takes you from clone to first pull request.
 
