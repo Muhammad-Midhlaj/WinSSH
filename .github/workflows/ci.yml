@@ -1,0 +1,105 @@
+# Builds and tests every change on Windows. Nothing is published from here.
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  AWS_LC_SYS_PREBUILT_NASM: 1
+
+jobs:
+  lint:
+    name: Format and lint
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  test:
+    name: Build and test
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server
+
+      - name: Build
+        working-directory: server
+        run: cargo build --locked --workspace --all-targets
+      - name: Server and wrap-client tests
+        working-directory: server
+        run: cargo test --locked --workspace --no-fail-fast
+
+      - name: Access files on Windows PowerShell 5.1
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File client\tests\Invoke-AccessFileTests.ps1
+      - name: Access files on PowerShell 7
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: pwsh -NoProfile -File client\tests\Invoke-AccessFileTests.ps1
+
+      - name: WrapClient suite on both PowerShell versions
+        if: ${{ !cancelled() }}
+        run: ./client/tests/Invoke-ContainerTests.ps1 -Bin "$env:GITHUB_WORKSPACE\server\target\debug"
+
+      - name: Build the client setup wizard
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File client\setup\Build-Setup.ps1
+      - name: Build the WRAP Host app
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File host-app\Build-HostApp.ps1 -Bin server\target\debug
+
+      # The real service on a machine that never had it: install, one key, one command, removal.
+      - name: First-time setup with an access key
+        if: ${{ !cancelled() }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $bin = "$env:GITHUB_WORKSPACE\server\target\debug"
+          $wrapd = "$env:ProgramFiles\WRAP\wrapd.exe"
+          $key = "$env:RUNNER_TEMP\ci.wrapkey"
+          & "$bin\wrapd.exe" setup --network direct --allow 192.0.2.10
+          & $wrapd key new ci --address 127.0.0.1 --out $key
+          & $wrapd status
+          $out = & "$bin\wrap-client.exe" --access $key exec --shell cmd "whoami"
+          "ran as: $out"
+          if ("$out" -notmatch 'wraprunner') { throw 'the command did not run as WrapRunner' }
+          & $wrapd key remove ci
+          $PSNativeCommandUseErrorActionPreference = $false
+          & "$bin\wrap-client.exe" --access $key hello
+          if ($LASTEXITCODE -eq 0) { throw 'a removed key still connects' }
+          $PSNativeCommandUseErrorActionPreference = $true
+          & "$bin\wrapd.exe" uninstall --purge
+          if (Get-Service wrapd -ErrorAction SilentlyContinue) { throw 'the service is still there' }
+          exit 0
