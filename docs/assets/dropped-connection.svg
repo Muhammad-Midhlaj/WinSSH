@@ -14,10 +14,10 @@
 @keyframes p2{0%,52%{transform:translateX(0);opacity:0}54%{transform:translateX(0);opacity:1}67%{transform:translateX(480px);opacity:1}70%,100%{transform:translateX(480px);opacity:0}}
 @keyframes row{0%,67%{opacity:0}70%,97%{opacity:1}100%{opacity:0}}
 @keyframes p3{0%,74%{transform:translateX(0);opacity:0}76%{transform:translateX(0);opacity:1}89%,97%{transform:translateX(-480px);opacity:1}100%{transform:translateX(-480px);opacity:0}}
-@keyframes c1{0%,24%{opacity:1}27%,97%{opacity:.5}100%{opacity:1}}
-@keyframes c2{0%,25%{opacity:.5}28%,48%{opacity:1}51%,100%{opacity:.5}}
-@keyframes c3{0%,49%{opacity:.5}52%,68%{opacity:1}71%,100%{opacity:.5}}
-@keyframes c4{0%,69%{opacity:.5}72%,97%{opacity:1}100%{opacity:.5}}
+@keyframes c1{0%,24%{opacity:1}27%,97%{opacity:.68}100%{opacity:1}}
+@keyframes c2{0%,25%{opacity:.68}28%,48%{opacity:1}51%,100%{opacity:.68}}
+@keyframes c3{0%,49%{opacity:.68}52%,68%{opacity:1}71%,100%{opacity:.68}}
+@keyframes c4{0%,69%{opacity:.68}72%,97%{opacity:1}100%{opacity:.68}}
 @media (prefers-reduced-motion:reduce){.a{animation:none}#p2,#p1,#cut{opacity:0}#p3{transform:translateX(-480px)}}
 </style>
 <rect width="1280" height="430" rx="20" fill="#152033"/>

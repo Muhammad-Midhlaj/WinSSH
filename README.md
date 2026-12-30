@@ -36,7 +36,7 @@ The ledger is on disk, so this holds when the service restarts too. And if the h
 
 ## What you get
 
-| | |
+| Feature | What it means |
 |---|---|
 | **One file to connect** | Create a key, download `agent.wrapkey`, give it to the agent. Or paste a public key you already have, like `~/.ssh/id_ed25519.pub`. |
 | **Closed by default** | Only your Tailscale network, or only the addresses you list, can reach the port. The firewall rule is written for you. |
@@ -78,18 +78,11 @@ Prefer PowerShell, a window with buttons, or your own certificates? The [operato
 
 ## How it works
 
-```mermaid
-flowchart LR
-    subgraph A["Agent"]
-        C["wrap-client (Rust)<br/>or WrapClient (PowerShell)"]
-    end
-    subgraph H["Windows host: wrapd service"]
-        G["Network gate"] --> P["Policy"] --> L["Ledger"] --> J["Job Object<br/>low-privilege account"]
-        L -.-> U["Audit log"]
-    end
-    C == "mutual TLS" ==> G
-    J -- "output and exit code" --> C
-```
+<p align="center">
+  <img src="docs/assets/path-of-a-command.svg" width="100%" alt="A command passes five checkpoints: network gate, key check, policy, ledger and job. An audit log records every request and every refusal.">
+</p>
+
+Output and the exit code stream back over the same encrypted connection.
 
 Agents use a small set of verbs, such as `execute`, `read_file`, `write_file` and `kill_process`. The [protocol specification](docs/PROTOCOL.md) defines every byte, with a [JSON Schema](schema/wrap-v1.schema.json) for each message, so you can write a client in any language.
 
