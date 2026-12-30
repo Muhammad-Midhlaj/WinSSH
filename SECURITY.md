@@ -8,4 +8,4 @@ Include the version or commit, the configuration that matters (network mode, key
 
 Fixes are made on `main`; there are no maintained older versions yet.
 
-The security model is described in [README.md](README.md#security-model-in-brief) and in [docs/PROTOCOL.md](docs/PROTOCOL.md). The private keys under `server/crates/wrap-relay/tests/fixtures/pki` and in `server/crates/wrap-proto/tests/data/ssh_keys.rs` were made for the tests and open nothing.
+The security model is described in [the operator's guide](docs/GUIDE.md#security-model-in-brief) and in [docs/PROTOCOL.md](docs/PROTOCOL.md). The private keys under `server/crates/wrap-relay/tests/fixtures/pki` and in `server/crates/wrap-proto/tests/data/ssh_keys.rs` were made for the tests and open nothing.
